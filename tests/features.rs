@@ -1,4 +1,4 @@
-//! End-to-end tests for core editor features on the engine/UI architecture:
+//! End-to-end tests for advanced editing features on the engine/UI architecture:
 //! text tools, bookmarks, hex mode, Find in Files, encodings, fonts, block selection,
 //! multi-caret, code folding, printing and the self-drawn title bar.
 

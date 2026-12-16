@@ -1,4 +1,4 @@
-//! Hex editing mode (byte-level view).
+//! Hex editing mode (byte-level view with offset / hex / ASCII panes).
 //!
 //! The view shows a classic 16-bytes-per-row dump: hex offset, hexadecimal bytes and an
 //! ASCII pane. Bytes can be edited nibble by nibble with the keyboard; saving writes

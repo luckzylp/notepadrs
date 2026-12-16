@@ -149,7 +149,7 @@ pub enum Cmd {
     OpenAbout,
     CloseOverlay,
     ClearRecent,
-    // Built-in text tools
+    // Text transformation tools
     SortLines {
         ascending: bool,
         ignore_case: bool,

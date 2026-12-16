@@ -1,5 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! NotepadRS — a modern, cross-platform text editor.
+//! NotepadRS — a modern, cross-platform native text editor written in Rust.
 //!
 //! Native Rust + egui, no web technology. Supports GPU (`wgpu`) and pure CPU
 //! (`softbuffer` software rasterizer) rendering.

@@ -1,9 +1,9 @@
 # NotepadRS
 
-A modern, cross-platform, **native** text editor written in Rust with a rich feature
-set for large files, multi-caret editing, hex editing, folder-wide search and replace,
-and more. The UI is immediate-mode **egui** (no Electron, no
-WebView, no HTML/CSS/JS) with a strict **UI / engine split**: the UI thread only paints
+A modern, cross-platform, **native** text editor written in Rust, with a rich set of
+power-editor features for large files, multi-caret editing, hex editing, folder-wide
+search and replace, and live Markdown preview. The UI is immediate-mode **egui** (no
+Electron, no WebView, no HTML/CSS/JS) with a strict **UI / engine split**: the UI thread only paints
 and sends actions, while a dedicated engine worker thread owns all state and executes
 every piece of logic (file I/O, search, encoding, folding, printing, …). It ships with
 **two renderers sharing the exact same UI**:
@@ -118,9 +118,7 @@ Engine worker thread — src/engine.rs + src/app/mod.rs
 - **No console window**: Windows release binaries use the GUI subsystem
   (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`).
 
-## Feature parity
-
-The table below summarizes the implemented capabilities:
+## Feature matrix
 
 | Capability | NotepadRS |
 |---|---|
@@ -131,7 +129,7 @@ The table below summarizes the implemented capabilities:
 | Print preview + printing | ✅ |
 | Hex editing (byte/nibble, ASCII pane, binary open, raw save) | ✅ |
 | Bookmarks (toggle / next / prev / clear, gutter marks) | ✅ |
-| Find & Replace (regex + capture groups), Find in Files | ✅ |
+| Find & Replace (regex + capture groups), Find in Files, Replace in Files | ✅ |
 | Encoding & line-ending conversion, auto-detection, manual re-decode | ✅ |
 | Font selection, themes, syntax highlighting, command palette | ✅ |
 | Large-file mode, streaming I/O, drag & drop, explorer, minimap | ✅ |
@@ -268,13 +266,13 @@ cargo run --release --bin notepadrs-bench -- --only render   # startup|io|highli
 ## Testing
 
 ```bash
-cargo test                                   # 105 unit + 16 interaction + 14 feature + large-file + 14 screenshot tests
+cargo test                                   # 107 unit + 19 interaction + 14 feature + large-file + 14 screenshot tests
 cargo test --test screenshots                # writes PNGs to target/screenshots/
-cargo test --test features                # block/multi-caret/fold/print/encoding/fonts/hex/Find in Files
+cargo test --test features                   # block/multi-caret/fold/print/encoding/fonts/hex/Find in Files/Replace in Files
 ```
 
 Verified locally on Windows 11: `cargo fmt --check`, `cargo clippy --all-targets -D
-warnings`, all 132 tests, debug/release GPU + CPU real-window smoke tests, release GUI
+warnings`, all 155 tests, debug/release GPU + CPU real-window smoke tests, release GUI
 subsystem (no console, PE subsystem = 2), title-bar drag / double-click / maximise-button
 viewport-command tests, Linux and macOS target `cargo check`.
 

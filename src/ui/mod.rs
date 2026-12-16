@@ -3828,7 +3828,7 @@ impl UiFrame<'_> {
                 ui.add_space(8.0);
                 ui.label(
                     RichText::new(
-                        "A fast, modern, native text editor with desktop-class power features. \
+                        "A fast, modern, native text editor with powerful editing features. \
                          Written in Rust with a custom immediate-mode UI — no web technology, no Electron.",
                     )
                     .size(13.0)

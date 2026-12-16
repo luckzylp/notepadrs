@@ -601,7 +601,7 @@ pub struct Document {
     pub anchor: Option<usize>,
     /// Preferred column for vertical cursor movement.
     pub goal_col: Option<usize>,
-    /// Rectangular (column / block) selection, also known as column mode.
+    /// Rectangular (column / block) selection (column mode).
     pub block: Option<BlockSel>,
     /// Additional carets for multi-caret editing (char positions, excluding `cursor`).
     pub extra_carets: Vec<usize>,
