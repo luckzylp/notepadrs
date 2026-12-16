@@ -6,6 +6,8 @@
 
 use crate::core::fileio;
 use crate::core::search::{SearchEngine, SearchOptions};
+use ropey::Rope;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -145,6 +147,10 @@ fn collect_files(root: &Path, include: &[String], max_files: usize) -> (Vec<Path
 }
 
 fn looks_binary(bytes: &[u8]) -> bool {
+    // UTF-16 text legitimately contains NUL bytes; a UTF-16 BOM marks it as text.
+    if bytes.starts_with(&[0xFF, 0xFE]) || bytes.starts_with(&[0xFE, 0xFF]) {
+        return false;
+    }
     bytes.iter().take(8192).any(|&b| b == 0)
 }
 
@@ -237,6 +243,108 @@ pub fn search_folder(req: &FindFilesRequest) -> Result<FindFilesResult, String> 
     }
     result.truncated = truncated;
     Ok(result)
+}
+
+/// Request for a folder-wide replace. `replacement` uses the same `$1` / `${name}`
+/// capture-group syntax as the in-editor replace bar.
+#[derive(Clone, Debug)]
+pub struct ReplaceFilesRequest {
+    pub find: FindFilesRequest,
+    pub replacement: String,
+}
+
+/// Outcome of a folder-wide replace.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReplaceFilesResult {
+    /// Number of files rewritten on disk.
+    pub files_changed: usize,
+    /// Total number of replacements written.
+    pub replacements: usize,
+    pub files_scanned: usize,
+    pub files_skipped: usize,
+    /// Paths that were rewritten (in scan order).
+    pub changed: Vec<PathBuf>,
+    /// Per-file write errors; other files are still processed.
+    pub errors: Vec<String>,
+}
+
+/// Replace every match in every matching text file under `req.find.folder`.
+///
+/// Files keep their detected encoding, BOM and line endings (`fileio::load_file` /
+/// `fileio::write_file`); binary or unreadable files are skipped, and a file is only
+/// rewritten when at least one match was found. Invalid patterns or a missing folder
+/// return `Err`.
+pub fn replace_folder(req: &ReplaceFilesRequest) -> Result<ReplaceFilesResult, String> {
+    let find = &req.find;
+    if find.query.is_empty() {
+        return Err("Enter a search term".into());
+    }
+    if !find.folder.is_dir() {
+        return Err(format!("Folder not found: {}", find.folder.display()));
+    }
+    let engine = SearchEngine::new(&find.query, find.opts)?;
+    let include = include_list(&find.include);
+    let (files, _truncated) = collect_files(&find.folder, &include, find.max_files.max(1));
+    let limit = find.max_matches.max(1);
+    let mut out = ReplaceFilesResult::default();
+    for path in files {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            out.files_skipped += 1;
+            continue;
+        };
+        if !meta.is_file() || meta.len() > find.max_file_bytes {
+            out.files_skipped += 1;
+            continue;
+        }
+        // Binary sniff on the first 8 KiB before loading the whole file.
+        let mut head = [0u8; 8192];
+        let head_len = match std::fs::File::open(&path) {
+            Ok(mut f) => f.read(&mut head).unwrap_or(0),
+            Err(_) => 0,
+        };
+        if looks_binary(&head[..head_len]) {
+            out.files_skipped += 1;
+            continue;
+        }
+        out.files_scanned += 1;
+        let Ok(loaded) = fileio::load_file(&path) else {
+            out.files_skipped += 1;
+            continue;
+        };
+        let edits: Vec<(usize, usize, String)> = engine
+            .replacements_in_rope(&loaded.rope, &req.replacement, limit)
+            .into_iter()
+            .filter(|(m, _)| m.end > m.start)
+            .map(|(m, text)| (m.start, m.end, text))
+            .collect();
+        if edits.is_empty() {
+            continue;
+        }
+        let mut new_rope = Rope::new();
+        let mut pos = 0usize;
+        for (start, end, text) in &edits {
+            if *start > pos {
+                new_rope.insert(
+                    new_rope.len_chars(),
+                    &loaded.rope.slice(pos..*start).to_string(),
+                );
+            }
+            new_rope.insert(new_rope.len_chars(), text);
+            pos = *end;
+        }
+        if pos < loaded.rope.len_chars() {
+            new_rope.insert(new_rope.len_chars(), &loaded.rope.slice(pos..).to_string());
+        }
+        match fileio::write_file(&path, &new_rope, loaded.eol, loaded.encoding) {
+            Ok(()) => {
+                out.files_changed += 1;
+                out.replacements += edits.len();
+                out.changed.push(path);
+            }
+            Err(e) => out.errors.push(e),
+        }
+    }
+    Ok(out)
 }
 
 /// A tiny deterministic ordering key used by tests and the UI to sort by modification
@@ -346,6 +454,102 @@ mod tests {
         let req = FindFilesRequest::new(&dir, "", SearchOptions::default());
         assert!(search_folder(&req).is_err());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replace_folder_rewrites_matching_files_and_preserves_encoding() {
+        let dir = temp_dir("replace");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        // CRLF + plain UTF-8
+        std::fs::write(dir.join("a.txt"), "needle needle\r\nkeep\r\nneedle\r\n").unwrap();
+        // UTF-8 BOM
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(b"needle\nno\n");
+        std::fs::write(dir.join("bom.txt"), &bom).unwrap();
+        // UTF-16 LE BOM
+        let mut u16le = vec![0xFF, 0xFE];
+        for c in "needle\r\n".encode_utf16() {
+            u16le.extend_from_slice(&c.to_le_bytes());
+        }
+        std::fs::write(dir.join("u16.txt"), &u16le).unwrap();
+        // Not matched by the extension filter
+        std::fs::write(dir.join("skip.md"), "needle\n").unwrap();
+        // No match — must stay untouched
+        std::fs::write(dir.join("sub/clean.txt"), "nothing here\n").unwrap();
+
+        let mut req = FindFilesRequest::new(&dir, "needle", SearchOptions::default());
+        req.include = "txt".into();
+        let res = replace_folder(&ReplaceFilesRequest {
+            find: req,
+            replacement: "pin".into(),
+        })
+        .unwrap();
+        assert_eq!(res.files_changed, 3, "changed: {:?}", res.changed);
+        assert_eq!(res.replacements, 5);
+        assert!(res.errors.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "pin pin\r\nkeep\r\npin\r\n"
+        );
+        let bom_after = std::fs::read(dir.join("bom.txt")).unwrap();
+        assert!(bom_after.starts_with(&[0xEF, 0xBB, 0xBF]));
+        assert_eq!(&bom_after[3..], b"pin\nno\n");
+        let u16_after = std::fs::read(dir.join("u16.txt")).unwrap();
+        assert!(u16_after.starts_with(&[0xFF, 0xFE]));
+        let decoded: Vec<u16> = u16_after[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(String::from_utf16(&decoded).unwrap(), "pin\r\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("skip.md")).unwrap(),
+            "needle\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.join("sub/clean.txt")).unwrap(),
+            "nothing here\n"
+        );
+
+        // Regex with a capture group.
+        let mut rreq = FindFilesRequest::new(
+            &dir,
+            r"pin (\w+)",
+            SearchOptions {
+                regex: true,
+                ..Default::default()
+            },
+        );
+        rreq.include = "txt".into();
+        let res2 = replace_folder(&ReplaceFilesRequest {
+            find: rreq,
+            replacement: "chip-$1".into(),
+        })
+        .unwrap();
+        assert_eq!(res2.files_changed, 1);
+        assert_eq!(res2.replacements, 1);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "chip-pin\r\nkeep\r\npin\r\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn replace_folder_rejects_bad_input() {
+        let missing = temp_dir("replace_missing").join("nope");
+        let mut req = FindFilesRequest::new(&missing, "x", SearchOptions::default());
+        assert!(replace_folder(&ReplaceFilesRequest {
+            find: req.clone(),
+            replacement: "y".into()
+        })
+        .is_err());
+        req.folder = temp_dir("replace_empty");
+        req.query = String::new();
+        assert!(replace_folder(&ReplaceFilesRequest {
+            find: req,
+            replacement: "y".into()
+        })
+        .is_err());
     }
 
     #[test]

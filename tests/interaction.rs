@@ -469,6 +469,63 @@ fn drag(h: &mut Headless, from: egui::Pos2, to: egui::Pos2) {
 }
 
 #[test]
+fn replace_in_files_rewrites_folder_and_reloads_clean_tabs() {
+    init_env();
+    let dir = work_dir().join("rif");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let a = dir.join("a.txt");
+    std::fs::write(&a, "alpha beta\nbeta again\n").unwrap();
+    std::fs::write(dir.join("sub/b.txt"), "no hit\nbeta\n").unwrap();
+    std::fs::write(dir.join("skip.md"), "beta\n").unwrap();
+    let mut h = Headless::new(Palette::midnight(), 1280, 800);
+    h.frames(2);
+    assert!(h.open_path(&a));
+    h.frames(3);
+    // Open the Find in Files dialog and drive Replace in Files through the engine.
+    h.local.pending.push(Action::Cmd(Cmd::FindInFiles));
+    h.frames(2);
+    assert!(h.local.fif.open);
+    h.act(Action::ReplaceFilesRun {
+        query: "beta".into(),
+        replacement: "gamma".into(),
+        folder: dir.to_string_lossy().to_string(),
+        include: "txt".into(),
+        regex: false,
+        case_sensitive: false,
+        whole_word: false,
+    });
+    for _ in 0..300 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.engine.sync();
+        if !h.state().find_files.scanning {
+            break;
+        }
+    }
+    assert!(!h.state().find_files.scanning, "replace should finish");
+    assert_eq!(
+        std::fs::read_to_string(&a).unwrap(),
+        "alpha gamma\ngamma again\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("sub/b.txt")).unwrap(),
+        "no hit\ngamma\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("skip.md")).unwrap(),
+        "beta\n"
+    );
+    // A clean open tab is reloaded from disk after the folder replace.
+    assert_eq!(active_text(&h), "alpha gamma\ngamma again\n");
+    let status = h.state().find_files.status.clone().unwrap_or_default();
+    assert!(
+        status.contains("3 occurrence") && status.contains("2 file"),
+        "unexpected status: {status}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn dialogs_have_self_drawn_draggable_resizable_chrome() {
     init_env();
     let mut h = Headless::new(Palette::midnight(), 1280, 800);

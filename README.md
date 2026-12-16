@@ -31,7 +31,7 @@ CPU in *Settings → Rendering* (restart applies the change) or `--renderer auto
 | **Bookmarks** | `Ctrl+F2` toggle, `F2`/`Shift+F2` next/previous (wrap-around), clear all, accent ribbon markers in the gutter |
 | **Search** | Find/replace bar with `Aa`, `W`, `.*` toggles, capture-group replacement (`$1`, `${name}`), live counter, wrap-around navigation (`Enter`/`F3`/`Shift+F3`); Replace All is one undo step. **Search Results window** (`Ctrl+Shift+L` or the list icon in the Find bar / Search menu) lists every matching line with line number and highlighted match; clicking a row jumps to and selects that match |
 | **Markdown preview** | Side-by-side live preview for `.md` / `.markdown` files (`Ctrl+Shift+V`, eye icon in the toolbar, or View → Markdown Preview): headings, paragraphs, emphasis/strong/strikethrough, inline code, fenced code blocks, block quotes, nested ordered/unordered/task lists, tables, horizontal rules and links, rendered with the active theme and re-parsed only when the document changes |
-| **Find in Files** | `Ctrl+Shift+F` dialog: folder + extension filter, background worker scan, `file:line:col` + preview results, click to open with the match selected |
+| **Find in Files** | `Ctrl+Shift+F` dialog: folder + extension filter, background worker scan, `file:line:col` + preview results, click to open with the match selected. **Replace in Files**: replacement field + Replace All rewrites every matching file on a background thread (regex captures `$1` / `${name}` supported), preserving each file's encoding, BOM and line endings, and reloads clean open tabs afterwards |
 | **Syntax highlighting** | tree-sitter (incremental re-parse on edits) for Rust, Python, JavaScript, TypeScript, JSON, C, C++, Go, Java, Bash, CSS, HTML, Ruby, PHP, C#, YAML, TOML, Lua, Zig; syntect fallback for other languages |
 | **Encodings** | Auto-detection: BOM → UTF-16 NUL sniffing → strict streaming UTF-8 → `chardetng` legacy detection; convert/reload with a comprehensive encoding set: ANSI, UTF-8 / UTF-8-BOM / UTF-16 LE/BE (with or without BOM) / UCS-2, GBK, GB18030, Big5, Shift-JIS, EUC-JP, ISO-2022-JP, EUC-KR, Windows-1250…1258 & 874, ISO-8859-2…16, KOI8-R/U, IBM866, Macintosh, X-Mac-Cyrillic (Encoding menu or status-bar picker) |
 | **Fonts** | `fontdb` enumerates installed families; Settings → Fonts picks any UI font and any editor monospace font (applied live, persisted) with a CJK fallback |
@@ -135,7 +135,7 @@ The table below summarizes the implemented capabilities:
 | Encoding & line-ending conversion, auto-detection, manual re-decode | ✅ |
 | Font selection, themes, syntax highlighting, command palette | ✅ |
 | Large-file mode, streaming I/O, drag & drop, explorer, minimap | ✅ |
-| Macros/scripts, templates, column ruler, FTP/SFTP, file compare, Replace in Files | ❌ documented gaps |
+| Macros/scripts, templates, column ruler, FTP/SFTP, file compare | ❌ documented gaps |
 
 ## Large-file support
 
@@ -280,9 +280,9 @@ viewport-command tests, Linux and macOS target `cargo check`.
 
 ## Known limitations
 
-- No macros/scripts, file templates, column ruler, FTP/SFTP, file compare, Replace in
-  Files. Code folding is indentation-based and suspended while word wrap is active
-  (analyses up to 250 000 lines).
+- No macros/scripts, file templates, column ruler, FTP/SFTP, file compare. Code folding is
+  indentation-based and suspended while word wrap is active (analyses up to 250 000
+  lines).
 - Legacy code pages stream through `encoding_rs::Decoder`/`Encoder` in 64 KiB chunks, so
   memory stays proportional to the rope; the first 512 KiB are sampled for detection.
 - Print spooling writes a temporary text file with form-feed page breaks and calls the OS

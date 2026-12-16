@@ -52,6 +52,7 @@ impl Default for ViewSlot {
 pub struct FindFilesUi {
     pub open: bool,
     pub query: String,
+    pub replacement: String,
     pub folder: String,
     pub include: String,
     pub regex: bool,
@@ -65,6 +66,7 @@ impl Default for FindFilesUi {
         Self {
             open: false,
             query: String::new(),
+            replacement: String::new(),
             folder: String::new(),
             include: String::new(),
             regex: false,
@@ -2815,6 +2817,7 @@ impl UiFrame<'_> {
         let palette = st.palette.clone();
         let chrome = self.dialog_chrome();
         let mut run = false;
+        let mut replace = false;
         let mut browse = false;
         let mut open_match: Option<usize> = None;
         let (open, _) = {
@@ -2859,6 +2862,16 @@ impl UiFrame<'_> {
                         }
                     });
                     ui.horizontal(|ui| {
+                        ui.label(RichText::new("Replace").size(12.0).color(palette.text_dim));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut fif.replacement)
+                                .id_salt("fif_replacement")
+                                .hint_text("Replacement text ($1 / ${name} for capture groups)")
+                                .desired_width((body_w - 66.0).max(160.0))
+                                .margin(Margin::symmetric(8, 6)),
+                        );
+                    });
+                    ui.horizontal(|ui| {
                         ui.label(RichText::new("Folder").size(12.0).color(palette.text_dim));
                         ui.add(
                             egui::TextEdit::singleline(&mut fif.folder)
@@ -2891,6 +2904,19 @@ impl UiFrame<'_> {
                         };
                         if icons::primary_button(ui, label, &palette).clicked() && !store.scanning {
                             run = true;
+                        }
+                        if store.scanning {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new(
+                                    RichText::new("Replace All")
+                                        .size(12.5)
+                                        .color(palette.text_faint),
+                                )
+                                .frame(false),
+                            );
+                        } else if icons::secondary_button(ui, "Replace All", &palette).clicked() {
+                            replace = true;
                         }
                         if let Some(status) = &store.status {
                             ui.add_space(6.0);
@@ -2949,6 +2975,17 @@ impl UiFrame<'_> {
         if run && !self.state.find_files.scanning {
             self.local.pending.push(Action::FindFilesRun {
                 query: self.local.fif.query.clone(),
+                folder: self.local.fif.folder.clone(),
+                include: self.local.fif.include.clone(),
+                regex: self.local.fif.regex,
+                case_sensitive: self.local.fif.case_sensitive,
+                whole_word: self.local.fif.whole_word,
+            });
+        }
+        if replace && !self.state.find_files.scanning {
+            self.local.pending.push(Action::ReplaceFilesRun {
+                query: self.local.fif.query.clone(),
+                replacement: self.local.fif.replacement.clone(),
                 folder: self.local.fif.folder.clone(),
                 include: self.local.fif.include.clone(),
                 regex: self.local.fif.regex,

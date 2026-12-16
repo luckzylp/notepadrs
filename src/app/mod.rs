@@ -348,6 +348,18 @@ pub enum Action {
     },
     /// Background Find in Files scan finished.
     FindFilesDone(Result<crate::core::findfiles::FindFilesResult, String>),
+    /// Run a folder-wide replace with the dialog's current inputs.
+    ReplaceFilesRun {
+        query: String,
+        replacement: String,
+        folder: String,
+        include: String,
+        regex: bool,
+        case_sensitive: bool,
+        whole_word: bool,
+    },
+    /// Background Replace in Files run finished.
+    ReplaceFilesDone(Result<crate::core::findfiles::ReplaceFilesResult, String>),
     /// Result of a native dialog shown by the UI thread.
     DialogResult(DialogResult),
     /// Block until the engine has processed all previous actions (tests / shutdown).
@@ -2279,6 +2291,114 @@ impl EditorApp {
         }
     }
 
+    /// Run a folder-wide replace in a background thread; completion arrives as
+    /// [`Action::ReplaceFilesDone`] followed by a repaint request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_replace_files(
+        &mut self,
+        query: String,
+        replacement: String,
+        folder: String,
+        include: String,
+        regex: bool,
+        case_sensitive: bool,
+        whole_word: bool,
+        ctx: &egui::Context,
+    ) {
+        let query = query.trim().to_string();
+        if query.is_empty() {
+            self.find_files.status = Some("Enter a search term".into());
+            return;
+        }
+        let folder = PathBuf::from(if folder.trim().is_empty() {
+            ".".to_string()
+        } else {
+            folder.trim().to_string()
+        });
+        let opts = SearchOptions {
+            regex,
+            case_sensitive,
+            whole_word,
+        };
+        let mut find = FindFilesRequest::new(folder, query, opts);
+        find.include = include;
+        self.find_files.scanning = true;
+        self.find_files.status = Some("Replacing…".into());
+        let tx = self.action_tx.clone();
+        let repaint_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res =
+                findfiles::replace_folder(&findfiles::ReplaceFilesRequest { find, replacement });
+            if let Some(tx) = tx {
+                let _ = tx.send(Action::ReplaceFilesDone(res));
+            }
+            repaint_ctx.request_repaint();
+        });
+    }
+
+    pub fn replace_files_done(
+        &mut self,
+        res: Result<crate::core::findfiles::ReplaceFilesResult, String>,
+    ) {
+        let changed: Vec<PathBuf>;
+        let (msg, kind) = match res {
+            Ok(r) => {
+                let st = &mut self.find_files;
+                st.scanning = false;
+                st.files_scanned = r.files_scanned;
+                st.truncated = false;
+                st.results.clear();
+                changed = r.changed.clone();
+                let mut msg = format!(
+                    "Replaced {} occurrence{} in {} file{}",
+                    r.replacements,
+                    if r.replacements == 1 { "" } else { "s" },
+                    r.files_changed,
+                    if r.files_changed == 1 { "" } else { "s" }
+                );
+                if !r.errors.is_empty() {
+                    msg.push_str(&format!(
+                        " ({} file{} could not be written)",
+                        r.errors.len(),
+                        if r.errors.len() == 1 { "" } else { "s" }
+                    ));
+                }
+                let kind = if r.errors.is_empty() {
+                    ToastKind::Success
+                } else {
+                    ToastKind::Warning
+                };
+                (msg, kind)
+            }
+            Err(e) => {
+                let st = &mut self.find_files;
+                st.scanning = false;
+                changed = Vec::new();
+                (e, ToastKind::Error)
+            }
+        };
+        self.find_files.status = Some(msg.clone());
+        self.toast(msg, kind);
+        // Refresh clean open tabs that were rewritten on disk.
+        if !changed.is_empty() {
+            let mut reloaded = false;
+            for tab in &mut self.tabs {
+                let Some(p) = &tab.doc.path else { continue };
+                if tab.is_dirty() || !changed.iter().any(|c| c == p) {
+                    continue;
+                }
+                if tab.doc.reload().is_ok() {
+                    tab.invalidate();
+                    tab.reveal();
+                    reloaded = true;
+                }
+            }
+            if reloaded {
+                self.find.cache_key = None;
+            }
+        }
+    }
+
     /// Open the file of a Find in Files result and select the matched text.
     pub fn open_find_file_match(&mut self, idx: usize) {
         let Some(m) = self.find_files.results.get(idx).cloned() else {
@@ -2504,6 +2624,25 @@ impl EditorApp {
                 ctx,
             ),
             Action::FindFilesDone(res) => self.find_files_done(res),
+            Action::ReplaceFilesRun {
+                query,
+                replacement,
+                folder,
+                include,
+                regex,
+                case_sensitive,
+                whole_word,
+            } => self.run_replace_files(
+                query,
+                replacement,
+                folder,
+                include,
+                regex,
+                case_sensitive,
+                whole_word,
+                ctx,
+            ),
+            Action::ReplaceFilesDone(res) => self.replace_files_done(res),
             Action::DialogResult(res) => self.handle_dialog_result(res),
             Action::Sync(ack) => {
                 let _ = ack.send(());
