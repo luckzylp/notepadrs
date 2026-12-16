@@ -296,7 +296,7 @@ impl ApplicationHandler for Runner {
             return;
         }
         if let Err(err) = self.create_window(event_loop) {
-            eprintln!("rseditor: {err}");
+            eprintln!("notepadrs: {err}");
             event_loop.exit();
         }
     }

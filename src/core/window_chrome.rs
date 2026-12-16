@@ -1,6 +1,6 @@
 //! Window chrome policy shared by all platforms.
 //!
-//! RS Editor draws its own title bar (no native decorations) so the window looks and
+//! NotepadRS draws its own title bar (no native decorations) so the window looks and
 //! behaves the same on Windows, Linux and macOS. Two platform conventions are still
 //! followed automatically:
 //!
@@ -9,7 +9,7 @@
 //!   stores this in `org.gnome.desktop.wm.preferences button-layout`, e.g.
 //!   `appmenu:minimize,maximize,close` (right) or `close,minimize,maximize:` (left).
 //!   The layout is parsed and the buttons are drawn on the requested side in the
-//!   requested order. `RSEDITOR_BUTTON_LAYOUT` overrides detection (also used by tests).
+//!   requested order. `NOTEPADRS_BUTTON_LAYOUT` overrides detection (also used by tests).
 //! * **Rounded window corners** — handled natively on Windows 11 (DWM) and by
 //!   transparent compositing on GPU backends elsewhere (see `render::run`).
 
@@ -39,7 +39,7 @@ impl WindowButton {
 ///   "traffic light" controls GNOME users expect from the system's rounded header bars.
 ///
 /// Placement is still controlled by [`ButtonLayout`] (so GNOME's left/right button
-/// setting keeps working); `RSEDITOR_BUTTON_STYLE=traffic|standard` overrides detection.
+/// setting keeps working); `NOTEPADRS_BUTTON_STYLE=traffic|standard` overrides detection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowButtonStyle {
     Standard,
@@ -83,10 +83,10 @@ impl WindowButtonStyle {
         }
     }
 
-    /// Resolve the style for this process (honours `RSEDITOR_BUTTON_STYLE`).
+    /// Resolve the style for this process (honours `NOTEPADRS_BUTTON_STYLE`).
     pub fn current() -> Self {
         Self::resolve(
-            std::env::var("RSEDITOR_BUTTON_STYLE").ok().as_deref(),
+            std::env::var("NOTEPADRS_BUTTON_STYLE").ok().as_deref(),
             on_gnome_session(),
         )
     }
@@ -174,7 +174,7 @@ impl ButtonLayout {
     /// Resolve the layout from the user setting, the environment override, or live
     /// platform detection (in that order of precedence). `"auto"` / empty means detect.
     pub fn resolve(setting: &str) -> Self {
-        let env = std::env::var("RSEDITOR_BUTTON_LAYOUT").ok();
+        let env = std::env::var("NOTEPADRS_BUTTON_LAYOUT").ok();
         if let Some(l) = Self::choose(setting, env.as_deref()) {
             return l;
         }

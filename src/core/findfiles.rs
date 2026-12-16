@@ -359,7 +359,7 @@ mod tests {
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "rseditor_fif_{tag}_{}_{}",
+            "notepadrs_fif_{tag}_{}_{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(SystemTime::UNIX_EPOCH)

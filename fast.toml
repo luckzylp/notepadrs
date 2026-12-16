@@ -6,28 +6,28 @@ languages = ["rust"]
 
 [[workload]]
 name = "bench"
-run = ["./rseditor-bench.exe"]
+run = ["./notepadrs-bench.exe"]
 warmup = 1
 timeout = "180s"
 ignore_lines = ['^measure\.']
 
 [[workload]]
 name = "render"
-run = ["./rseditor-bench.exe", "--only", "render"]
+run = ["./notepadrs-bench.exe", "--only", "render"]
 warmup = 2
 timeout = "60s"
 ignore_lines = ['^measure\.']
 
 [[workload]]
 name = "io"
-run = ["./rseditor-bench.exe", "--only", "io"]
+run = ["./notepadrs-bench.exe", "--only", "io"]
 warmup = 1
 timeout = "90s"
 ignore_lines = ['^measure\.']
 
 [[workload]]
 name = "highlight"
-run = ["./rseditor-bench.exe", "--only", "highlight"]
+run = ["./notepadrs-bench.exe", "--only", "highlight"]
 warmup = 1
 timeout = "60s"
 ignore_lines = ['^measure\.']

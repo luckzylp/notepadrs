@@ -1,4 +1,4 @@
-// Performance, memory and startup benchmark suite for RS Editor.
+// Performance, memory and startup benchmark suite for NotepadRS.
 //
 // Run with:
 // ```sh
@@ -9,11 +9,11 @@
 // * `check.*` lines are deterministic workload checksums that must stay identical.
 // * `measure.*` lines are timings / throughput / memory numbers (noisy by nature).
 
-use rseditor::core::document::{Document, EditKind, Encoding, Eol};
-use rseditor::core::search::{SearchEngine, SearchOptions, MATCH_LIMIT};
-use rseditor::core::syntax::{HighlightCache, SyntaxManager};
-use rseditor::core::theme::Palette;
-use rseditor::headless::Headless;
+use notepadrs::core::document::{Document, EditKind, Encoding, Eol};
+use notepadrs::core::search::{SearchEngine, SearchOptions, MATCH_LIMIT};
+use notepadrs::core::syntax::{HighlightCache, SyntaxManager};
+use notepadrs::core::theme::Palette;
+use notepadrs::headless::Headless;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -128,7 +128,7 @@ fn fnv1a(bytes: &[u8]) -> u64 {
 }
 
 fn work_dir() -> PathBuf {
-    let dir = std::env::temp_dir().join("rseditor_bench");
+    let dir = std::env::temp_dir().join("notepadrs_bench");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -224,19 +224,19 @@ fn bench_startup() {
 
     // 3. Real process startup (release binary). Disabled by default because spawning GUI
     // processes adds seconds of variance to every run; pass `--process` (or set
-    // RSEDITOR_BENCH_PROCESS=1) to include it.
+    // NOTEPADRS_BENCH_PROCESS=1) to include it.
     let with_process = std::env::args().any(|a| a == "--process")
-        || std::env::var_os("RSEDITOR_BENCH_PROCESS").is_some();
+        || std::env::var_os("NOTEPADRS_BENCH_PROCESS").is_some();
     if !with_process {
         return;
     }
-    let bin = std::env::var_os("RSEDITOR_BIN")
+    let bin = std::env::var_os("NOTEPADRS_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
             let exe = if cfg!(windows) {
-                "rseditor.exe"
+                "notepadrs.exe"
             } else {
-                "rseditor"
+                "notepadrs"
             };
             PathBuf::from("target").join("release").join(exe)
         });
@@ -655,7 +655,7 @@ fn main() {
     let want = |name: &str| only.as_deref().is_none_or(|o| o == name);
 
     let dir = work_dir();
-    println!("# RS Editor benchmark suite");
+    println!("# NotepadRS benchmark suite");
     println!("# checksums are deterministic; timings vary between runs");
 
     if want("startup") {

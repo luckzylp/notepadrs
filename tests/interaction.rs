@@ -3,18 +3,18 @@
 //! go-to-line, mouse selection and OS drag & drop.
 
 use egui::{pos2, Event, Key, Modifiers, PointerButton, Rect};
-use rseditor::app::{Action, CloseTarget, Cmd};
-use rseditor::core::theme::Palette;
-use rseditor::headless::Headless;
+use notepadrs::app::{Action, CloseTarget, Cmd};
+use notepadrs::core::theme::Palette;
+use notepadrs::headless::Headless;
 use std::path::PathBuf;
 use std::sync::Once;
 
 fn init_env() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("rseditor_test_cfg_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("notepadrs_test_cfg_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("RSEDITOR_CONFIG_DIR", &dir);
+        std::env::set_var("NOTEPADRS_CONFIG_DIR", &dir);
     });
 }
 
@@ -23,7 +23,7 @@ fn samples() -> PathBuf {
 }
 
 fn work_dir() -> PathBuf {
-    let d = std::env::temp_dir().join(format!("rseditor_it_{}", std::process::id()));
+    let d = std::env::temp_dir().join(format!("notepadrs_it_{}", std::process::id()));
     let _ = std::fs::create_dir_all(&d);
     d
 }
@@ -57,7 +57,7 @@ fn set_find(
     h: &Headless,
     query: &str,
     replacement: &str,
-    opts: rseditor::core::search::SearchOptions,
+    opts: notepadrs::core::search::SearchOptions,
 ) {
     h.act(Action::SetFind {
         query: query.to_string(),
@@ -177,7 +177,7 @@ fn find_navigation_and_replace_all() {
     assert_eq!(selection(&h), Some((16, 19)));
 
     // Turn on case sensitivity → only 2 matches remain.
-    let opts = rseditor::core::search::SearchOptions {
+    let opts = notepadrs::core::search::SearchOptions {
         case_sensitive: true,
         ..Default::default()
     };
@@ -209,7 +209,7 @@ fn find_navigation_and_replace_all() {
 #[test]
 fn replace_one_steps_through_matches() {
     let mut h = boot_with_text("replace.txt", "aXbXcX");
-    let opts = rseditor::core::search::SearchOptions {
+    let opts = notepadrs::core::search::SearchOptions {
         case_sensitive: true,
         ..Default::default()
     };
@@ -237,7 +237,7 @@ fn replace_one_steps_through_matches() {
 #[test]
 fn regex_replace_all_with_capture_groups() {
     let mut h = boot_with_text("mail.txt", "mail a@b and c@d");
-    let opts = rseditor::core::search::SearchOptions {
+    let opts = notepadrs::core::search::SearchOptions {
         regex: true,
         case_sensitive: true,
         whole_word: false,
@@ -354,12 +354,12 @@ fn toolbar_and_menu_local_commands_open_overlays() {
     h.local.pending.push(Action::Cmd(Cmd::OpenSettings));
     h.frames(2);
     assert!(
-        !matches!(h.local.modal, rseditor::app::Modal::None),
+        !matches!(h.local.modal, notepadrs::app::Modal::None),
         "OpenSettings from a menu/icon must open the settings modal"
     );
     h.press_key(Key::Escape, Modifiers::NONE, None);
     h.frames(2);
-    assert!(matches!(h.local.modal, rseditor::app::Modal::None));
+    assert!(matches!(h.local.modal, notepadrs::app::Modal::None));
 }
 
 #[test]
@@ -383,10 +383,10 @@ fn markdown_preview_toggles_and_parses_active_document() {
     let blocks = &h.local.md_cache.blocks;
     assert!(matches!(
         blocks.first(),
-        Some(rseditor::ui::markdown::Block::Heading { level: 1, .. })
+        Some(notepadrs::ui::markdown::Block::Heading { level: 1, .. })
     ));
     assert!(blocks.iter().any(
-        |b| matches!(b, rseditor::ui::markdown::Block::List { items, .. } if items.len() == 2)
+        |b| matches!(b, notepadrs::ui::markdown::Block::List { items, .. } if items.len() == 2)
     ));
     // Toggling again turns the pane off and the editor goes back to full width.
     h.local
@@ -421,7 +421,7 @@ fn search_results_window_lists_matches_and_click_jumps() {
         &h,
         "alpha",
         "",
-        rseditor::core::search::SearchOptions::default(),
+        notepadrs::core::search::SearchOptions::default(),
     );
     h.frames(2);
     assert_eq!(h.state().find.matches.len(), 3);
@@ -574,14 +574,14 @@ fn dialogs_have_self_drawn_draggable_resizable_chrome() {
     h.click(r2.right() - 23.0, r2.top() + 17.0);
     h.frames(2);
     assert!(
-        matches!(h.local.modal, rseditor::app::Modal::None),
+        matches!(h.local.modal, notepadrs::app::Modal::None),
         "header close button must close the dialog"
     );
 }
 
 #[test]
 fn dialog_close_button_follows_gnome_traffic_lights() {
-    use rseditor::core::window_chrome::{ButtonLayout, WindowButtonStyle};
+    use notepadrs::core::window_chrome::{ButtonLayout, WindowButtonStyle};
     init_env();
     let mut h = Headless::new(Palette::midnight(), 1280, 800);
     h.local.button_style = WindowButtonStyle::TrafficLights;

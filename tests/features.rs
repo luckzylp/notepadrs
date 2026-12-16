@@ -3,13 +3,13 @@
 //! multi-caret, code folding, printing and the self-drawn title bar.
 
 use egui::{Key, Modifiers};
-use rseditor::app::{Action, Cmd};
-use rseditor::core::document::{CaseMode, Encoding};
-use rseditor::core::ops::EditorOp;
-use rseditor::core::print::{self, PrintOptions};
-use rseditor::core::theme::Palette;
-use rseditor::core::window_chrome::ButtonLayout;
-use rseditor::headless::Headless;
+use notepadrs::app::{Action, Cmd};
+use notepadrs::core::document::{CaseMode, Encoding};
+use notepadrs::core::ops::EditorOp;
+use notepadrs::core::print::{self, PrintOptions};
+use notepadrs::core::theme::Palette;
+use notepadrs::core::window_chrome::ButtonLayout;
+use notepadrs::headless::Headless;
 use std::path::PathBuf;
 use std::sync::Once;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -17,15 +17,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 fn init_env() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("rseditor_cfg_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("notepadrs_cfg_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("RSEDITOR_CONFIG_DIR", &dir);
+        std::env::set_var("NOTEPADRS_CONFIG_DIR", &dir);
     });
 }
 
 fn temp_dir(tag: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
-        "rseditor_test_{tag}_{}_{}",
+        "notepadrs_test_{tag}_{}_{}",
         std::process::id(),
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -143,7 +143,7 @@ fn font_switching_reinstalls_families() {
     init_env();
     let mut h = Headless::new(Palette::midnight(), 1280, 820);
     h.frames(2);
-    let (ui_fams, mono_fams) = rseditor::core::fonts::list_families();
+    let (ui_fams, mono_fams) = notepadrs::core::fonts::list_families();
     if !mono_fams.is_empty() {
         let pick = mono_fams[0].clone();
         h.act(Action::ApplySettings(Box::new({
@@ -594,7 +594,7 @@ fn title_bar_close_button_follows_button_layout() {
     assert_eq!(h.local.chrome.count(), 3);
     let w = 1280.0f32;
     let y = 19.0f32;
-    if h.local.chrome.right.last() == Some(&rseditor::core::window_chrome::WindowButton::Close) {
+    if h.local.chrome.right.last() == Some(&notepadrs::core::window_chrome::WindowButton::Close) {
         h.click(w - 23.0, y);
     } else {
         h.click(23.0, y);
@@ -630,7 +630,7 @@ fn title_bar_close_button_follows_button_layout() {
 #[test]
 fn gnome_traffic_light_window_buttons_are_compact_and_clickable() {
     use egui::ViewportCommand as V;
-    use rseditor::core::window_chrome::WindowButtonStyle;
+    use notepadrs::core::window_chrome::WindowButtonStyle;
     init_env();
     let mut h = Headless::new(Palette::midnight(), 1280, 820);
     h.frames(2);
@@ -645,7 +645,7 @@ fn gnome_traffic_light_window_buttons_are_compact_and_clickable() {
         .chrome
         .right
         .iter()
-        .position(|b| *b == rseditor::core::window_chrome::WindowButton::Maximize)
+        .position(|b| *b == notepadrs::core::window_chrome::WindowButton::Maximize)
     {
         let n = h.local.chrome.right.len() as f32;
         let x = 1280.0 - 6.0 - n * slot + slot * (pos as f32 + 0.5);
@@ -668,7 +668,7 @@ fn gnome_traffic_light_window_buttons_are_compact_and_clickable() {
         .chrome
         .right
         .iter()
-        .position(|b| *b == rseditor::core::window_chrome::WindowButton::Close)
+        .position(|b| *b == notepadrs::core::window_chrome::WindowButton::Close)
     {
         let n = h2.local.chrome.right.len() as f32;
         let x = 1280.0 - 6.0 - n * slot + slot * (pos as f32 + 0.5);

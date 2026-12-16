@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Demo script for RS Editor: a tiny task scheduler with retries."""
+"""Demo script for NotepadRS: a tiny task scheduler with retries."""
 from __future__ import annotations
 
 import dataclasses

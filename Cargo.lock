@@ -1650,6 +1650,54 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2bf50223579dc7cdcfb3bfcacf7069ff68243f8c363f62ffa99cf000a6b9c451"
 
 [[package]]
+name = "notepadrs"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "chardetng",
+ "dirs",
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "encoding_rs",
+ "env_logger",
+ "fontdb",
+ "log",
+ "png",
+ "pollster",
+ "pulldown-cmark",
+ "regex",
+ "rfd",
+ "ropey",
+ "serde",
+ "serde_json",
+ "softbuffer",
+ "syntect",
+ "tree-sitter",
+ "tree-sitter-bash",
+ "tree-sitter-c",
+ "tree-sitter-c-sharp",
+ "tree-sitter-cpp",
+ "tree-sitter-css",
+ "tree-sitter-go",
+ "tree-sitter-html",
+ "tree-sitter-java",
+ "tree-sitter-javascript",
+ "tree-sitter-json",
+ "tree-sitter-lua",
+ "tree-sitter-php",
+ "tree-sitter-python",
+ "tree-sitter-ruby",
+ "tree-sitter-rust",
+ "tree-sitter-toml-ng",
+ "tree-sitter-typescript",
+ "tree-sitter-yaml",
+ "tree-sitter-zig",
+ "windows-sys 0.61.2",
+ "winit",
+]
+
+[[package]]
 name = "num-conv"
 version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2444,54 +2492,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4a9cd7b33b8883867a277a43930e18c9ba8a6e0c4950fddc95e4bab50609787a"
 dependencies = [
  "memchr",
-]
-
-[[package]]
-name = "rseditor"
-version = "0.1.0"
-dependencies = [
- "arboard",
- "chardetng",
- "dirs",
- "egui",
- "egui-wgpu",
- "egui-winit",
- "encoding_rs",
- "env_logger",
- "fontdb",
- "log",
- "png",
- "pollster",
- "pulldown-cmark",
- "regex",
- "rfd",
- "ropey",
- "serde",
- "serde_json",
- "softbuffer",
- "syntect",
- "tree-sitter",
- "tree-sitter-bash",
- "tree-sitter-c",
- "tree-sitter-c-sharp",
- "tree-sitter-cpp",
- "tree-sitter-css",
- "tree-sitter-go",
- "tree-sitter-html",
- "tree-sitter-java",
- "tree-sitter-javascript",
- "tree-sitter-json",
- "tree-sitter-lua",
- "tree-sitter-php",
- "tree-sitter-python",
- "tree-sitter-ruby",
- "tree-sitter-rust",
- "tree-sitter-toml-ng",
- "tree-sitter-typescript",
- "tree-sitter-yaml",
- "tree-sitter-zig",
- "windows-sys 0.61.2",
- "winit",
 ]
 
 [[package]]

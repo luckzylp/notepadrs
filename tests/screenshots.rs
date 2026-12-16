@@ -2,10 +2,10 @@
 //! headlessly and writes PNG screenshots into `target/screenshots/`.
 
 use egui::{Key, Modifiers};
-use rseditor::app::{Action, Cmd};
-use rseditor::core::search::SearchOptions;
-use rseditor::core::theme::Palette;
-use rseditor::headless::Headless;
+use notepadrs::app::{Action, Cmd};
+use notepadrs::core::search::SearchOptions;
+use notepadrs::core::theme::Palette;
+use notepadrs::headless::Headless;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 use std::time::Duration;
@@ -13,9 +13,9 @@ use std::time::Duration;
 fn init_env() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
-        let dir = std::env::temp_dir().join(format!("rseditor_shot_cfg_{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("notepadrs_shot_cfg_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("RSEDITOR_CONFIG_DIR", &dir);
+        std::env::set_var("NOTEPADRS_CONFIG_DIR", &dir);
     });
 }
 
@@ -166,7 +166,7 @@ fn screenshot_confirm_dialog_and_shortcuts() {
     h.with_state(|s| {
         if let Some(tab) = s.active_tab_mut() {
             tab.doc
-                .insert_at_cursor("/* edited */\n", rseditor::core::document::EditKind::Other);
+                .insert_at_cursor("/* edited */\n", notepadrs::core::document::EditKind::Other);
         }
     });
     run(&h, Cmd::Quit);
@@ -207,7 +207,7 @@ fn screenshot_hex_mode_and_find_in_files() {
     let mut h = new_headless(Palette::midnight(), 1440, 900);
     let bin = out_dir().join("hex_demo.bin");
     let mut bytes: Vec<u8> = Vec::new();
-    bytes.extend_from_slice(b"RS Editor hex view demo\n");
+    bytes.extend_from_slice(b"NotepadRS hex view demo\n");
     for i in 0..48u8 {
         bytes.push(i.wrapping_mul(7));
     }
@@ -282,8 +282,8 @@ fn screenshot_print_preview_and_folds() {
     h.frames(2);
     // Fold two blocks and show the gutter markers in the print preview shot.
     h.act(Action::Ops(vec![
-        rseditor::core::ops::EditorOp::ToggleFold { line: 10 },
-        rseditor::core::ops::EditorOp::ToggleFold { line: 19 },
+        notepadrs::core::ops::EditorOp::ToggleFold { line: 10 },
+        notepadrs::core::ops::EditorOp::ToggleFold { line: 19 },
     ]));
     // Build and display the print preview.
     run(&h, Cmd::PrintPreview);
@@ -330,7 +330,7 @@ fn screenshot_search_results_window() {
 
 #[test]
 fn screenshot_traffic_light_window_buttons() {
-    use rseditor::core::window_chrome::{ButtonLayout, WindowButtonStyle};
+    use notepadrs::core::window_chrome::{ButtonLayout, WindowButtonStyle};
     for (palette, name) in [
         (Palette::midnight(), "18_traffic_lights_midnight.png"),
         (Palette::daylight(), "19_traffic_lights_daylight.png"),

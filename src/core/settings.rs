@@ -136,12 +136,12 @@ impl Settings {
 
     pub fn config_path() -> Option<PathBuf> {
         // Allow tests and portable setups to redirect the config location.
-        if let Ok(dir) = std::env::var("RSEDITOR_CONFIG_DIR") {
+        if let Ok(dir) = std::env::var("NOTEPADRS_CONFIG_DIR") {
             if !dir.trim().is_empty() {
                 return Some(PathBuf::from(dir).join("config.json"));
             }
         }
-        dirs::config_dir().map(|d| d.join("rseditor").join("config.json"))
+        dirs::config_dir().map(|d| d.join("notepadrs").join("config.json"))
     }
 
     pub fn load() -> Self {

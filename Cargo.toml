@@ -1,24 +1,24 @@
 [package]
-name = "rseditor"
+name = "notepadrs"
 version = "0.1.0"
 edition = "2021"
 rust-version = "1.85"
-description = "RS Editor - a modern, cross-platform text editor written in Rust with CPU and GPU rendering backends"
+description = "NotepadRS - a modern, cross-platform text editor written in Rust with CPU and GPU rendering backends"
 license = "MIT"
-repository = "https://github.com/rseditor/rseditor"
-default-run = "rseditor"
+repository = "https://github.com/luckzylp/notepadrs"
+default-run = "notepadrs"
 
 [[bin]]
-name = "rseditor"
+name = "notepadrs"
 path = "src/main.rs"
 
 [lib]
-name = "rseditor"
+name = "notepadrs"
 path = "src/lib.rs"
 
 [[bin]]
-name = "rseditor-bench"
-path = "src/bin/rseditor-bench.rs"
+name = "notepadrs-bench"
+path = "src/bin/notepadrs-bench.rs"
 
 [[bench]]
 name = "performance"

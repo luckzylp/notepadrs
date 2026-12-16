@@ -2464,7 +2464,7 @@ mod tests {
 
     #[test]
     fn save_and_open_roundtrip() {
-        let dir = std::env::temp_dir().join("rseditor_test_io");
+        let dir = std::env::temp_dir().join("notepadrs_test_io");
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join("roundtrip_crlf.txt");
         let mut doc = Document::from_text("x", "a\r\nb\r\n");
@@ -2484,7 +2484,7 @@ mod tests {
 
     #[test]
     fn utf16_and_bom_roundtrip() {
-        let dir = std::env::temp_dir().join("rseditor_test_io");
+        let dir = std::env::temp_dir().join("notepadrs_test_io");
         let _ = std::fs::create_dir_all(&dir);
 
         let p16 = dir.join("utf16.txt");
@@ -2514,7 +2514,7 @@ mod tests {
 
     #[test]
     fn binary_files_are_rejected() {
-        let dir = std::env::temp_dir().join("rseditor_test_io");
+        let dir = std::env::temp_dir().join("notepadrs_test_io");
         let _ = std::fs::create_dir_all(&dir);
         let p = dir.join("bin.dat");
         std::fs::write(&p, [0x00, 0x01, 0x02, 0x00, 0xFF]).unwrap();
@@ -2524,7 +2524,7 @@ mod tests {
 
     #[test]
     fn reload_discards_changes() {
-        let dir = std::env::temp_dir().join("rseditor_test_io");
+        let dir = std::env::temp_dir().join("notepadrs_test_io");
         let _ = std::fs::create_dir_all(&dir);
         let p = dir.join("reload.txt");
         std::fs::write(&p, "original").unwrap();

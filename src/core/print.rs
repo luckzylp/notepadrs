@@ -156,7 +156,7 @@ pub fn render_text(doc: &PrintDoc) -> String {
 /// Returns a human-readable status message on success.
 pub fn spool(doc: &PrintDoc) -> Result<String, String> {
     let text = render_text(doc);
-    let path = std::env::temp_dir().join(format!("rseditor_print_{}.txt", std::process::id()));
+    let path = std::env::temp_dir().join(format!("notepadrs_print_{}.txt", std::process::id()));
     std::fs::write(&path, text).map_err(|e| format!("Cannot write print spool file: {e}"))?;
 
     #[cfg(target_os = "windows")]

@@ -21,16 +21,16 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            archive: rseditor-linux-x86_64.tar.gz
-            binary: target/release/rseditor
+            archive: notepadrs-linux-x86_64.tar.gz
+            binary: target/release/notepadrs
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-            archive: rseditor-windows-x86_64.zip
-            binary: target/release/rseditor.exe
+            archive: notepadrs-windows-x86_64.zip
+            binary: target/release/notepadrs.exe
           - os: macos-latest
             target: aarch64-apple-darwin
-            archive: rseditor-macos-arm64.zip
-            binary: target/release/rseditor
+            archive: notepadrs-macos-arm64.zip
+            binary: target/release/notepadrs
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -60,11 +60,11 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          STAGE="rseditor-${VERSION}-linux-x86_64"
+          STAGE="notepadrs-${VERSION}-linux-x86_64"
           mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/rseditor" "$STAGE/"
+          cp "target/${TARGET}/release/notepadrs" "$STAGE/"
           cp README.md "$STAGE/"
-          cp packaging/linux/rseditor.desktop "$STAGE/"
+          cp packaging/linux/notepadrs.desktop "$STAGE/"
           cp -r samples "$STAGE/samples"
           tar -czf "${{ matrix.archive }}" "$STAGE"
         env:
@@ -76,9 +76,9 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          STAGE="rseditor-${VERSION}-windows-x86_64"
+          STAGE="notepadrs-${VERSION}-windows-x86_64"
           mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/rseditor.exe" "$STAGE/"
+          cp "target/${TARGET}/release/notepadrs.exe" "$STAGE/"
           cp README.md "$STAGE/"
           cp -r samples "$STAGE/samples"
           7z a "${{ matrix.archive }}" "$STAGE"
@@ -91,9 +91,9 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${GITHUB_REF_NAME#v}"
-          STAGE="rseditor-${VERSION}-macos-arm64"
+          STAGE="notepadrs-${VERSION}-macos-arm64"
           mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/rseditor" "$STAGE/"
+          cp "target/${TARGET}/release/notepadrs" "$STAGE/"
           cp README.md "$STAGE/"
           cp -r samples "$STAGE/samples"
           zip -r "${{ matrix.archive }}" "$STAGE"

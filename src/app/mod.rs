@@ -19,7 +19,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 
-pub const APP_NAME: &str = "RS Editor";
+pub const APP_NAME: &str = "NotepadRS";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// One open document tab.
@@ -1442,7 +1442,7 @@ impl EditorApp {
         );
         push("Tools", "Settings…", "Ctrl+,", Cmd::OpenSettings);
         push("Help", "Keyboard Shortcuts", "F1", Cmd::OpenShortcuts);
-        push("Help", "About RS Editor", "", Cmd::OpenAbout);
+        push("Help", "About NotepadRS", "", Cmd::OpenAbout);
         items
     }
 

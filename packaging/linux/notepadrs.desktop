@@ -1,10 +1,10 @@
 [Desktop Entry]
 Type=Application
-Name=RS Editor
+Name=NotepadRS
 Comment=Modern native text editor with GPU and CPU rendering
-Exec=rseditor %F
+Exec=notepadrs %F
 Terminal=false
 Categories=Utility;TextEditor;Development;
 MimeType=text/plain;text/x-rust;text/x-python;application/json;text/markdown;
 StartupNotify=true
-StartupWMClass=rseditor
+StartupWMClass=notepadrs

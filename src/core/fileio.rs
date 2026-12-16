@@ -884,7 +884,7 @@ mod tests {
     use std::io::Cursor;
 
     fn temp_path(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join("rseditor_fileio_tests");
+        let dir = std::env::temp_dir().join("notepadrs_fileio_tests");
         let _ = std::fs::create_dir_all(&dir);
         dir.join(name)
     }

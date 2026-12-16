@@ -7,5 +7,5 @@
 # local tooling (fast-anything install)
 .tools/
 target-fa/
-rseditor-bench.exe
+notepadrs-bench.exe
 .fast-anything/

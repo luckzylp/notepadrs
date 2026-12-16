@@ -352,7 +352,7 @@ mod tests {
             ..Default::default()
         };
         let mut out = ctx.run_ui(input, |ui| {
-            ui.label("Hello 世界 — rs editor");
+            ui.label("Hello 世界 — NotepadRS");
         });
         out.textures_delta.clear();
         let h = row_height(&ctx, 14.5);

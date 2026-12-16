@@ -264,12 +264,12 @@ mod tests {
         let mut f = FoldInfo::default();
         f.refresh(&doc, 4);
         f.toggle(1);
-        doc.insert_at_cursor("// x", rseditor_edit());
+        doc.insert_at_cursor("// x", notepadrs_edit());
         f.refresh(&doc, 4);
         assert!(f.is_collapsed(1));
     }
 
-    fn rseditor_edit() -> crate::core::document::EditKind {
+    fn notepadrs_edit() -> crate::core::document::EditKind {
         crate::core::document::EditKind::Other
     }
 }

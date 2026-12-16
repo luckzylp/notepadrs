@@ -1,6 +1,6 @@
 # Performance, memory and startup benchmarks
 
-The suite lives in `src/bin/rseditor-bench.rs` and is also exposed as
+The suite lives in `src/bin/notepadrs-bench.rs` and is also exposed as
 `cargo bench --bench performance`. It uses the real engine thread, the real software
 rasterizer and the real file I/O code; every line of output is either:
 
@@ -9,9 +9,9 @@ rasterizer and the real file I/O code; every line of output is either:
 - `measure.*` — timings, throughput and allocation peaks (noisy, especially on Windows).
 
 ```bash
-cargo run --release --bin rseditor-bench
-cargo run --release --bin rseditor-bench -- --only io   # startup | io | highlight | search | render
-RSEDITOR_BENCH_PROCESS=1 cargo run --release --bin rseditor-bench -- --only startup
+cargo run --release --bin notepadrs-bench
+cargo run --release --bin notepadrs-bench -- --only io   # startup | io | highlight | search | render
+NOTEPADRS_BENCH_PROCESS=1 cargo run --release --bin notepadrs-bench -- --only startup
 ```
 
 The last command additionally measures real process start-up (spawning the release binary

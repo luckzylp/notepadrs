@@ -1,4 +1,4 @@
-//! A small demo file for RS Editor — syntax highlighting, line numbers and the minimap.
+//! A small demo file for NotepadRS — syntax highlighting, line numbers and the minimap.
 use std::collections::HashMap;
 use std::fmt;
 
@@ -14,7 +14,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            name: "rseditor-demo".to_string(),
+            name: "notepadrs-demo".to_string(),
             port: 8080,
             retries: 3,
             verbose: false,

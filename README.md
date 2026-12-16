@@ -1,4 +1,4 @@
-# RS Editor
+# NotepadRS
 
 A modern, cross-platform, **native** text editor written in Rust with a rich feature
 set for large files, multi-caret editing, hex editing, folder-wide search and replace,
@@ -16,7 +16,7 @@ The default rendering mode is **Auto**: it tries the GPU backend first and falls
 the CPU rasterizer (with a toast) when no usable adapter is available. Set Auto / GPU /
 CPU in *Settings → Rendering* (restart applies the change) or `--renderer auto|gpu|cpu`.
 
-![RS Editor: self-drawn title bar, find/replace, folding gutter markers and explorer sidebar](docs/screenshots/editor-find-sidebar.png)
+![NotepadRS: self-drawn title bar, find/replace, folding gutter markers and explorer sidebar](docs/screenshots/editor-find-sidebar.png)
 
 ## Highlights
 
@@ -36,7 +36,7 @@ CPU in *Settings → Rendering* (restart applies the change) or `--renderer auto
 | **Encodings** | Auto-detection: BOM → UTF-16 NUL sniffing → strict streaming UTF-8 → `chardetng` legacy detection; convert/reload with a comprehensive encoding set: ANSI, UTF-8 / UTF-8-BOM / UTF-16 LE/BE (with or without BOM) / UCS-2, GBK, GB18030, Big5, Shift-JIS, EUC-JP, ISO-2022-JP, EUC-KR, Windows-1250…1258 & 874, ISO-8859-2…16, KOI8-R/U, IBM866, Macintosh, X-Mac-Cyrillic (Encoding menu or status-bar picker) |
 | **Fonts** | `fontdb` enumerates installed families; Settings → Fonts picks any UI font and any editor monospace font (applied live, persisted) with a CJK fallback |
 | **UI** | Self-drawn frameless title bar on every platform, conventional menu bar (File / Edit / Search / View / Encoding / Tools / Help; Settings lives under Tools), Find in Files dialog, print preview, font-aware Settings, welcome screen, command palette, shortcuts reference, explorer sidebar, minimap, status bar, toasts, procedural vector icons |
-| **Window chrome** | Title bar drag (`StartDrag`), double-click maximise, minimise / maximise-restore / close, 8-way border resize grips (`BeginResize`) via egui viewport commands; GNOME `button-layout` aware window buttons (Wayland & X11) drawn as **traffic-light circles** on GNOME sessions (standard rectangles elsewhere, `RSEDITOR_BUTTON_STYLE=traffic` or `standard` overrides); rounded corners (Windows 11 DWM, transparent composited GPU surfaces elsewhere); **no console window** in Windows release builds |
+| **Window chrome** | Title bar drag (`StartDrag`), double-click maximise, minimise / maximise-restore / close, 8-way border resize grips (`BeginResize`) via egui viewport commands; GNOME `button-layout` aware window buttons (Wayland & X11) drawn as **traffic-light circles** on GNOME sessions (standard rectangles elsewhere, `NOTEPADRS_BUTTON_STYLE=traffic` or `standard` overrides); rounded corners (Windows 11 DWM, transparent composited GPU surfaces elsewhere); **no console window** in Windows release builds |
 | **Themes** | Midnight, Eighties, Solarized Dark, Daylight, Solarized Light — each pairing a syntect colour scheme with matching chrome |
 | **Large files** | 64 KiB chunked streaming read/write, chunked literal and regex search over the rope, large-file mode (no syntax highlight or wrap) above 2,000,000 characters |
 | **Rendering** | Auto (GPU first, CPU fallback) / GPU (`wgpu`) / CPU (optimized software rasterizer) selectable in Settings → Rendering or `--renderer auto|gpu|cpu` |
@@ -103,13 +103,13 @@ Engine worker thread — src/engine.rs + src/app/mod.rs
   Unity/Pantheon/Budgie and parses tokens (`appmenu`, `icon`, `menu`, `spacer` ignored):
   `appmenu:minimize,maximize,close` (right), `appmenu:close`, `close,minimize,maximize:`
   (left), etc. Fallbacks: GNOME default `appmenu:close`, right-side buttons otherwise;
-  macOS left `close,minimize,maximize`. `RSEDITOR_BUTTON_LAYOUT` or Settings → Window
+  macOS left `close,minimize,maximize`. `NOTEPADRS_BUTTON_LAYOUT` or Settings → Window
   ("Title bar buttons") override detection. On GNOME sessions (`XDG_CURRENT_DESKTOP` /
   `XDG_SESSION_DESKTOP` / `DESKTOP_SESSION` contain gnome/ubuntu/unity/pantheon/budgie/
   pop) the three window buttons are drawn in the **system traffic-light style** — red
   close, yellow minimize, green maximize/restore circles that reveal their glyph on
   hover and mute when the window is unfocused; placement still follows the GNOME layout.
-  `RSEDITOR_BUTTON_STYLE=traffic|standard` forces either style.
+  `NOTEPADRS_BUTTON_STYLE=traffic|standard` forces either style.
 - **Rounded corners** (`Settings::rounded_corners`): Windows 11 uses DWM
   (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`, border colour cleared) for both
   backends; Linux (Wayland/X11) and macOS with the GPU backend use a transparent window,
@@ -122,7 +122,7 @@ Engine worker thread — src/engine.rs + src/app/mod.rs
 
 The table below summarizes the implemented capabilities:
 
-| Capability | RS Editor |
+| Capability | NotepadRS |
 |---|---|
 | Multi-tab editing, undo/redo, line ops, comment toggle | ✅ |
 | Sort lines, convert case, tabs ↔ spaces, trim whitespace | ✅ |
@@ -191,7 +191,7 @@ sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
 cargo run --release                                              # welcome screen
 cargo run --release -- samples/rust_demo.rs                      # open files
 cargo run --release -- --renderer cpu --theme Daylight samples/notes.md
-./target/release/rseditor --screenshot shot.png samples/rust_demo.rs   # headless PNG
+./target/release/notepadrs --screenshot shot.png samples/rust_demo.rs   # headless PNG
 ```
 
 CLI options: `--renderer auto|gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `--smoke-test`,
@@ -199,9 +199,9 @@ CLI options: `--renderer auto|gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `-
 
 ### Configuration
 
-JSON settings in the platform config directory (`%APPDATA%\rseditor\config.json`,
-`~/Library/Application Support/rseditor/config.json`, `~/.config/rseditor/config.json`);
-`RSEDITOR_CONFIG_DIR` redirects it. Stored: theme, font size, renderer, editor toggles,
+JSON settings in the platform config directory (`%APPDATA%\notepadrs\config.json`,
+`~/Library/Application Support/notepadrs/config.json`, `~/.config/notepadrs/config.json`);
+`NOTEPADRS_CONFIG_DIR` redirects it. Stored: theme, font size, renderer, editor toggles,
 tab width, recent files, window size, `button_layout`, `rounded_corners`, `ui_font`,
 `editor_font`. Unknown/missing fields are tolerated.
 
@@ -212,8 +212,8 @@ tab width, recent files, window size, `button_layout`, `rounded_corners`, `ui_fo
   (ubuntu/windows/macos): `cargo test --all-targets`, `cargo build --release`, real-window
   smoke test with the CPU rasterizer (`xvfb-run` on Linux), screenshot artifacts.
 - **`release.yml`** — on `v*` tags: builds Linux x86_64, Windows x86_64 and macOS arm64
-  release binaries, packages `rseditor-<version>-<platform>.{tar.gz,zip}` with README,
-  samples and `packaging/linux/rseditor.desktop`, uploads artifacts and publishes a
+  release binaries, packages `notepadrs-<version>-<platform>.{tar.gz,zip}` with README,
+  samples and `packaging/linux/notepadrs.desktop`, uploads artifacts and publishes a
   GitHub Release with generated notes.
 
 Reproduce locally:
@@ -223,7 +223,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo build --release
-./target/release/rseditor --renderer cpu --smoke-test --frames 6 samples/rust_demo.rs
+./target/release/notepadrs --renderer cpu --smoke-test --frames 6 samples/rust_demo.rs
 ```
 
 ## Keyboard & mouse
@@ -253,7 +253,7 @@ window border drag to resize.
 
 ## Benchmarks
 
-`src/bin/rseditor-bench.rs` (also `cargo bench --bench performance`) measures startup,
+`src/bin/notepadrs-bench.rs` (also `cargo bench --bench performance`) measures startup,
 file open/save (UTF-8, UTF-16, GBK), allocation peaks, editing latency, tree-sitter vs
 syntect highlighting, search and CPU-renderer frame cost. Output uses `check.*` lines
 (deterministic checksums) and `measure.*` lines (timings). See
@@ -261,8 +261,8 @@ syntect highlighting, search and CPU-renderer frame cost. Output uses `check.*` 
 fast-anything before/after comparison.
 
 ```bash
-cargo run --release --bin rseditor-bench
-cargo run --release --bin rseditor-bench -- --only render   # startup|io|highlight|search|render
+cargo run --release --bin notepadrs-bench
+cargo run --release --bin notepadrs-bench -- --only render   # startup|io|highlight|search|render
 ```
 
 ## Testing

@@ -1,15 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-//! RS Editor — a modern, cross-platform text editor.
+//! NotepadRS — a modern, cross-platform text editor.
 //!
 //! Native Rust + egui, no web technology. Supports GPU (`wgpu`) and pure CPU
 //! (`softbuffer` software rasterizer) rendering.
 
-use rseditor::app::{EditorApp, APP_NAME, APP_VERSION};
-use rseditor::core::fonts;
-use rseditor::core::settings::{RendererKind, Settings};
-use rseditor::core::syntax::SyntaxManager;
-use rseditor::core::theme::Palette;
-use rseditor::headless::Headless;
+use notepadrs::app::{EditorApp, APP_NAME, APP_VERSION};
+use notepadrs::core::fonts;
+use notepadrs::core::settings::{RendererKind, Settings};
+use notepadrs::core::syntax::SyntaxManager;
+use notepadrs::core::theme::Palette;
+use notepadrs::headless::Headless;
 use std::path::PathBuf;
 
 struct Cli {
@@ -53,7 +53,7 @@ fn print_help() {
 A modern, native, cross-platform text editor written in Rust (no web technology).
 
 USAGE:
-    rseditor [OPTIONS] [FILES]...
+    notepadrs [OPTIONS] [FILES]...
 
 OPTIONS:
     --renderer <auto|gpu|cpu>
@@ -70,9 +70,9 @@ OPTIONS:
     -V, --version            Print the version
 
 EXAMPLES:
-    rseditor samples/rust_demo.rs
-    rseditor --renderer auto --theme Daylight samples/notes.md
-    rseditor --screenshot shot.png --theme Midnight samples/rust_demo.rs
+    notepadrs samples/rust_demo.rs
+    notepadrs --renderer auto --theme Daylight samples/notes.md
+    notepadrs --screenshot shot.png --theme Midnight samples/rust_demo.rs
 "#
     );
 }
@@ -170,7 +170,7 @@ fn main() {
     let cli = match parse_args() {
         Ok(c) => c,
         Err(err) => {
-            eprintln!("rseditor: {err}\n\nRun 'rseditor --help' for usage.");
+            eprintln!("notepadrs: {err}\n\nRun 'notepadrs --help' for usage.");
             std::process::exit(2);
         }
     };
@@ -214,7 +214,7 @@ fn main() {
                     h.state().palette.name
                 ),
                 Err(e) => {
-                    eprintln!("rseditor: failed to save screenshot: {e}");
+                    eprintln!("notepadrs: failed to save screenshot: {e}");
                     std::process::exit(1);
                 }
             }
@@ -252,8 +252,8 @@ fn main() {
         app.open_path(f);
     }
     // The engine worker thread owns all logic; the UI thread only paints and sends actions.
-    let engine = rseditor::engine::Engine::spawn(ctx.clone(), app, true);
-    let cfg = rseditor::render::RunConfig {
+    let engine = notepadrs::engine::Engine::spawn(ctx.clone(), app, true);
+    let cfg = notepadrs::render::RunConfig {
         window_size: (settings.window_size[0], settings.window_size[1]),
         smoke_frames: if cli.smoke {
             Some(cli.frames.unwrap_or(6))
@@ -262,8 +262,8 @@ fn main() {
         },
         rounded_corners: settings.rounded_corners,
     };
-    if let Err(err) = rseditor::render::run(ctx, engine, mode, cfg) {
-        eprintln!("rseditor: {err}");
+    if let Err(err) = notepadrs::render::run(ctx, engine, mode, cfg) {
+        eprintln!("notepadrs: {err}");
         std::process::exit(1);
     }
 }

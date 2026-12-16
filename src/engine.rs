@@ -27,14 +27,14 @@ impl Engine {
         let state_for_thread = Arc::clone(&state);
         let ctx_for_thread = ctx.clone();
         let join = std::thread::Builder::new()
-            .name("rseditor-engine".into())
+            .name("notepadrs-engine".into())
             .spawn(move || engine_loop(rx, state_for_thread, ctx_for_thread))
             .expect("failed to spawn engine thread");
         if background_fonts {
             let tx_fonts = tx.clone();
             let ctx_fonts = ctx.clone();
             let _ = std::thread::Builder::new()
-                .name("rseditor-fonts".into())
+                .name("notepadrs-fonts".into())
                 .spawn(move || {
                     let (ui, mono) = crate::core::fonts::list_families();
                     let _ = tx_fonts.send(Action::FontFamiliesLoaded(ui, mono));

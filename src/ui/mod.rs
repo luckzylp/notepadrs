@@ -1458,7 +1458,7 @@ impl UiFrame<'_> {
                 ui.close();
             }
             ui.separator();
-            if menu_btn(ui, "About RS Editor", "", true) {
+            if menu_btn(ui, "About NotepadRS", "", true) {
                 pending.push(Cmd::OpenAbout);
                 ui.close();
             }
@@ -2698,7 +2698,7 @@ impl UiFrame<'_> {
         painter.text(
             pos2(card.center().x, card.top() + 134.0),
             Align2::CENTER_CENTER,
-            "Drop to open in RS Editor",
+            "Drop to open in NotepadRS",
             FontId::proportional(19.0),
             palette.text,
         );
@@ -3352,7 +3352,7 @@ impl UiFrame<'_> {
                 .collect(),
         };
         let title = match target {
-            CloseTarget::Quit => "Quit RS Editor",
+            CloseTarget::Quit => "Quit NotepadRS",
             CloseTarget::Tab(_) => "Close Document",
             CloseTarget::All => "Close All Documents",
         };
@@ -3804,7 +3804,7 @@ impl UiFrame<'_> {
             &palette,
             chrome,
             egui::Id::new("about_window"),
-            "About RS Editor",
+            "About NotepadRS",
             vec2(540.0, 480.0),
             vec2(420.0, 280.0),
             |ui| {

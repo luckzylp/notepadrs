@@ -1,8 +1,8 @@
 //! Large-file integration tests: streaming open/save, memory-friendly chunked search,
 //! editing near the end of a ~18 MB buffer, and UTF-16 round-tripping.
 
-use rseditor::core::document::{Document, EditKind, Encoding, Eol};
-use rseditor::core::search::{SearchEngine, SearchOptions, MATCH_LIMIT};
+use notepadrs::core::document::{Document, EditKind, Encoding, Eol};
+use notepadrs::core::search::{SearchEngine, SearchOptions, MATCH_LIMIT};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -10,7 +10,7 @@ use std::time::Instant;
 const TOTAL_LINES: usize = 240_000;
 
 fn work_dir() -> PathBuf {
-    let d = std::env::temp_dir().join("rseditor_large_tests");
+    let d = std::env::temp_dir().join("notepadrs_large_tests");
     let _ = std::fs::create_dir_all(&d);
     d
 }

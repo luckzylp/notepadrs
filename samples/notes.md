@@ -1,4 +1,4 @@
-# RS Editor — Release Notes
+# NotepadRS — Release Notes
 
 > A fast, modern, native text editor built with **Rust** and **egui** — no web technology.
 
@@ -21,7 +21,7 @@
 
 ```rust
 fn main() {
-    println!("Hello from RS Editor!");
+    println!("Hello from NotepadRS!");
 }
 ```
 
