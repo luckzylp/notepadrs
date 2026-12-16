@@ -218,7 +218,14 @@ fn bench_startup() {
     measure("startup.frame_tess_ms", median_ms(tess), "ms");
     measure("startup.frame_paint_ms", median_ms(paint), "ms");
 
-    // 3. Real process startup (release binary), when available.
+    // 3. Real process startup (release binary). Disabled by default because spawning GUI
+    // processes adds seconds of variance to every run; pass `--process` (or set
+    // RSEDITOR_BENCH_PROCESS=1) to include it.
+    let with_process = std::env::args().any(|a| a == "--process")
+        || std::env::var_os("RSEDITOR_BENCH_PROCESS").is_some();
+    if !with_process {
+        return;
+    }
     let bin = std::env::var_os("RSEDITOR_BIN")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
