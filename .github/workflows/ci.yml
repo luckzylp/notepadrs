@@ -44,6 +44,12 @@ jobs:
       - name: Clippy (warnings are errors)
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Cross-platform type check (Linux + macOS)
+        run: |
+          rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin
+          cargo check --target x86_64-unknown-linux-gnu
+          cargo check --target aarch64-apple-darwin
+
   test:
     name: Test & build (${{ matrix.os }})
     strategy:

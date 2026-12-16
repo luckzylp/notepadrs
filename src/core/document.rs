@@ -72,6 +72,14 @@ pub enum Encoding {
     Utf16Le,
     Utf16Be,
     Utf8Lossy,
+    Gbk,
+    Gb18030,
+    Big5,
+    ShiftJis,
+    EucJp,
+    EucKr,
+    Windows1252,
+    Windows1251,
 }
 
 impl Encoding {
@@ -82,7 +90,108 @@ impl Encoding {
             Encoding::Utf16Le => "UTF-16 LE",
             Encoding::Utf16Be => "UTF-16 BE",
             Encoding::Utf8Lossy => "UTF-8 (lossy)",
+            Encoding::Gbk => "GBK",
+            Encoding::Gb18030 => "GB18030",
+            Encoding::Big5 => "Big5",
+            Encoding::ShiftJis => "Shift-JIS",
+            Encoding::EucJp => "EUC-JP",
+            Encoding::EucKr => "EUC-KR",
+            Encoding::Windows1252 => "Windows-1252",
+            Encoding::Windows1251 => "Windows-1251",
         }
+    }
+
+    /// Every encoding offered in the encoding menus (UTF-8 lossy is internal only).
+    pub fn all() -> [Encoding; 11] {
+        [
+            Encoding::Utf8,
+            Encoding::Utf8Bom,
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+            Encoding::Gbk,
+            Encoding::Gb18030,
+            Encoding::Big5,
+            Encoding::ShiftJis,
+            Encoding::EucJp,
+            Encoding::EucKr,
+            Encoding::Windows1252,
+        ]
+    }
+
+    /// True for the encodings handled natively by the streaming UTF-16 codec.
+    pub fn is_utf16(self) -> bool {
+        matches!(self, Encoding::Utf16Le | Encoding::Utf16Be)
+    }
+
+    /// True for the legacy (code-page) encodings handled through `encoding_rs`.
+    pub fn is_legacy(self) -> bool {
+        self.codec().is_some()
+    }
+
+    /// The `encoding_rs` codec for legacy encodings; `None` for Unicode ones.
+    pub fn codec(self) -> Option<&'static encoding_rs::Encoding> {
+        Some(match self {
+            Encoding::Gbk => encoding_rs::GBK,
+            Encoding::Gb18030 => encoding_rs::GB18030,
+            Encoding::Big5 => encoding_rs::BIG5,
+            Encoding::ShiftJis => encoding_rs::SHIFT_JIS,
+            Encoding::EucJp => encoding_rs::EUC_JP,
+            Encoding::EucKr => encoding_rs::EUC_KR,
+            Encoding::Windows1252 => encoding_rs::WINDOWS_1252,
+            Encoding::Windows1251 => encoding_rs::WINDOWS_1251,
+            _ => return None,
+        })
+    }
+
+    /// Map an `encoding_rs` codec (e.g. from auto-detection) back to an `Encoding`.
+    pub fn from_codec(codec: &'static encoding_rs::Encoding) -> Encoding {
+        if codec == encoding_rs::GBK {
+            Encoding::Gbk
+        } else if codec == encoding_rs::GB18030 {
+            Encoding::Gb18030
+        } else if codec == encoding_rs::BIG5 {
+            Encoding::Big5
+        } else if codec == encoding_rs::SHIFT_JIS {
+            Encoding::ShiftJis
+        } else if codec == encoding_rs::EUC_JP {
+            Encoding::EucJp
+        } else if codec == encoding_rs::EUC_KR {
+            Encoding::EucKr
+        } else if codec == encoding_rs::WINDOWS_1251 {
+            Encoding::Windows1251
+        } else if codec == encoding_rs::UTF_8 {
+            Encoding::Utf8
+        } else if codec == encoding_rs::UTF_16LE {
+            Encoding::Utf16Le
+        } else if codec == encoding_rs::UTF_16BE {
+            Encoding::Utf16Be
+        } else {
+            Encoding::Windows1252
+        }
+    }
+
+    /// Parse a user-facing label or alias ("gbk", "utf8", "utf-16le", "shift_jis", …).
+    pub fn from_label(s: &str) -> Option<Encoding> {
+        let key: String = s
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        Some(match key.as_str() {
+            "utf8" | "utf8nobom" => Encoding::Utf8,
+            "utf8bom" | "utf8withbom" => Encoding::Utf8Bom,
+            "utf16le" | "utf16" => Encoding::Utf16Le,
+            "utf16be" => Encoding::Utf16Be,
+            "gbk" | "cp936" | "ms936" => Encoding::Gbk,
+            "gb18030" | "gb2312" => Encoding::Gb18030,
+            "big5" | "cp950" => Encoding::Big5,
+            "shiftjis" | "sjis" | "cp932" => Encoding::ShiftJis,
+            "eucjp" => Encoding::EucJp,
+            "euckr" | "cp949" => Encoding::EucKr,
+            "windows1252" | "cp1252" | "latin1" | "iso88591" => Encoding::Windows1252,
+            "windows1251" | "cp1251" => Encoding::Windows1251,
+            _ => return None,
+        })
     }
 }
 
@@ -110,6 +219,30 @@ pub struct LineStats {
     pub words: usize,
 }
 
+/// Rectangular selection in (line, column) coordinates (column / block mode).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockSel {
+    /// Anchor corner (line, column), both 0-based.
+    pub anchor: (usize, usize),
+    /// Moving corner (line, column).
+    pub cursor: (usize, usize),
+}
+
+impl BlockSel {
+    /// Normalized rectangle `(first_line, first_col, last_line, last_col)` inclusive.
+    pub fn normalized(&self) -> (usize, usize, usize, usize) {
+        let (al, ac) = self.anchor;
+        let (cl, cc) = self.cursor;
+        let (l0, l1) = if al <= cl { (al, cl) } else { (cl, al) };
+        let (c0, c1) = if ac <= cc { (ac, cc) } else { (cc, ac) };
+        (l0, c0, l1, c1)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.cursor
+    }
+}
+
 /// A single open text document.
 #[derive(Clone)]
 pub struct Document {
@@ -130,6 +263,10 @@ pub struct Document {
     pub anchor: Option<usize>,
     /// Preferred column for vertical cursor movement.
     pub goal_col: Option<usize>,
+    /// Rectangular (column / block) selection, also known as column mode.
+    pub block: Option<BlockSel>,
+    /// Additional carets for multi-caret editing (char positions, excluding `cursor`).
+    pub extra_carets: Vec<usize>,
 
     undo_stack: Vec<EditRecord>,
     redo_stack: Vec<EditRecord>,
@@ -171,6 +308,8 @@ impl Document {
             cursor: 0,
             anchor: None,
             goal_col: None,
+            block: None,
+            extra_carets: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_kind: None,
@@ -193,8 +332,15 @@ impl Document {
     }
 
     /// Open a file from disk using streaming decoding (supports files of any size).
+    /// The encoding is auto-detected (BOM, UTF-16 heuristics, UTF-8 validation,
+    /// charset detection).
     pub fn open(path: &Path) -> Result<Self, String> {
-        let loaded = fileio::load_file(path)?;
+        Self::open_with_encoding(path, None)
+    }
+
+    /// Open a file forcing an encoding (manual "Reload with Encoding").
+    pub fn open_with_encoding(path: &Path, forced: Option<Encoding>) -> Result<Self, String> {
+        let loaded = fileio::load_file_with(path, forced)?;
         let mut doc = Self::new_untitled(1);
         doc.rope = loaded.rope;
         doc.path = Some(path.to_path_buf());
@@ -975,6 +1121,297 @@ impl Document {
     }
 
     // ------------------------------------------------------------------
+    // Block (column) selection and multi-caret editing
+    // ------------------------------------------------------------------
+
+    /// Characters of `line` covered by the column rectangle `[c0, c1)`, clamped to the
+    /// line (without its newline).
+    fn block_line_range(&self, line: usize, c0: usize, c1: usize) -> (usize, usize) {
+        let ls = self.line_start(line);
+        let line_chars = self.line_chars(line).saturating_sub(usize::from(
+            self.line_text(line).is_empty()
+                && self.line_end_with_newline(line) > self.line_end(line)
+                && false,
+        ));
+        // `line_chars` counts the newline for rope lines that have one; clamp to the
+        // visible text length without newline.
+        let text_len = self.line_text(line).chars().count();
+        let _ = line_chars;
+        let start = ls + c0.min(text_len);
+        let end = ls + c1.min(text_len);
+        (start, end.max(start))
+    }
+
+    /// The current block selection rectangle if a non-empty block is active.
+    pub fn active_block(&self) -> Option<BlockSel> {
+        self.block.filter(|b| !b.is_empty())
+    }
+
+    /// Text inside a block selection: one line per row, separated by `\n`.
+    pub fn block_text(&self, b: &BlockSel) -> String {
+        let (l0, c0, l1, c1) = b.normalized();
+        let mut out = Vec::new();
+        let l1 = l1.min(self.len_lines().saturating_sub(1));
+        for line in l0..=l1.min(self.len_lines().saturating_sub(1)) {
+            let (s, e) = self.block_line_range(line, c0, c1);
+            out.push(self.rope.slice(s..e).to_string());
+        }
+        out.join("\n")
+    }
+
+    /// Text that Copy / Cut should place on the clipboard (block, selection, or empty).
+    pub fn clipboard_text(&self) -> String {
+        if let Some(b) = self.active_block() {
+            self.block_text(&b)
+        } else {
+            self.selected_text()
+        }
+    }
+
+    /// Delete the rectangular block and return the removed text.
+    pub fn delete_block(&mut self, b: &BlockSel) -> String {
+        let removed = self.block_text(b);
+        let (l0, c0, l1, c1) = b.normalized();
+        let last_line = l1.min(self.len_lines().saturating_sub(1));
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for line in l0..=last_line {
+            let (s, e) = self.block_line_range(line, c0, c1);
+            if e > s {
+                edits.push((s, e, String::new()));
+            }
+        }
+        if !edits.is_empty() {
+            self.apply_multi_edits(&edits);
+        }
+        let ls = self.line_start(l0.min(self.len_lines() - 1));
+        let text_len = self.line_text(l0.min(self.len_lines() - 1)).chars().count();
+        self.cursor = ls + c0.min(text_len);
+        self.anchor = None;
+        self.goal_col = None;
+        self.block = None;
+        self.extra_carets.clear();
+        removed
+    }
+
+    /// Replace the rectangular block on every covered line with `text` (typing in
+    /// column mode). Leaves the caret after the inserted text on the first line.
+    pub fn replace_block(&mut self, b: &BlockSel, text: &str) -> bool {
+        let (l0, c0, l1, c1) = b.normalized();
+        let last_line = l1.min(self.len_lines().saturating_sub(1));
+        let new_len = text.chars().count();
+        let old_len = self.rope.len_chars();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for line in l0..=last_line {
+            let (s, e) = self.block_line_range(line, c0, c1);
+            edits.push((s, e, text.to_string()));
+        }
+        if edits.is_empty() {
+            self.block = None;
+            return false;
+        }
+        let caret_anchor = edits[0].0;
+        self.apply_multi_edits(&edits);
+        // Number of inserted chars before the caret (only edits on the first line).
+        let delta = new_len as isize - (edits[0].1 - edits[0].0) as isize;
+        let target = if new_len >= (edits[0].1 - edits[0].0) {
+            (caret_anchor as isize + new_len as isize).max(0) as usize
+        } else {
+            (self.cursor as isize).max(0) as usize
+        };
+        let _ = delta;
+        let _ = old_len;
+        self.cursor = target.min(self.len_chars());
+        self.anchor = None;
+        self.goal_col = None;
+        self.block = None;
+        self.extra_carets.clear();
+        true
+    }
+
+    /// Insert `text` at every caret (multi-caret), as one undoable edit.
+    fn insert_at_carets(&mut self, text: &str, _kind: EditKind) -> bool {
+        let n = text.chars().count();
+        let mut positions = self.extra_carets.clone();
+        positions.push(self.cursor);
+        let len = self.len_chars();
+        for p in &mut positions {
+            *p = (*p).min(len);
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        let primary = self.cursor.min(len);
+        let edits: Vec<(usize, usize, String)> = positions
+            .iter()
+            .map(|&p| (p, p, text.to_string()))
+            .collect();
+        self.apply_multi_edits(&edits);
+        // Shift all carets by the inserted text after them.
+        let mut new_positions = Vec::with_capacity(positions.len());
+        for (i, &p) in positions.iter().enumerate() {
+            new_positions.push(p + (i + 1) * n);
+        }
+        let mut new_cursor = primary;
+        let mut extras = Vec::new();
+        for (pos, old) in new_positions.into_iter().zip(positions.iter()) {
+            if *old == primary {
+                new_cursor = pos;
+            } else {
+                extras.push(pos);
+            }
+        }
+        self.cursor = new_cursor.min(self.len_chars());
+        self.anchor = None;
+        self.extra_carets = extras;
+        true
+    }
+
+    fn delete_at_carets(&mut self, back: bool) -> bool {
+        let len = self.len_chars();
+        let mut positions = self.extra_carets.clone();
+        positions.push(self.cursor);
+        for p in &mut positions {
+            *p = (*p).min(len);
+        }
+        positions.sort_unstable();
+        positions.dedup();
+        let primary_old = self.cursor.min(len);
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut removed_before = 0usize;
+        let mut mapped: Vec<usize> = Vec::with_capacity(positions.len());
+        for &p in &positions {
+            if back {
+                if p > 0 {
+                    edits.push((p - 1, p, String::new()));
+                    mapped.push((p - 1 - removed_before).min(len));
+                    removed_before += 1;
+                } else {
+                    mapped.push(0);
+                }
+            } else if p < len {
+                edits.push((p, p + 1, String::new()));
+                mapped.push((p - removed_before).min(len));
+                removed_before += 1;
+            } else {
+                mapped.push((p - removed_before).min(len));
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        edits.sort_by_key(|e| e.0);
+        edits.dedup_by_key(|e| e.0);
+        self.apply_multi_edits(&edits);
+        let new_len = self.len_chars();
+        let primary_idx = positions
+            .iter()
+            .position(|&p| p == primary_old)
+            .unwrap_or(positions.len() - 1);
+        let mapped: Vec<usize> = mapped.into_iter().map(|p| p.min(new_len)).collect();
+        self.cursor = mapped.get(primary_idx).copied().unwrap_or(0);
+        self.extra_carets = mapped
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != primary_idx)
+            .map(|(_, p)| *p)
+            .collect();
+        self.anchor = None;
+        true
+    }
+
+    /// Unified text insertion used by the editor: replaces a block selection, inserts at
+    /// every caret in multi-caret mode, or replaces the normal selection/caret.
+    pub fn insert_text_smart(&mut self, text: &str, kind: EditKind) -> bool {
+        if let Some(b) = self.active_block() {
+            return self.replace_block(&b, text);
+        }
+        if !self.extra_carets.is_empty() {
+            return self.insert_at_carets(text, kind);
+        }
+        self.insert_at_cursor(text, kind);
+        true
+    }
+
+    /// Unified newline insertion (block mode replaces the block with newlines per line).
+    pub fn insert_newline_smart(&mut self, auto_indent: bool) -> bool {
+        if self.active_block().is_some() || !self.extra_carets.is_empty() {
+            return self.insert_text_smart("\n", EditKind::Other);
+        }
+        if auto_indent {
+            self.insert_newline_autoindent();
+        } else {
+            self.insert_at_cursor("\n", EditKind::Other);
+        }
+        true
+    }
+
+    /// Unified backspace (block → delete rectangle, multi-caret → per caret).
+    pub fn backspace_smart(&mut self) -> bool {
+        if let Some(b) = self.active_block() {
+            self.delete_block(&b);
+            return true;
+        }
+        if !self.extra_carets.is_empty() {
+            return self.delete_at_carets(true);
+        }
+        self.backspace()
+    }
+
+    /// Unified forward delete.
+    pub fn delete_forward_smart(&mut self) -> bool {
+        if let Some(b) = self.active_block() {
+            self.delete_block(&b);
+            return true;
+        }
+        if !self.extra_carets.is_empty() {
+            return self.delete_at_carets(false);
+        }
+        self.delete_forward()
+    }
+
+    /// Cut the current block / multi-caret selection, returning the text for the clipboard.
+    pub fn cut_smart(&mut self) -> String {
+        if let Some(b) = self.active_block() {
+            return self.delete_block(&b);
+        }
+        if !self.extra_carets.is_empty() && self.selection().is_none() {
+            let text = String::new();
+            self.delete_at_carets(true);
+            return text;
+        }
+        if let Some((s, e)) = self.selection() {
+            let text = self.rope.slice(s..e).to_string();
+            self.apply_edit(s, e, "", EditKind::Other);
+            return text;
+        }
+        String::new()
+    }
+
+    /// Horizontal caret movement: moves every caret in multi-caret mode.
+    pub fn move_carets_horizontal(&mut self, delta: isize, extend: bool) {
+        if !self.extra_carets.is_empty() && !extend && self.block.is_none() {
+            let len = self.len_chars();
+            let shift =
+                |p: usize| -> usize { ((p as isize) + delta).clamp(0, len as isize) as usize };
+            self.cursor = shift(self.cursor);
+            for p in &mut self.extra_carets {
+                *p = shift(*p);
+            }
+            self.anchor = None;
+            self.goal_col = None;
+            return;
+        }
+        self.extra_carets.clear();
+        let p = ((self.cursor as isize) + delta).clamp(0, self.len_chars() as isize) as usize;
+        self.move_cursor_to(p, extend);
+    }
+
+    /// Drop block selection and extra carets (normal caret/selection mode).
+    pub fn clear_extras(&mut self) {
+        self.block = None;
+        self.extra_carets.clear();
+    }
+
+    // ------------------------------------------------------------------
     // Text transformations (sort, case, tabs/spaces, encoding)
     // ------------------------------------------------------------------
 
@@ -1177,6 +1614,19 @@ impl Document {
         }
         self.disk_bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
         Ok(target)
+    }
+
+    /// Re-read the file from disk forcing `encoding` (re-decodes the bytes), clearing
+    /// undo history and adopting the requested encoding.
+    pub fn reload_with_encoding(&mut self, encoding: Encoding) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            return Err("Document is not backed by a file".into());
+        };
+        let fresh = Document::open_with_encoding(&path, Some(encoding))?;
+        let cursor = self.cursor.min(fresh.len_chars());
+        *self = fresh;
+        self.cursor = cursor;
+        Ok(())
     }
 
     /// Re-synchronise the text model after raw bytes were written to `path` by hex

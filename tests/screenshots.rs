@@ -1,11 +1,14 @@
-//! Renders real application frames headlessly through the CPU rasterizer and writes
-//! PNG screenshots into `target/screenshots/`. Also doubles as an end-to-end UI smoke test.
+//! Renders real application frames (UI thread + engine thread + CPU rasterizer)
+//! headlessly and writes PNG screenshots into `target/screenshots/`.
 
-use rseditor::app::Cmd;
+use egui::{Key, Modifiers};
+use rseditor::app::{Action, Cmd};
+use rseditor::core::search::SearchOptions;
 use rseditor::core::theme::Palette;
 use rseditor::headless::Headless;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
+use std::time::Duration;
 
 fn init_env() {
     static ONCE: Once = Once::new();
@@ -19,6 +22,18 @@ fn init_env() {
 fn new_headless(palette: Palette, w: u32, h: u32) -> Headless {
     init_env();
     Headless::new(palette, w, h)
+}
+
+fn run(h: &Headless, cmd: Cmd) {
+    h.act(Action::Cmd(cmd));
+}
+
+fn set_find(h: &Headless, query: &str, replacement: &str, opts: SearchOptions) {
+    h.act(Action::SetFind {
+        query: query.to_string(),
+        replacement: replacement.to_string(),
+        opts,
+    });
 }
 
 fn manifest_dir() -> PathBuf {
@@ -53,24 +68,19 @@ fn screenshot_welcome_midnight() {
 #[test]
 fn screenshot_editor_with_find_sidebar() {
     let mut h = new_headless(Palette::midnight(), 1440, 900);
-    let ctx = h.ctx.clone();
-    h.app.open_path(&samples_dir().join("rust_demo.rs"));
-    h.app.execute(Cmd::OpenFolder(samples_dir()), &ctx);
-    h.app.open_find(true);
-    h.app.find.query = "config".to_string();
-    h.app.find.replacement = "settings".to_string();
-    h.app.find.cache_key = None;
-    {
-        let tab = h.app.active_tab_mut().unwrap();
+    h.open_path(&samples_dir().join("rust_demo.rs"));
+    run(&h, Cmd::OpenFolder(samples_dir()));
+    run(&h, Cmd::Replace);
+    set_find(&h, "config", "settings", SearchOptions::default());
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
         let text = tab.doc.text();
         let start = char_index_of(&text, "pub struct Config");
         tab.doc.anchor = Some(start + 11);
         tab.doc.cursor = start + 17;
-        tab.view.reveal_cursor();
-    }
-    // Dismiss the initial find focus so the caret/selection renders active.
-    h.app.find.focus = None;
-    h.frames(4);
+        tab.reveal();
+    });
+    h.frames(6);
     let path = out_dir().join("02_editor_find_sidebar.png");
     h.save_png(&path).unwrap();
     println!("wrote {}", path.display());
@@ -79,17 +89,17 @@ fn screenshot_editor_with_find_sidebar() {
 #[test]
 fn screenshot_editor_daylight_python() {
     let mut h = new_headless(Palette::daylight(), 1440, 900);
-    h.app.open_path(&samples_dir().join("python_demo.py"));
-    {
-        let tab = h.app.active_tab_mut().unwrap();
+    h.open_path(&samples_dir().join("python_demo.py"));
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
         let text = tab.doc.text();
         let start = char_index_of(&text, "def run_tasks");
         let end = char_index_of(&text, "    done: list[str] = []")
             + "    done: list[str] = []".chars().count();
         tab.doc.cursor = end;
         tab.doc.anchor = Some(start);
-        tab.view.reveal_cursor();
-    }
+        tab.reveal();
+    });
     h.frames(4);
     let path = out_dir().join("03_editor_daylight_python.png");
     h.save_png(&path).unwrap();
@@ -99,14 +109,14 @@ fn screenshot_editor_daylight_python() {
 #[test]
 fn screenshot_command_palette() {
     let mut h = new_headless(Palette::midnight(), 1440, 900);
-    let ctx = h.ctx.clone();
-    h.app.open_path(&samples_dir().join("notes.md"));
+    h.open_path(&samples_dir().join("notes.md"));
     h.frames(2);
-    h.app.execute(Cmd::CommandPalette, &ctx);
-    if let Some(p) = h.app.palette_ui.as_mut() {
+    h.press_key(Key::P, Modifiers::COMMAND | Modifiers::SHIFT, None);
+    h.frames(2);
+    if let Some(p) = h.local.palette_ui.as_mut() {
         p.query = "theme".to_string();
     }
-    h.frames(14);
+    h.frames(10);
     let path = out_dir().join("04_command_palette.png");
     h.save_png(&path).unwrap();
     println!("wrote {}", path.display());
@@ -115,11 +125,10 @@ fn screenshot_command_palette() {
 #[test]
 fn screenshot_settings_window() {
     let mut h = new_headless(Palette::eighties(), 1440, 900);
-    let ctx = h.ctx.clone();
-    h.app.open_path(&samples_dir().join("data.json"));
+    h.open_path(&samples_dir().join("data.json"));
     h.frames(2);
-    h.app.execute(Cmd::OpenSettings, &ctx);
-    h.frames(14);
+    h.press_key(Key::Comma, Modifiers::COMMAND, None);
+    h.frames(12);
     let path = out_dir().join("05_settings_eighties.png");
     h.save_png(&path).unwrap();
     println!("wrote {}", path.display());
@@ -128,7 +137,6 @@ fn screenshot_settings_window() {
 #[test]
 fn screenshot_word_wrap_whitespace() {
     let mut h = new_headless(Palette::solarized_dark(), 1280, 800);
-    let ctx = h.ctx.clone();
     let doc_path = out_dir().join("wrap_demo.txt");
     std::fs::write(
         &doc_path,
@@ -140,10 +148,10 @@ fn screenshot_word_wrap_whitespace() {
          const answer = 42; // a little syntax at the bottom\n",
     )
     .unwrap();
-    h.app.open_path(&doc_path);
-    h.app.execute(Cmd::ToggleWordWrap, &ctx);
-    h.app.execute(Cmd::ToggleWhitespace, &ctx);
-    h.app.execute(Cmd::ToggleSidebar, &ctx);
+    h.open_path(&doc_path);
+    run(&h, Cmd::ToggleWordWrap);
+    run(&h, Cmd::ToggleWhitespace);
+    run(&h, Cmd::ToggleSidebar);
     h.frames(4);
     let path = out_dir().join("06_wrap_whitespace_solarized.png");
     h.save_png(&path).unwrap();
@@ -154,23 +162,23 @@ fn screenshot_word_wrap_whitespace() {
 #[test]
 fn screenshot_confirm_dialog_and_shortcuts() {
     let mut h = new_headless(Palette::midnight(), 1200, 800);
-    let ctx = h.ctx.clone();
-    h.app.open_path(&samples_dir().join("style.css"));
-    // Make the document dirty by typing into it.
-    if let Some(tab) = h.app.active_tab_mut() {
-        tab.doc
-            .insert_at_cursor("/* edited */\n", rseditor::core::document::EditKind::Other);
-    }
-    h.app.execute(Cmd::Quit, &ctx);
-    h.frames(12);
+    h.open_path(&samples_dir().join("style.css"));
+    h.with_state(|s| {
+        if let Some(tab) = s.active_tab_mut() {
+            tab.doc
+                .insert_at_cursor("/* edited */\n", rseditor::core::document::EditKind::Other);
+        }
+    });
+    run(&h, Cmd::Quit);
+    h.frames(10);
     let path = out_dir().join("07_quit_confirm.png");
     h.save_png(&path).unwrap();
     println!("wrote {}", path.display());
-    assert!(h.app.close_confirm.is_some());
-    // Cancel the dialog again.
-    h.app.close_confirm = None;
-    h.app.execute(Cmd::OpenShortcuts, &ctx);
-    h.frames(12);
+    assert!(h.state().close_confirm.is_some());
+    h.act(Action::CancelClose);
+    h.frames(1);
+    h.press_key(Key::F1, Modifiers::NONE, None);
+    h.frames(10);
     let path2 = out_dir().join("08_shortcuts.png");
     h.save_png(&path2).unwrap();
     println!("wrote {}", path2.display());
@@ -197,7 +205,6 @@ fn headless_writes_non_trivial_pixels() {
 fn screenshot_hex_mode_and_find_in_files() {
     // Hex mode on a binary sample (opened directly in hex mode).
     let mut h = new_headless(Palette::midnight(), 1440, 900);
-    let _ctx = h.ctx.clone();
     let bin = out_dir().join("hex_demo.bin");
     let mut bytes: Vec<u8> = Vec::new();
     bytes.extend_from_slice(b"RS Editor hex view demo\n");
@@ -206,11 +213,13 @@ fn screenshot_hex_mode_and_find_in_files() {
     }
     bytes.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x7F, 0x80, 0x1B, 0x5B, 0x30, 0x6D]);
     std::fs::write(&bin, &bytes).unwrap();
-    h.app.open_path(&bin);
-    if let Some(hex) = h.app.active_tab_mut().unwrap().hex.as_mut() {
-        hex.set_cursor(0x22);
-        hex.high_nibble = false;
-    }
+    h.open_path(&bin);
+    h.with_state(|s| {
+        if let Some(hex) = s.active_tab_mut().unwrap().hex.as_mut() {
+            hex.set_cursor(0x22);
+            hex.high_nibble = false;
+        }
+    });
     h.frames(6);
     let shot = out_dir().join("11_hex_mode.png");
     h.save_png(&shot).unwrap();
@@ -219,24 +228,29 @@ fn screenshot_hex_mode_and_find_in_files() {
 
     // Find in Files dialog with results over the samples folder.
     let mut h = new_headless(Palette::daylight(), 1440, 900);
-    let ctx = h.ctx.clone();
-    h.app.open_path(&samples_dir().join("rust_demo.rs"));
+    h.open_path(&samples_dir().join("rust_demo.rs"));
     h.frames(2);
-    h.app.execute(Cmd::FindInFiles, &ctx);
+    h.press_key(Key::F, Modifiers::COMMAND | Modifiers::SHIFT, None);
     h.frames(2);
-    h.app.find_files.query = "config".into();
-    h.app.find_files.folder = samples_dir().to_string_lossy().to_string();
-    h.app.execute(Cmd::RunFindFiles, &ctx);
-    for _ in 0..300 {
-        h.frames(1);
-        if !h.app.find_files.scanning {
+    h.local.fif.query = "config".into();
+    h.local.fif.folder = samples_dir().to_string_lossy().to_string();
+    h.act(Action::FindFilesRun {
+        query: "config".into(),
+        folder: samples_dir().to_string_lossy().to_string(),
+        include: String::new(),
+        regex: false,
+        case_sensitive: false,
+        whole_word: false,
+    });
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(10));
+        h.engine.sync();
+        if !h.state().find_files.scanning {
             break;
         }
     }
-    assert!(!h.app.find_files.results.is_empty());
-    // Unfocus the query field so the results list is clean in the screenshot.
-    h.app.find_files.focus_query = false;
-    h.app.focus_stop(&ctx);
+    assert!(!h.state().find_files.results.is_empty());
+    h.local.fif.focus_query = false;
     h.frames(8);
     let shot2 = out_dir().join("12_find_in_files.png");
     h.save_png(&shot2).unwrap();
@@ -246,23 +260,43 @@ fn screenshot_hex_mode_and_find_in_files() {
 #[test]
 fn screenshot_bookmarks_and_titlebar_daylight() {
     let mut h = new_headless(Palette::daylight(), 1440, 900);
-    let ctx = h.ctx.clone();
-    h.app.open_path(&samples_dir().join("python_demo.py"));
+    h.open_path(&samples_dir().join("python_demo.py"));
     h.frames(2);
-    {
-        let tab = h.app.active_tab_mut().unwrap();
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
         tab.bookmarks = vec![8, 20, 28];
         let p = tab.doc.line_start(20);
         tab.doc.move_cursor_to(p, false);
-        tab.view.reveal_cursor();
-    }
-    h.app.find.query = "task".into();
-    h.app.find.cache_key = None;
+        tab.reveal();
+    });
     h.frames(4);
     let shot = out_dir().join("13_bookmarks_daylight.png");
     h.save_png(&shot).unwrap();
     println!("wrote {}", shot.display());
-    let _ = ctx;
+}
+
+#[test]
+fn screenshot_print_preview_and_folds() {
+    let mut h = new_headless(Palette::midnight(), 1440, 900);
+    h.open_path(&samples_dir().join("python_demo.py"));
+    h.frames(2);
+    // Fold two blocks and show the gutter markers in the print preview shot.
+    h.act(Action::Ops(vec![
+        rseditor::core::ops::EditorOp::ToggleFold { line: 10 },
+        rseditor::core::ops::EditorOp::ToggleFold { line: 19 },
+    ]));
+    // Build and display the print preview.
+    run(&h, Cmd::PrintPreview);
+    h.frames(6);
+    let shot = out_dir().join("14_print_preview.png");
+    h.save_png(&shot).unwrap();
+    println!("wrote {}", shot.display());
+    // Close the preview and capture the folded editor with gutter triangles.
+    run(&h, Cmd::ClosePrintPreview);
+    h.frames(4);
+    let shot2 = out_dir().join("15_code_folding.png");
+    h.save_png(&shot2).unwrap();
+    println!("wrote {}", shot2.display());
 }
 
 #[allow(dead_code)]

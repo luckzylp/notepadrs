@@ -3,7 +3,9 @@
 
 pub mod hex;
 
-use crate::core::document::{word_left, word_right, Document, EditKind};
+use crate::core::document::Document;
+use crate::core::fold::FoldInfo;
+use crate::core::ops::EditorOp;
 use crate::core::search::Match;
 use crate::core::settings::RendererKind;
 use crate::core::syntax::{HighlightCache, SyntaxManager, MAX_HIGHLIGHT_LINES};
@@ -50,6 +52,8 @@ pub struct EditorEnv<'a> {
     pub keyboard_enabled: bool,
     /// Bookmarked line numbers (0-based) drawn as markers in the gutter.
     pub bookmarks: &'a [usize],
+    /// Code-fold ranges / collapsed headers (indentation based).
+    pub folds: &'a FoldInfo,
 }
 
 pub struct FindPaint<'a> {
@@ -182,6 +186,9 @@ pub struct EditorView {
     pub highlights: HighlightCache,
     scrollbar_drag: bool,
     minimap_drag: bool,
+    drag_block: bool,
+    drag_seed: Option<(usize, usize)>,
+    last_drag: Option<usize>,
     pub last_visible_lines: usize,
     pub last_rect: Rect,
     // Layout metrics of the last painted frame (used for hit-testing and tests).
@@ -211,6 +218,9 @@ impl EditorView {
             highlights: HighlightCache::new(),
             scrollbar_drag: false,
             minimap_drag: false,
+            drag_block: false,
+            drag_seed: None,
+            last_drag: None,
             last_visible_lines: 0,
             last_rect: Rect::NOTHING,
             last_gutter_w: 0.0,
@@ -586,10 +596,11 @@ fn build_galley(
 /// Draw and interact with the editor canvas. Fills the remaining space of `ui`.
 pub fn show(
     ui: &mut Ui,
-    doc: &mut Document,
+    doc: &Document,
     view: &mut EditorView,
     mgr: &SyntaxManager,
     env: &EditorEnv<'_>,
+    ops: &mut Vec<EditorOp>,
 ) {
     let avail = ui.available_size();
     let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
@@ -623,15 +634,6 @@ pub fn show(
     let line_h = row_h + LINE_GAP;
     let n_lines = doc.len_lines();
     let n_chars = doc.len_chars();
-    // Guard against a stale cursor after undo / external edits.
-    if doc.cursor > n_chars {
-        doc.cursor = n_chars;
-    }
-    if let Some(a) = doc.anchor {
-        if a > n_chars {
-            doc.anchor = Some(n_chars);
-        }
-    }
 
     // Keyboard input reaches the editor only while the canvas owns focus, the window is
     // focused, and no overlay was active at frame start (so pressing Enter inside the
@@ -651,7 +653,9 @@ pub fn show(
     let text_area_left = rect.left() + gutter_w;
     let text_area_right = rect.right() - minimap_w - scrollbar_w;
     let text_area_w = (text_area_right - text_area_left).max(40.0);
-    let wrap = env.word_wrap && !doc.is_large();
+    let folds = env.folds;
+    // Word wrap is suspended while folds are collapsed (hidden rows use row math).
+    let wrap = env.word_wrap && !doc.is_large() && folds.collapsed.is_empty();
     let wrap_width = (text_area_w - 2.0 * TEXT_PAD_X).max(60.0);
     let text_x0_base = text_area_left + TEXT_PAD_X;
     let right_edge_x = text_area_right - 4.0;
@@ -663,9 +667,9 @@ pub fn show(
     view.last_char_w = char_w;
     let _ = window_focused;
 
-    // ---- keyboard + clipboard input (before layout so edits are reflected immediately) ----
+    // ---- keyboard + clipboard input → EditorOps (applied by the engine thread) ----
     if keyboard_active {
-        handle_keyboard(ui, doc, view, env, &mono, rect, line_h);
+        handle_keyboard(ui, doc, view, rect, line_h, ops);
     }
 
     // ---- mouse wheel scrolling ----
@@ -686,15 +690,20 @@ pub fn show(
     // ---- layout sync ----
     let key = LayoutKey::new(wrap, wrap_width, env.font_size);
     let view_h = rect.height();
+    let fold_mode = !folds.collapsed.is_empty();
+    let visible_total = if fold_mode {
+        folds.visible_rows(n_lines)
+    } else {
+        n_lines
+    };
     let total_h;
     if !wrap {
-        total_h = n_lines as f32 * line_h;
+        total_h = visible_total.max(1) as f32 * line_h;
         view.scroll_y = view.scroll_y.clamp(0.0, (total_h - view_h).max(0.0));
         view.layout.sync(doc, key);
     } else {
         view.layout.sync(doc, key);
         // Extend measured lines until the viewport is covered (plus one line of overscan).
-        // To measure a line we need its galley, which needs up-to-date highlighting.
         let mut guard = 0usize;
         loop {
             let computed = view.layout.heights.len();
@@ -726,12 +735,21 @@ pub fn show(
     // ---- collect visible lines ----
     let mut visible: Vec<VisibleLine> = Vec::new();
     if !wrap {
-        let first = ((view.scroll_y / line_h).floor() as usize).min(n_lines.saturating_sub(1));
+        let first =
+            ((view.scroll_y / line_h).floor() as usize).min(visible_total.saturating_sub(1));
         let count = (view_h / line_h).ceil() as usize + 2;
-        let last = (first + count).min(n_lines.saturating_sub(1));
-        for line in first..=last {
+        let last = (first + count).min(visible_total.saturating_sub(1));
+        for row in first..=last {
+            let line = if fold_mode {
+                folds.line_at_row(row, n_lines)
+            } else {
+                row
+            };
+            if line >= n_lines {
+                continue;
+            }
             let galley = build_galley(ui, doc, &mut view.highlights, mgr, env, line, f32::INFINITY);
-            let slot_y = rect.top() + line as f32 * line_h - view.scroll_y;
+            let slot_y = rect.top() + row as f32 * line_h - view.scroll_y;
             let slot_h = line_h;
             let text_y = slot_y + LINE_GAP * 0.5;
             visible.push(VisibleLine {
@@ -746,7 +764,6 @@ pub fn show(
         let layouts = &view.layout.galleys;
         if !layouts.is_empty() {
             let mut idx = view.layout.line_at_y(view.scroll_y);
-            // Guard against an empty cache.
             idx = idx.min(layouts.len().saturating_sub(1));
             loop {
                 if idx >= layouts.len() {
@@ -778,8 +795,13 @@ pub fn show(
     // ---- reveal caret if requested ----
     if view.scroll_to_cursor {
         let (cur_line, cur_col) = doc.line_col(doc.cursor);
+        let cur_row = if fold_mode {
+            folds.row_of_line(cur_line, n_lines)
+        } else {
+            cur_line
+        };
         let (top, bottom) = if !wrap {
-            (cur_line as f32 * line_h, (cur_line + 1) as f32 * line_h)
+            (cur_row as f32 * line_h, (cur_row + 1) as f32 * line_h)
         } else if cur_line < view.layout.heights.len() {
             (view.layout.tops[cur_line], view.layout.tops[cur_line + 1])
         } else {
@@ -791,7 +813,6 @@ pub fn show(
             view.scroll_y = bottom - view_h;
         }
         view.scroll_y = view.scroll_y.clamp(0.0, (total_h - view_h).max(0.0));
-        // Horizontal reveal for unwrapped mode (needs the caret's x position).
         if !wrap {
             if let Some(vl) = visible.iter().find(|v| v.line == cur_line) {
                 let x = text_x0_base + caret_geom(&vl.galley, cur_col, row_h).x;
@@ -812,84 +833,133 @@ pub fn show(
         view.scroll_x = view.scroll_x.max(0.0);
     }
     let text_x0 = text_x0_base - view.scroll_x;
-    for vl in &mut visible {
-        // (text_x0 is applied when painting)
-        let _ = vl;
-    }
 
-    // ---- mouse interaction (needs visible lines + text_x0) ----
+    // ---- mouse interaction (emits EditorOps; the engine mutates the document) ----
     if hovered || response.is_pointer_button_down_on() {
         if let Some(pos) = response.interact_pointer_pos() {
             let hit = |pos: Pos2| -> usize { hit_test(&visible, text_x0, pos, row_h, doc) };
             let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
             if primary_pressed && rect.contains(pos) {
-                // Clicking the canvas gives it keyboard focus (taking it from any text field).
                 ui.memory_mut(|m| m.request_focus(canvas_id));
-                let shift = ui.input(|i| i.modifiers.shift);
-                let mut count: u8 = 1;
-                if let Some((t0, p0, c0)) = view.last_click {
-                    if time - t0 < 0.42 && p0.distance(pos) < 6.0 {
-                        count = (c0 + 1).min(3);
+                let row_f = (pos.y - rect.top() + view.scroll_y) / line_h;
+                let in_gutter = pos.x < rect.left() + GUTTER_PAD_LEFT + 4.0;
+                let mut handled_fold = false;
+                if in_gutter && row_f >= 0.0 && visible_total > 0 {
+                    let row = (row_f.floor() as usize).min(visible_total.saturating_sub(1));
+                    let line = if fold_mode {
+                        folds.line_at_row(row, n_lines)
+                    } else {
+                        row.min(n_lines.saturating_sub(1))
+                    };
+                    if folds.is_header(line) {
+                        ops.push(EditorOp::ToggleFold { line });
+                        handled_fold = true;
                     }
                 }
-                view.last_click = Some((time, pos, count));
-                let pos_idx = hit(pos);
-                match count {
-                    1 => {
-                        let pos_idx = pos_idx.min(n_chars);
-                        doc.move_cursor_to(pos_idx, shift);
-                        if view.drag_anchor.is_none() || !shift {
-                            view.drag_anchor = Some(if shift {
-                                doc.anchor.unwrap_or(pos_idx)
-                            } else {
-                                pos_idx
-                            });
+                if !handled_fold {
+                    let mods = ui.input(|i| i.modifiers);
+                    let idx0 = hit(pos).min(n_chars);
+                    let (line, col) = doc.line_col(idx0);
+                    if mods.alt && !mods.command {
+                        // Alt+drag: rectangular column / block selection.
+                        view.drag_anchor = None;
+                        view.drag_block = true;
+                        view.last_drag = Some(idx0);
+                        view.drag_seed = Some((line, col));
+                        ops.push(EditorOp::Click {
+                            pos: idx0,
+                            line,
+                            col,
+                            extend: false,
+                            count: 1,
+                            add_caret: false,
+                            block: true,
+                        });
+                    } else if mods.command && !mods.alt {
+                        // Ctrl+click: add a caret.
+                        view.drag_anchor = None;
+                        view.drag_block = false;
+                        ops.push(EditorOp::Click {
+                            pos: idx0,
+                            line,
+                            col,
+                            extend: false,
+                            count: 1,
+                            add_caret: true,
+                            block: false,
+                        });
+                    } else {
+                        let shift = mods.shift;
+                        let mut count: u8 = 1;
+                        if let Some((t0, p0, c0)) = view.last_click {
+                            if time - t0 < 0.42 && p0.distance(pos) < 6.0 {
+                                count = (c0 + 1).min(3);
+                            }
                         }
+                        view.last_click = Some((time, pos, count));
+                        view.drag_anchor = if count == 1 { Some(idx0) } else { None };
+                        view.drag_block = false;
+                        view.last_drag = Some(idx0);
+                        ops.push(EditorOp::Click {
+                            pos: idx0,
+                            line,
+                            col,
+                            extend: shift && count == 1,
+                            count,
+                            add_caret: false,
+                            block: false,
+                        });
                     }
-                    2 => {
-                        let (a, b) = word_bounds_at(doc, pos_idx);
-                        doc.anchor = Some(a);
-                        doc.cursor = b;
-                        view.drag_anchor = None;
-                    }
-                    _ => {
-                        let line = doc.line_col(pos_idx).0;
-                        doc.anchor = Some(doc.line_start(line));
-                        doc.cursor = doc.line_end_with_newline(line).min(n_chars);
-                        view.drag_anchor = None;
-                    }
+                    view.touch_blink(time);
                 }
-                doc.goal_col = None;
-                doc.break_coalescing();
-                view.touch_blink(time);
                 view.scroll_to_cursor = false;
                 ui.ctx().request_repaint();
-            } else if ui.input(|i| i.pointer.primary_down()) && view.drag_anchor.is_some() {
-                // Dragging: extend selection from the drag anchor.
+            } else if ui.input(|i| i.pointer.primary_down())
+                && (view.drag_anchor.is_some() || view.drag_block)
+            {
                 let mut idx = hit(pos).min(n_chars);
                 if pos.y < rect.top() {
                     idx = 0;
                 } else if pos.y > rect.bottom() {
                     idx = n_chars;
                 }
-                if doc.anchor != Some(view.drag_anchor.unwrap_or(doc.cursor)) || doc.cursor != idx {
-                    doc.anchor = view.drag_anchor;
-                    doc.cursor = idx;
-                    doc.goal_col = None;
-                    view.touch_blink(time);
-                    // Auto-scroll when dragging near the edges.
-                    if pos.y < rect.top() + 18.0 {
-                        view.scroll_y = (view.scroll_y - line_h).max(0.0);
-                    } else if pos.y > rect.bottom() - 18.0 {
-                        view.scroll_y = (view.scroll_y + line_h).min((total_h - view_h).max(0.0));
-                    }
-                    ui.ctx().request_repaint();
+                let (line, col) = doc.line_col(idx);
+                let changed = view.last_drag != Some(idx);
+                if view.drag_block && changed {
+                    // Keep the block anchor from the initial Alt+click; only the moving
+                    // corner follows the pointer.
+                    let _ = view.drag_seed;
+                    view.last_drag = Some(idx);
+                    ops.push(EditorOp::DragTo {
+                        pos: idx,
+                        line,
+                        col,
+                    });
+                } else if !view.drag_block && changed {
+                    view.last_drag = Some(idx);
+                    ops.push(EditorOp::DragTo {
+                        pos: idx,
+                        line,
+                        col,
+                    });
                 }
+                if changed {
+                    view.touch_blink(time);
+                }
+                if pos.y < rect.top() + 18.0 {
+                    view.scroll_y = (view.scroll_y - line_h).max(0.0);
+                } else if pos.y > rect.bottom() - 18.0 {
+                    view.scroll_y = (view.scroll_y + line_h).min((total_h - view_h).max(0.0));
+                }
+                ui.ctx().request_repaint();
             }
         }
     }
-    if ui.input(|i| i.pointer.primary_released()) && view.drag_anchor.is_some() {
+    if ui.input(|i| i.pointer.primary_released()) {
         view.drag_anchor = None;
+        view.drag_block = false;
+        view.last_drag = None;
+        view.drag_seed = None;
     }
 
     // ---- minimap interaction ----
@@ -972,6 +1042,7 @@ pub fn show(
     );
 
     let selection = doc.selection();
+    let block_sel = doc.active_block();
     let sel_color = if keyboard_active {
         palette.selection
     } else {
@@ -1029,6 +1100,25 @@ pub fn show(
                 );
             }
         }
+        if let Some(b) = block_sel {
+            let (l0, c0, l1, c1) = b.normalized();
+            if vl.line >= l0 && vl.line <= l1 {
+                let x0 = text_x0 + caret_geom(&vl.galley, c0, row_h).x;
+                let mut x1 = text_x0 + caret_geom(&vl.galley, c1, row_h).x;
+                if c1 <= c0 {
+                    x1 = x0 + char_w.min(8.0);
+                }
+                let x0 = x0.max(text_area_left + 1.0);
+                let x1 = x1.min(right_edge_x + char_w).max(x0 + 1.0);
+                if x1 > x0 {
+                    text_painter.rect_filled(
+                        Rect::from_min_max(pos2(x0, vl.slot_y), pos2(x1, vl.slot_y + vl.slot_h)),
+                        0.0,
+                        sel_color,
+                    );
+                }
+            }
+        }
         if let Some(find) = &env.find {
             let le = doc.line_end(vl.line);
             // First match with end > ls.
@@ -1082,6 +1172,30 @@ pub fn show(
             );
             painter.rect_filled(mark, 2.0, palette.accent);
         }
+        // Fold marker: triangle at the left gutter for foldable lines.
+        if let Some(_end) = folds.end_of(vl.line) {
+            let cx = rect.left() + GUTTER_PAD_LEFT * 0.5 + 2.0;
+            let cy = vl.slot_y + line_h * 0.5;
+            let color = if folds.is_collapsed(vl.line) {
+                palette.accent
+            } else {
+                palette.text_dim
+            };
+            let pts = if folds.is_collapsed(vl.line) {
+                vec![
+                    pos2(cx - 3.2, cy - 3.0),
+                    pos2(cx + 3.2, cy - 3.0),
+                    pos2(cx, cy + 2.6),
+                ]
+            } else {
+                vec![
+                    pos2(cx - 3.2, cy - 2.2),
+                    pos2(cx + 3.2, cy - 2.2),
+                    pos2(cx, cy + 3.2),
+                ]
+            };
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
         let color = if is_active {
             palette.gutter_fg_active
         } else {
@@ -1125,6 +1239,37 @@ pub fn show(
         }
     }
 
+    // Extra carets (multi-caret editing, Ctrl+Click).
+    if !doc.extra_carets.is_empty() {
+        let phase = ((time - view.blink_epoch).rem_euclid(BLINK_PERIOD)).max(0.0);
+        let on = phase < BLINK_ON;
+        if on {
+            for &pos in &doc.extra_carets {
+                if pos > n_chars {
+                    continue;
+                }
+                let cline = doc.line_col(pos).0;
+                let Some(vl) = visible.iter().find(|v| v.line == cline) else {
+                    continue;
+                };
+                let local_col = pos.saturating_sub(doc.line_start(vl.line));
+                let geom = caret_geom(&vl.galley, local_col, row_h);
+                let x = text_x0 + geom.x;
+                if x >= text_area_left && x <= text_area_right + 2.0 {
+                    let h = geom.height.max(row_h * 0.92);
+                    text_painter.rect_filled(
+                        Rect::from_min_max(
+                            pos2(x - 1.0, vl.text_y + geom.y + 1.0),
+                            pos2(x + 1.0, vl.text_y + geom.y + h),
+                        ),
+                        1.0,
+                        palette.cursor,
+                    );
+                }
+            }
+        }
+    }
+
     // Minimap.
     if minimap_w > 0.0 {
         paint_minimap(
@@ -1141,11 +1286,6 @@ pub fn show(
 
     // Vertical scrollbar.
     paint_scrollbar(ui, &painter, scrollbar_rect, view, total_h, view_h, palette);
-
-    // Reset the highlight dirty marker now that both caches have consumed it.
-    if doc.highlight_dirty_from != usize::MAX {
-        doc.highlight_dirty_from = usize::MAX;
-    }
 }
 
 fn hit_test(visible: &[VisibleLine], text_x0: f32, pos: Pos2, row_h: f32, doc: &Document) -> usize {
@@ -1170,7 +1310,7 @@ fn hit_test(visible: &[VisibleLine], text_x0: f32, pos: Pos2, row_h: f32, doc: &
     (line_start + idx.min(doc.line_chars(chosen.line))).min(doc.len_chars())
 }
 
-/// Word / whitespace bounds around a char index (used for double-click selection).
+#[cfg(test)]
 fn word_bounds_at(doc: &Document, pos: usize) -> (usize, usize) {
     let line = doc.line_col(pos).0;
     let ls = doc.line_start(line);
@@ -1295,60 +1435,42 @@ fn paint_scrollbar(
 // Keyboard handling
 // ---------------------------------------------------------------------------
 
-fn clamp_pos(doc: &mut Document, pos: usize) -> usize {
-    pos.min(doc.len_chars())
-}
-
-fn vertical_move(doc: &mut Document, delta: isize, extend: bool) {
-    let (line, col) = doc.line_col(doc.cursor);
-    let goal = doc.goal_col.unwrap_or(col);
-    let target = (line as isize + delta).clamp(0, doc.len_lines() as isize - 1) as usize;
-    let pos = doc.clamp_to_line(target, goal);
-    doc.move_cursor_to(pos, extend);
-    doc.goal_col = Some(goal);
-}
-
 #[allow(clippy::too_many_arguments)]
 fn handle_keyboard(
     ui: &Ui,
-    doc: &mut Document,
+    doc: &Document,
     view: &mut EditorView,
-    env: &EditorEnv<'_>,
-    _mono: &FontId,
     rect: Rect,
     line_h: f32,
+    ops: &mut Vec<EditorOp>,
 ) {
     let time = ui.input(|i| i.time);
-    let mut changed = false;
-    let mut moved = false;
+    let before = ops.len();
     let page_lines = ((rect.height() / line_h).floor() as isize - 2).max(1);
-
     let consume =
         |mods: Modifiers, key: Key| -> bool { ui.input_mut(|i| i.consume_key(mods, key)) };
 
-    // ---- clipboard events ----
+    // ---- clipboard & text events ----
     let events = ui.input(|i| i.events.clone());
     for ev in events {
         match ev {
             Event::Copy => {
-                let text = doc.selected_text();
+                let text = doc.clipboard_text();
                 if !text.is_empty() {
                     ui.ctx().copy_text(text);
                 }
             }
             Event::Cut => {
-                if let Some((s, e)) = doc.selection() {
-                    let text = doc.rope.slice(s..e).to_string();
+                let text = doc.clipboard_text();
+                if !text.is_empty() {
                     ui.ctx().copy_text(text);
-                    doc.apply_edit(s, e, "", EditKind::Other);
-                    changed = true;
                 }
+                ops.push(EditorOp::Cut);
             }
             Event::Paste(text) => {
                 if !text.is_empty() {
                     let normalized = crate::core::document::normalize_newlines(&text);
-                    doc.insert_at_cursor(&normalized, EditKind::Other);
-                    changed = true;
+                    ops.push(EditorOp::InsertText(normalized));
                 }
             }
             Event::Text(text) => {
@@ -1357,183 +1479,155 @@ fn handle_keyboard(
                     .filter(|c| !c.is_control() || *c == '\t')
                     .collect();
                 if !filtered.is_empty() {
-                    doc.insert_at_cursor(&filtered, EditKind::Typing);
-                    changed = true;
+                    ops.push(EditorOp::InsertText(filtered));
                 }
             }
             Event::Ime(egui::ImeEvent::Commit(text)) if !text.is_empty() => {
                 let normalized = crate::core::document::normalize_newlines(&text);
-                doc.insert_at_cursor(&normalized, EditKind::Typing);
-                changed = true;
+                ops.push(EditorOp::InsertText(normalized));
             }
             _ => {}
         }
     }
 
+    let none = Modifiers::NONE;
     let shift = Modifiers::SHIFT;
     let cmd = Modifiers::COMMAND;
     let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
 
-    // ---- caret movement ----
-    // Specific modifier combinations are checked first because egui's `consume_key`
-    // ignores extra Shift/Alt/Ctrl modifiers when matching logically.
+    // ---- caret movement (specific modifiers first) ----
     if consume(cmd_shift, Key::ArrowLeft) {
-        let p = word_left(&doc.rope, doc.cursor);
-        doc.move_cursor_to(p, true);
-        moved = true;
+        ops.push(EditorOp::MoveWord {
+            dir: -1,
+            extend: true,
+        });
     } else if consume(cmd, Key::ArrowLeft) {
-        let p = word_left(&doc.rope, doc.cursor);
-        doc.move_cursor_to(p, false);
-        moved = true;
+        ops.push(EditorOp::MoveWord {
+            dir: -1,
+            extend: false,
+        });
     }
     if consume(shift, Key::ArrowLeft) {
-        let p = clamp_pos(doc, doc.cursor.saturating_sub(1));
-        doc.move_cursor_to(p, true);
-        moved = true;
-    } else if consume(Modifiers::NONE, Key::ArrowLeft) {
-        let p = clamp_pos(doc, doc.cursor.saturating_sub(1));
-        doc.move_cursor_to(p, false);
-        moved = true;
+        ops.push(EditorOp::MoveChar {
+            dir: -1,
+            extend: true,
+        });
+    } else if consume(none, Key::ArrowLeft) {
+        ops.push(EditorOp::MoveChar {
+            dir: -1,
+            extend: false,
+        });
     }
 
     if consume(cmd_shift, Key::ArrowRight) {
-        let p = word_right(&doc.rope, doc.cursor);
-        doc.move_cursor_to(p, true);
-        moved = true;
+        ops.push(EditorOp::MoveWord {
+            dir: 1,
+            extend: true,
+        });
     } else if consume(cmd, Key::ArrowRight) {
-        let p = word_right(&doc.rope, doc.cursor);
-        doc.move_cursor_to(p, false);
-        moved = true;
+        ops.push(EditorOp::MoveWord {
+            dir: 1,
+            extend: false,
+        });
     }
     if consume(shift, Key::ArrowRight) {
-        let p = clamp_pos(doc, doc.cursor + 1);
-        doc.move_cursor_to(p, true);
-        moved = true;
-    } else if consume(Modifiers::NONE, Key::ArrowRight) {
-        let p = clamp_pos(doc, doc.cursor + 1);
-        doc.move_cursor_to(p, false);
-        moved = true;
+        ops.push(EditorOp::MoveChar {
+            dir: 1,
+            extend: true,
+        });
+    } else if consume(none, Key::ArrowRight) {
+        ops.push(EditorOp::MoveChar {
+            dir: 1,
+            extend: false,
+        });
     }
 
     if consume(shift, Key::ArrowUp) {
-        vertical_move(doc, -1, true);
-        moved = true;
-    } else if consume(Modifiers::NONE, Key::ArrowUp) {
-        vertical_move(doc, -1, false);
-        moved = true;
+        ops.push(EditorOp::MoveVertical {
+            delta: -1,
+            extend: true,
+        });
+    } else if consume(none, Key::ArrowUp) {
+        ops.push(EditorOp::MoveVertical {
+            delta: -1,
+            extend: false,
+        });
     }
     if consume(shift, Key::ArrowDown) {
-        vertical_move(doc, 1, true);
-        moved = true;
-    } else if consume(Modifiers::NONE, Key::ArrowDown) {
-        vertical_move(doc, 1, false);
-        moved = true;
+        ops.push(EditorOp::MoveVertical {
+            delta: 1,
+            extend: true,
+        });
+    } else if consume(none, Key::ArrowDown) {
+        ops.push(EditorOp::MoveVertical {
+            delta: 1,
+            extend: false,
+        });
     }
     if consume(shift, Key::PageUp) {
-        vertical_move(doc, -page_lines, true);
-        moved = true;
-    } else if consume(Modifiers::NONE, Key::PageUp) {
-        vertical_move(doc, -page_lines, false);
-        moved = true;
+        ops.push(EditorOp::MoveVertical {
+            delta: -page_lines as i32,
+            extend: true,
+        });
+    } else if consume(none, Key::PageUp) {
+        ops.push(EditorOp::MoveVertical {
+            delta: -page_lines as i32,
+            extend: false,
+        });
     }
     if consume(shift, Key::PageDown) {
-        vertical_move(doc, page_lines, true);
-        moved = true;
-    } else if consume(Modifiers::NONE, Key::PageDown) {
-        vertical_move(doc, page_lines, false);
-        moved = true;
+        ops.push(EditorOp::MoveVertical {
+            delta: page_lines as i32,
+            extend: true,
+        });
+    } else if consume(none, Key::PageDown) {
+        ops.push(EditorOp::MoveVertical {
+            delta: page_lines as i32,
+            extend: false,
+        });
     }
 
-    // ---- Home / End (most specific modifiers first) ----
     for (mods, extend) in [
         (cmd_shift, true),
         (cmd, false),
         (shift, true),
-        (Modifiers::NONE, false),
+        (none, false),
     ] {
         if consume(mods, Key::Home) {
-            let target = if mods.command {
-                0
-            } else {
-                let (line, _) = doc.line_col(doc.cursor);
-                let ls = doc.line_start(line);
-                let text = doc.line_text(line);
-                let indent = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-                let first_non_ws = (ls + indent).min(doc.line_end(line));
-                // Home toggles between the first non-whitespace character and column 0.
-                if indent > 0 && doc.cursor == first_non_ws {
-                    ls
-                } else {
-                    first_non_ws
-                }
-            };
-            doc.move_cursor_to(target, extend);
-            moved = true;
+            ops.push(EditorOp::Home {
+                ctrl: mods.command,
+                extend,
+            });
         }
         if consume(mods, Key::End) {
-            let target = if mods.command {
-                doc.len_chars()
-            } else {
-                let (line, _) = doc.line_col(doc.cursor);
-                doc.line_end(line)
-            };
-            doc.move_cursor_to(target, extend);
-            moved = true;
+            ops.push(EditorOp::End {
+                ctrl: mods.command,
+                extend,
+            });
         }
     }
 
     // ---- editing keys ----
-    if consume(Modifiers::NONE, Key::Enter) || consume(shift, Key::Enter) {
-        if env.auto_indent {
-            doc.insert_newline_autoindent();
-        } else {
-            doc.insert_at_cursor("\n", EditKind::Other);
-        }
-        changed = true;
-    } else if consume(Modifiers::NONE, Key::Backspace) {
-        if doc.backspace() {
-            changed = true;
-        }
-    } else if consume(Modifiers::NONE, Key::Delete) {
-        if doc.delete_forward() {
-            changed = true;
-        }
+    if consume(none, Key::Enter) || consume(shift, Key::Enter) {
+        ops.push(EditorOp::InsertNewline);
+    } else if consume(none, Key::Backspace) {
+        ops.push(EditorOp::Backspace);
+    } else if consume(none, Key::Delete) {
+        ops.push(EditorOp::Delete);
     } else if consume(shift, Key::Tab) {
-        // Shift+Tab outdents the selected lines (or the current line).
-        doc.indent_lines(true, env.tab_width, false);
-        changed = true;
-    } else if consume(Modifiers::NONE, Key::Tab) {
-        if doc.has_selection() {
-            doc.indent_lines(false, env.tab_width, !env.insert_spaces);
-        } else {
-            let text = if env.insert_spaces {
-                " ".repeat(env.tab_width.max(1))
-            } else {
-                "\t".to_string()
-            };
-            doc.insert_at_cursor(&text, EditKind::Other);
-        }
-        changed = true;
-    } else if consume(Modifiers::NONE, Key::Escape) {
-        doc.clear_selection();
-        moved = true;
+        ops.push(EditorOp::Tab { outdent: true });
+    } else if consume(none, Key::Tab) {
+        ops.push(EditorOp::Tab { outdent: false });
+    } else if consume(none, Key::Escape) {
+        ops.push(EditorOp::Escape);
     }
 
-    if changed {
-        // Do NOT break undo coalescing here: `Document::apply_edit` groups consecutive
-        // typing / backspaces into a single undo step using the edit kind.
+    if ops.len() > before {
         view.touch_blink(time);
-        view.reveal_cursor();
-        // If wrapping is on, line heights may have changed, so recompute scroll.
         view.scroll_to_cursor = true;
         ui.ctx().request_repaint();
-    } else if moved {
-        // Cursor movement ends the current typing burst.
-        doc.break_coalescing();
-        view.touch_blink(time);
-        view.reveal_cursor();
-        ui.ctx().request_repaint();
     }
+    let _ = (doc, rect, line_h, time);
 }
 
 #[cfg(test)]

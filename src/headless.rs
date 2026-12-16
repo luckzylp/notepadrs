@@ -1,20 +1,25 @@
-//! Headless rendering: drives the real application UI with an `egui::Context` and the
-//! CPU software rasterizer, without opening a window. Used by `--screenshot`, `--smoke-test`
-//! and the integration tests.
+//! Headless rendering: drives the real UI + engine with an `egui::Context` and the CPU
+//! software rasterizer, without opening a window. Used by `--screenshot` and tests.
+//!
+//! The engine worker thread is real here too; every frame flushes the UI's action queue
+//! and synchronises with the worker so tests are deterministic.
 
-use crate::app::EditorApp;
+use crate::app::{Action, EditorApp};
 use crate::core::fonts;
 use crate::core::settings::{RendererKind, Settings};
 use crate::core::syntax::SyntaxManager;
 use crate::core::theme::Palette;
+use crate::engine::Engine;
 use crate::render::software::{save_png, SoftwareRenderer};
+use crate::ui::UiLocal;
 use egui::{pos2, vec2, Event, Pos2, RawInput, Rect, ViewportId};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, MutexGuard};
 
 pub struct Headless {
     pub ctx: egui::Context,
-    pub app: EditorApp,
+    pub engine: Engine,
+    pub local: UiLocal,
     pub renderer: SoftwareRenderer,
     pub width: u32,
     pub height: u32,
@@ -25,6 +30,10 @@ pub struct Headless {
     /// Hovered files injected into every frame (simulates dragging over the window).
     pub hovered_overlay: Vec<egui::HoveredFile>,
     pending_dropped: Vec<egui::DroppedFileHandle>,
+    /// Viewport commands emitted by the last frame (for tests).
+    pub last_viewport_commands: Vec<egui::ViewportCommand>,
+    /// Every viewport command emitted so far (for tests).
+    pub viewport_log: Vec<egui::ViewportCommand>,
 }
 
 #[derive(Debug)]
@@ -49,10 +58,14 @@ impl Headless {
     }
 
     /// Create a headless session using the given settings (theme, font size, sidebar, …).
-    /// The app always renders through the CPU software rasterizer.
+    #[allow(clippy::field_reassign_with_default)]
     pub fn with_settings(mut settings: Settings, width: u32, height: u32) -> Self {
         let ctx = egui::Context::default();
-        let fonts = fonts::install(&ctx);
+        let fonts = fonts::install_with(
+            &ctx,
+            settings.ui_font.as_deref(),
+            settings.editor_font.as_deref(),
+        );
         ctx.set_pixels_per_point(1.0);
         settings.normalize();
         let syntax = SyntaxManager::new();
@@ -63,11 +76,16 @@ impl Headless {
             fonts,
             syntax,
         );
+        let engine = Engine::spawn(ctx.clone(), app, false);
+        let mut local = UiLocal::default();
+        local.headless = true;
+        local.chrome = crate::core::window_chrome::ButtonLayout::resolve("auto");
         let mut renderer = SoftwareRenderer::new();
         renderer.resize(width, height);
         Self {
             ctx,
-            app,
+            engine,
+            local,
             renderer,
             width,
             height,
@@ -76,8 +94,49 @@ impl Headless {
             copied_texts: Vec::new(),
             hovered_overlay: Vec::new(),
             pending_dropped: Vec::new(),
+            last_viewport_commands: Vec::new(),
+            viewport_log: Vec::new(),
         }
     }
+
+    // ---- engine access helpers (tests) ----
+
+    pub fn state(&self) -> MutexGuard<'_, EditorApp> {
+        self.engine.state()
+    }
+
+    /// Mutate the engine state directly from a test (blocks the worker while running)
+    /// and wait until the worker has caught up.
+    pub fn with_state<R>(&self, f: impl FnOnce(&mut EditorApp) -> R) -> R {
+        let mut guard = self.engine.state();
+        let r = f(&mut guard);
+        drop(guard);
+        self.engine.sync();
+        r
+    }
+
+    /// Queue an action for the engine and wait until it has been applied.
+    pub fn act(&self, action: Action) {
+        self.engine.send(action);
+        self.engine.sync();
+    }
+
+    pub fn open_path(&self, path: &Path) -> bool {
+        self.with_state(|s| s.open_path(path))
+    }
+
+    pub fn add_text_document(&self, name: &str, text: &str, language: Option<&str>) -> usize {
+        self.with_state(|s| s.add_text_document(name, text, language))
+    }
+
+    pub fn active_text(&self) -> String {
+        self.state()
+            .active_tab()
+            .map(|t| t.doc.text())
+            .unwrap_or_default()
+    }
+
+    // ---- input simulation ----
 
     /// Simulate dragging the given files over the window (shows the drop overlay).
     pub fn hover_paths(&mut self, paths: &[PathBuf]) {
@@ -108,7 +167,7 @@ impl Headless {
         }
     }
 
-    /// Run one frame with the given input events.
+    /// Run one frame with the given input events (UI → actions → engine → sync).
     pub fn frame(&mut self, events: Vec<Event>) {
         self.time += 1.0 / 60.0;
         let raw = RawInput {
@@ -123,18 +182,35 @@ impl Headless {
             dropped_files: std::mem::take(&mut self.pending_dropped),
             ..Default::default()
         };
-        let mut full = self.ctx.run_ui(raw, |ui| self.app.ui(ui));
+        let ctx = self.ctx.clone();
+        let state = self.engine.state();
+        let local = &mut self.local;
+        let mut full = ctx.run_ui(raw, |ui| crate::ui::ui(ui, &state, local));
+        let clear = if state.transparent_chrome {
+            egui::Color32::TRANSPARENT
+        } else {
+            state.palette.window_bg
+        };
+        drop(state);
+        let actions = self.local.pending.take();
+        self.last_viewport_commands = full
+            .viewport_output
+            .get(&ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default();
+        self.viewport_log
+            .extend(self.last_viewport_commands.iter().cloned());
         self.events_for_platform_output(&full.platform_output);
         self.renderer.apply_texture_set(&full.textures_delta);
         let primitives = self
             .ctx
             .tessellate(std::mem::take(&mut full.shapes), full.pixels_per_point);
-        let clear = self.app.palette.window_bg;
         self.renderer
             .paint(&primitives, full.pixels_per_point, clear);
         self.renderer.apply_texture_free(&full.textures_delta);
         full.textures_delta.clear();
-        let _ = full.platform_output;
+        self.engine.send_all(actions);
+        self.engine.sync();
         self.frames += 1;
     }
 
@@ -153,7 +229,7 @@ impl Headless {
         save_png(path, self.width, self.height, self.framebuffer())
     }
 
-    /// Simulate a primary mouse click at `pos` (press + release over two frames).
+    /// Simulate a primary mouse click at `pos` (press + release over several frames).
     pub fn click(&mut self, x: f32, y: f32) {
         let pos = pos2(x, y);
         self.frame(vec![Event::PointerMoved(pos)]);
@@ -172,8 +248,30 @@ impl Headless {
         self.frame(vec![]);
     }
 
-    /// Simulate a key press + release with text input (for printable characters, pass
-    /// `text = Some("a")`; for special keys pass `None`).
+    /// Simulate a primary mouse click with modifiers (e.g. Ctrl+click, Alt+drag click).
+    pub fn click_with(&mut self, x: f32, y: f32, modifiers: egui::Modifiers) {
+        let pos = pos2(x, y);
+        self.frame(vec![
+            Event::ModifiersChanged(modifiers),
+            Event::PointerMoved(pos),
+        ]);
+        self.frame(vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers,
+        }]);
+        self.frame(vec![Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        }]);
+        self.frame(vec![Event::ModifiersChanged(egui::Modifiers::NONE)]);
+        self.frame(vec![]);
+    }
+
+    /// Simulate a key press + release with text input.
     pub fn press_key(&mut self, key: egui::Key, modifiers: egui::Modifiers, text: Option<&str>) {
         self.frame(vec![Event::Key {
             key,
@@ -274,7 +372,7 @@ pub fn render_screenshot(
     };
     let mut headless = Headless::new(palette, width, height);
     for f in files {
-        headless.app.open_path(f);
+        headless.open_path(f);
     }
     headless.frames(frames.max(3));
     headless.save_png(output)

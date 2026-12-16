@@ -1,7 +1,10 @@
 pub mod document;
 pub mod fileio;
 pub mod findfiles;
+pub mod fold;
 pub mod fonts;
+pub mod ops;
+pub mod print;
 pub mod search;
 pub mod settings;
 pub mod syntax;

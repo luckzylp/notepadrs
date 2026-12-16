@@ -11,8 +11,10 @@ pub mod cpu;
 pub mod gpu;
 pub mod software;
 
-use crate::app::EditorApp;
+use crate::app::Action;
 use crate::core::settings::RendererKind;
+use crate::engine::Engine;
+use crate::ui::UiLocal;
 use egui::epaint::ClippedPrimitive;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -47,7 +49,8 @@ impl Backend {
 
 struct Runner {
     ctx: egui::Context,
-    app: EditorApp,
+    engine: Engine,
+    local: UiLocal,
     mode: RendererKind,
     egui_winit: Option<egui_winit::State>,
     window: Option<Arc<Window>>,
@@ -62,8 +65,18 @@ struct Runner {
 
 impl Runner {
     fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
-        let [w, h] = self.app.settings.window_size;
-        let theme = if self.app.palette.dark {
+        let (w, h, palette, title, rounded, dark) = {
+            let st = self.engine.state();
+            (
+                st.settings.window_size[0],
+                st.settings.window_size[1],
+                st.palette.clone(),
+                st.window_title(),
+                st.settings.rounded_corners,
+                st.palette.dark,
+            )
+        };
+        let theme = if dark {
             winit::window::Theme::Dark
         } else {
             winit::window::Theme::Light
@@ -72,17 +85,16 @@ impl Runner {
         // outside Windows the window surface is transparent so the rounded corners are
         // composited by the desktop; Windows uses native DWM rounding instead, and the
         // CPU (softbuffer) path stays opaque on every platform.
-        let rounded = self.app.settings.rounded_corners;
         let transparent =
             cfg!(not(target_os = "windows")) && matches!(self.mode, RendererKind::Gpu) && rounded;
         let mut attrs = Window::default_attributes()
-            .with_title(self.app.window_title())
+            .with_title(title)
             .with_inner_size(LogicalSize::new(w as f64, h as f64))
             .with_min_inner_size(LogicalSize::new(720.0, 480.0))
             .with_decorations(false)
             .with_transparent(transparent)
             .with_theme(Some(theme));
-        if let Some(icon) = make_icon(&self.app.palette) {
+        if let Some(icon) = make_icon(&palette) {
             attrs = attrs.with_window_icon(Some(icon));
         }
         let window = Arc::new(
@@ -91,7 +103,7 @@ impl Runner {
                 .map_err(|e| format!("cannot create window: {e}"))?,
         );
         crate::core::window_chrome::apply_native_chrome(&window, rounded);
-        self.app.transparent_chrome = transparent;
+        self.engine.state().transparent_chrome = transparent;
         let egui_winit = egui_winit::State::new(
             self.ctx.clone(),
             egui::ViewportId::ROOT,
@@ -112,7 +124,7 @@ impl Runner {
                     log::error!("GPU backend unavailable: {err}");
                     let cpu = cpu::CpuBackend::new(&window)?;
                     let info = cpu.info();
-                    self.app.toast(
+                    self.engine.state().toast(
                         format!("GPU init failed ({err}) — falling back to CPU renderer"),
                         crate::app::ToastKind::Warning,
                     );
@@ -125,13 +137,16 @@ impl Runner {
                 (Backend::Cpu(cpu), RendererKind::Cpu, info)
             }
         };
-        self.app.renderer = actual_mode;
-        self.app.renderer_info = info;
-        // A GPU init failure falls back to the opaque CPU presentation.
-        if !matches!(self.backend, Some(Backend::Gpu(_))) {
-            self.app.transparent_chrome = false;
+        {
+            let mut st = self.engine.state();
+            st.renderer = actual_mode;
+            st.renderer_info = info;
+            // A GPU init failure falls back to the opaque CPU presentation.
+            if !matches!(backend, Backend::Gpu(_)) {
+                st.transparent_chrome = false;
+            }
+            self.last_title = st.window_title();
         }
-        self.last_title = self.app.window_title();
         self.egui_winit = Some(egui_winit);
         self.window = Some(window.clone());
         self.backend = Some(backend);
@@ -154,20 +169,38 @@ impl Runner {
         };
         let raw_input = driver.take_egui_input(window);
         let ctx = self.ctx.clone();
-        let app = &mut self.app;
-        let mut full_output = ctx.run_ui(raw_input, |ui| app.ui(ui));
+        // UI phase: lock the engine state read-only while painting, collect actions.
+        let (mut full_output, actions) = {
+            let state = self.engine.state();
+            let local = &mut self.local;
+            let full = ctx.run_ui(raw_input, |ui| crate::ui::ui(ui, &state, local));
+            let actions = local.pending.take();
+            (full, actions)
+        };
 
         driver.handle_platform_output(window, full_output.platform_output.clone());
+        // Apply window-level requests from the UI (drag, resize, minimize, maximize, …).
+        if let Some(vp) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
+            if apply_viewport_commands(window, &vp.commands) {
+                // Close request from the viewport goes through the normal quit flow
+                // (unsaved documents prompt first).
+                self.engine.send(Action::HandleCloseRequest);
+            }
+        }
+        self.engine.send_all(actions);
         let ppp = full_output.pixels_per_point;
         let primitives: Vec<ClippedPrimitive> =
             ctx.tessellate(std::mem::take(&mut full_output.shapes), ppp);
         // With a transparent window the corner pixels outside the rounded app shape
         // must stay alpha = 0 so the desktop shows through.
-        let transparent = app.transparent_chrome;
+        let (transparent, window_bg) = {
+            let st = self.engine.state();
+            (st.transparent_chrome, st.palette.window_bg)
+        };
         let clear = if transparent {
             egui::Color32::TRANSPARENT
         } else {
-            app.palette.window_bg
+            window_bg
         };
         let clear_f = [
             clear.r() as f32 / 255.0,
@@ -190,7 +223,7 @@ impl Runner {
             log::error!("present failed: {err}");
         }
 
-        let title = app.window_title();
+        let title = self.engine.state().window_title();
         if title != self.last_title {
             window.set_title(&title);
             self.last_title = title;
@@ -214,17 +247,20 @@ impl Runner {
         self.frames_rendered += 1;
         if let Some(max) = self.smoke_frames {
             if self.frames_rendered >= max {
-                println!(
-                    "smoke-test OK: rendered {} frames with {} ({})",
-                    self.frames_rendered,
-                    self.app.renderer.label(),
-                    self.app.renderer_info
-                );
+                {
+                    let st = self.engine.state();
+                    println!(
+                        "smoke-test OK: rendered {} frames with {} ({})",
+                        self.frames_rendered,
+                        st.renderer.label(),
+                        st.renderer_info
+                    );
+                }
                 event_loop.exit();
                 return;
             }
         }
-        if self.app.exit_requested {
+        if self.engine.state().exit_requested {
             event_loop.exit();
         }
     }
@@ -252,7 +288,8 @@ impl ApplicationHandler for Runner {
         };
         match event {
             WindowEvent::CloseRequested => {
-                if self.app.handle_close_request() {
+                let can_exit = self.engine.state().handle_close_request();
+                if can_exit {
                     event_loop.exit();
                 } else {
                     window.request_redraw();
@@ -293,7 +330,7 @@ impl ApplicationHandler for Runner {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if self.app.exit_requested {
+        if self.engine.state().exit_requested {
             event_loop.exit();
             return;
         }
@@ -319,17 +356,22 @@ impl ApplicationHandler for Runner {
 }
 
 /// Run the native GUI event loop with the requested rendering backend.
+#[allow(clippy::field_reassign_with_default)]
 pub fn run(
     ctx: egui::Context,
-    app: EditorApp,
+    engine: Engine,
     mode: RendererKind,
     config: RunConfig,
 ) -> Result<(), String> {
     let event_loop = EventLoop::new().map_err(|e| format!("cannot create event loop: {e}"))?;
     event_loop.set_control_flow(ControlFlow::Wait);
+    let mut local = UiLocal::default();
+    local.chrome =
+        crate::core::window_chrome::ButtonLayout::resolve(&engine.state().settings.button_layout);
     let mut runner = Runner {
         ctx,
-        app,
+        engine,
+        local,
         mode,
         egui_winit: None,
         window: None,
@@ -345,12 +387,15 @@ pub fn run(
         .run_app(&mut runner)
         .map_err(|e| format!("event loop error: {e}"));
     // Persist window size and settings on exit.
-    if let Some((w, h)) = runner.last_window_logical {
-        if w >= 400.0 && h >= 300.0 {
-            runner.app.settings.window_size = [w, h];
+    {
+        let mut st = runner.engine.state();
+        if let Some((w, h)) = runner.last_window_logical {
+            if w >= 400.0 && h >= 300.0 {
+                st.settings.window_size = [w, h];
+            }
         }
+        st.persist();
     }
-    runner.app.persist();
     result
 }
 
@@ -391,4 +436,70 @@ fn make_icon(palette: &crate::core::theme::Palette) -> Option<winit::window::Ico
         }
     }
     winit::window::Icon::from_rgba(rgba, S as u32, S as u32).ok()
+}
+
+/// Translate egui viewport commands into winit window operations.
+/// Returns true when a `Close` command was seen.
+fn apply_viewport_commands(window: &Window, commands: &[egui::ViewportCommand]) -> bool {
+    use egui::ViewportCommand as V;
+    let mut close = false;
+    for cmd in commands {
+        match cmd {
+            V::Close => close = true,
+            V::CancelClose => {}
+            V::Title(t) => window.set_title(t),
+            V::Transparent(b) => window.set_transparent(*b),
+            V::Visible(b) => window.set_visible(*b),
+            V::StartDrag => {
+                if let Err(e) = window.drag_window() {
+                    log::warn!("drag_window failed: {e}");
+                }
+            }
+            V::OuterPosition(p) => {
+                window.set_outer_position(winit::dpi::LogicalPosition::new(p.x as f64, p.y as f64))
+            }
+            V::InnerSize(s) => {
+                let _ =
+                    window.request_inner_size(winit::dpi::LogicalSize::new(s.x as f64, s.y as f64));
+            }
+            V::MinInnerSize(s) => {
+                window
+                    .set_min_inner_size(Some(winit::dpi::LogicalSize::new(s.x as f64, s.y as f64)));
+            }
+            V::MaxInnerSize(s) => {
+                window
+                    .set_max_inner_size(Some(winit::dpi::LogicalSize::new(s.x as f64, s.y as f64)));
+            }
+            V::BeginResize(dir) => {
+                use winit::window::ResizeDirection as W;
+                let d = match dir {
+                    egui::ResizeDirection::North => W::North,
+                    egui::ResizeDirection::South => W::South,
+                    egui::ResizeDirection::East => W::East,
+                    egui::ResizeDirection::West => W::West,
+                    egui::ResizeDirection::NorthEast => W::NorthEast,
+                    egui::ResizeDirection::SouthEast => W::SouthEast,
+                    egui::ResizeDirection::NorthWest => W::NorthWest,
+                    egui::ResizeDirection::SouthWest => W::SouthWest,
+                };
+                if let Err(e) = window.drag_resize_window(d) {
+                    log::warn!("drag_resize_window failed: {e}");
+                }
+            }
+            V::Resizable(b) => window.set_resizable(*b),
+            V::EnableButtons { .. } | V::ResizeIncrements(_) => {}
+            V::Minimized(b) => window.set_minimized(*b),
+            V::Maximized(b) => window.set_maximized(*b),
+            V::Fullscreen(b) => {
+                if *b {
+                    window.set_fullscreen(Some(winit::window::Fullscreen::Borderless(None)));
+                } else {
+                    window.set_fullscreen(None);
+                }
+            }
+            V::Decorations(b) => window.set_decorations(*b),
+            _ => {}
+        }
+    }
+    close
 }

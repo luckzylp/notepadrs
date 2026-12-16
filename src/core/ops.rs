@@ -1,0 +1,75 @@
+//! Operations produced by the UI layer and executed by the engine thread.
+
+/// An editing / caret operation emitted by the UI editor canvas. The UI never mutates
+/// the document itself: it translates input into `EditorOp`s which the engine applies
+/// on its own thread, then publishes the new state back for painting.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EditorOp {
+    // ---- mouse ----
+    /// Primary click at a document position.
+    Click {
+        pos: usize,
+        line: usize,
+        col: usize,
+        extend: bool,
+        /// 1 = single, 2 = word, 3 = line.
+        count: u8,
+        /// Ctrl+click adds a caret instead of moving the primary one.
+        add_caret: bool,
+        /// Alt+click starts a rectangular block selection.
+        block: bool,
+    },
+    /// Pointer drag while the primary button is held.
+    DragTo {
+        pos: usize,
+        line: usize,
+        col: usize,
+    },
+    // ---- caret movement ----
+    MoveWord {
+        dir: i8,
+        extend: bool,
+    },
+    MoveChar {
+        dir: i8,
+        extend: bool,
+    },
+    MoveVertical {
+        delta: i32,
+        extend: bool,
+    },
+    Home {
+        ctrl: bool,
+        extend: bool,
+    },
+    End {
+        ctrl: bool,
+        extend: bool,
+    },
+    ScrollDown {
+        extend: bool,
+    }, // placeholder (kept for future touch scrolling)
+    // ---- editing ----
+    InsertText(String),
+    InsertNewline,
+    Backspace,
+    Delete,
+    Tab {
+        outdent: bool,
+    },
+    Cut,
+    /// Clear block selection / extra carets / selection.
+    Escape,
+    // ---- folding ----
+    ToggleFold {
+        line: usize,
+    },
+    // ---- hex mode ----
+    HexDigit(char),
+    HexMove(i32),
+    HexHome(bool),
+    HexSetCursor {
+        idx: usize,
+        low_nibble: bool,
+    },
+}

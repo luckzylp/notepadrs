@@ -61,6 +61,10 @@ pub struct Settings {
     pub button_layout: String,
     /// Rounded window corners (DWM on Windows 11, transparent compositing on GPU).
     pub rounded_corners: bool,
+    /// UI proportional font family (None = automatic).
+    pub ui_font: Option<String>,
+    /// Editor monospace font family (None = automatic).
+    pub editor_font: Option<String>,
 }
 
 impl Default for Settings {
@@ -82,6 +86,8 @@ impl Default for Settings {
             window_size: [1360.0, 860.0],
             button_layout: "auto".into(),
             rounded_corners: true,
+            ui_font: None,
+            editor_font: None,
         }
     }
 }

@@ -7,6 +7,8 @@
 pub mod app;
 pub mod core;
 pub mod editor;
+pub mod engine;
 pub mod headless;
 pub mod icons;
 pub mod render;
+pub mod ui;

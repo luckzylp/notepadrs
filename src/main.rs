@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! RS Editor — a modern, cross-platform text editor.
 //!
 //! Native Rust + egui, no web technology. Supports GPU (`wgpu`) and pure CPU
@@ -199,7 +200,7 @@ fn main() {
         let frames = cli.frames.unwrap_or(6);
         let mut h = Headless::with_settings(settings, cli.width, cli.height);
         for f in &cli.files {
-            h.app.open_path(f);
+            h.open_path(f);
         }
         h.frames(frames);
         if let Some(path) = &cli.screenshot {
@@ -210,7 +211,7 @@ fn main() {
                     cli.width,
                     cli.height,
                     h.renderer.last_triangles,
-                    h.app.palette.name
+                    h.state().palette.name
                 ),
                 Err(e) => {
                     eprintln!("rseditor: failed to save screenshot: {e}");
@@ -220,10 +221,13 @@ fn main() {
         } else {
             println!(
                 "headless OK: rendered {frames} frames ({}×{}, {} triangles per frame, theme {})",
-                cli.width, cli.height, h.renderer.last_triangles, h.app.palette.name
+                cli.width,
+                cli.height,
+                h.renderer.last_triangles,
+                h.state().palette.name
             );
         }
-        if h.app.exit_requested {
+        if h.state().exit_requested {
             std::process::exit(0);
         }
         return;
@@ -231,7 +235,11 @@ fn main() {
 
     // Native GUI mode.
     let ctx = egui::Context::default();
-    let font_report = fonts::install(&ctx);
+    let font_report = fonts::install_with(
+        &ctx,
+        settings.ui_font.as_deref(),
+        settings.editor_font.as_deref(),
+    );
     let syntax = SyntaxManager::new();
     let mode = settings.renderer;
     let info = match mode {
@@ -242,9 +250,8 @@ fn main() {
     for f in &cli.files {
         app.open_path(f);
     }
-    if app.palette.dark != settings_theme_is_dark(&settings) {
-        // (palette is always derived from settings.theme; nothing to do)
-    }
+    // The engine worker thread owns all logic; the UI thread only paints and sends actions.
+    let engine = rseditor::engine::Engine::spawn(ctx.clone(), app, true);
     let cfg = rseditor::render::RunConfig {
         window_size: (settings.window_size[0], settings.window_size[1]),
         smoke_frames: if cli.smoke {
@@ -254,12 +261,8 @@ fn main() {
         },
         rounded_corners: settings.rounded_corners,
     };
-    if let Err(err) = rseditor::render::run(ctx, app, mode, cfg) {
+    if let Err(err) = rseditor::render::run(ctx, engine, mode, cfg) {
         eprintln!("rseditor: {err}");
         std::process::exit(1);
     }
-}
-
-fn settings_theme_is_dark(settings: &Settings) -> bool {
-    Palette::by_name(&settings.theme).dark
 }

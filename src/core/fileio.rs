@@ -310,14 +310,109 @@ fn read_chunk(reader: &mut impl Read, buf: &mut [u8], path: &Path) -> Result<usi
     }
 }
 
-/// Load a text file using streaming decoding. Memory usage is O(rope + chunk buffers).
+/// Load a text file using streaming decoding (auto-detects encoding and line endings).
 pub fn load_file(path: &Path) -> Result<LoadedFile, String> {
+    load_file_with(path, None)
+}
+
+/// Guess UTF-16 without a BOM from the NUL byte distribution of the first bytes.
+fn sniff_utf16(head: &[u8]) -> Option<bool> {
+    let n = head.len().min(4096) & !1;
+    if n < 32 {
+        return None;
+    }
+    let mut zeros_even = 0usize;
+    let mut zeros_odd = 0usize;
+    for (i, b) in head[..n].iter().enumerate() {
+        if *b == 0 {
+            if i % 2 == 0 {
+                zeros_even += 1;
+            } else {
+                zeros_odd += 1;
+            }
+        }
+    }
+    let pairs = n / 2;
+    // Little-endian text: ASCII characters have their NUL in the odd position.
+    if zeros_odd * 4 >= pairs && zeros_even * 16 < pairs {
+        Some(true)
+    } else if zeros_even * 4 >= pairs && zeros_odd * 16 < pairs {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Detect a legacy code page for non-UTF-8 data using `chardetng`.
+fn detect_legacy_encoding(path: &Path, head: &[u8]) -> Encoding {
+    let mut sample = head.to_vec();
+    let max = 512 * 1024;
+    if sample.len() < max {
+        if let Ok(bytes) = std::fs::read(path) {
+            let take = bytes.len().min(max);
+            sample = bytes[..take].to_vec();
+        }
+    }
+    if sample.is_empty() {
+        return Encoding::Utf8;
+    }
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(&sample, true);
+    let guess = detector.guess(None, false);
+    Encoding::from_codec(guess)
+}
+
+/// Decode a file with a legacy encoding via `encoding_rs` (full-buffer conversion,
+/// used only for non-Unicode code pages).
+fn decode_legacy_file(path: &Path, enc: Encoding) -> Result<LoadedFile, String> {
+    let Some(codec) = enc.codec() else {
+        return Err(format!("{} is not a legacy encoding", enc.label()));
+    };
+    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let (decoded, _used, _had_errors) = codec.decode(&bytes);
+    let mut rope = Rope::new();
+    let mut scanner = EolScanner::default();
+    let mut normalized = String::new();
+    let mut rest: &str = &decoded;
+    while !rest.is_empty() {
+        let mut cut = rest.len().min(IO_CHUNK);
+        while cut < rest.len() && !rest.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        if cut == 0 {
+            break;
+        }
+        scanner.feed(&rest[..cut], &mut normalized);
+        if !normalized.is_empty() {
+            rope.insert(rope.len_chars(), &normalized);
+            normalized.clear();
+        }
+        rest = &rest[cut..];
+    }
+    scanner.finish(&mut normalized);
+    if !normalized.is_empty() {
+        rope.insert(rope.len_chars(), &normalized);
+    }
+    Ok(LoadedFile {
+        rope,
+        eol: scanner.eol(),
+        encoding: enc,
+        disk_bytes: bytes.len() as u64,
+    })
+}
+
+/// Load a text file, optionally forcing an encoding (used by "Reload with Encoding").
+///
+/// Without a forced encoding the detection order is: BOM → UTF-16 NUL pattern
+/// heuristic → strict streaming UTF-8 → `chardetng` legacy detection (GBK, Big5,
+/// Shift-JIS, EUC-JP/KR, Windows-125x, …).
+pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFile, String> {
     let file = File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let disk_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mut reader = BufReader::with_capacity(IO_CHUNK, file);
 
-    // Peek the first bytes to detect a BOM.
-    let mut head = [0u8; 4];
+    // Peek the first bytes to detect a BOM / UTF-16 without BOM.
+    let mut head = [0u8; 8192];
     let mut filled = 0usize;
     while filled < head.len() {
         let n = read_chunk(&mut reader, &mut head[filled..], path)?;
@@ -330,32 +425,44 @@ pub fn load_file(path: &Path) -> Result<LoadedFile, String> {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Mode {
-        Utf8 { strict: bool, bom: bool },
+        Utf8,
         Utf16 { little: bool },
     }
-    let (mode, skip) = if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        (
-            Mode::Utf8 {
-                strict: true,
-                bom: true,
-            },
-            3,
-        )
-    } else if head.starts_with(&[0xFF, 0xFE]) {
-        (Mode::Utf16 { little: true }, 2)
-    } else if head.starts_with(&[0xFE, 0xFF]) {
-        (Mode::Utf16 { little: false }, 2)
-    } else {
-        (
-            Mode::Utf8 {
-                strict: false,
-                bom: false,
-            },
-            0,
-        )
+    let has_utf8_bom = head.starts_with(&[0xEF, 0xBB, 0xBF]);
+    let has_le_bom = head.starts_with(&[0xFF, 0xFE]);
+    let has_be_bom = head.starts_with(&[0xFE, 0xFF]);
+
+    let forced_ok = forced.is_some();
+    let (mode, skip, bom_out) = match forced {
+        Some(enc) if enc.is_legacy() => return decode_legacy_file(path, enc),
+        Some(Encoding::Utf16Le) => (
+            Mode::Utf16 { little: true },
+            usize::from(has_le_bom) * 2,
+            false,
+        ),
+        Some(Encoding::Utf16Be) => (
+            Mode::Utf16 { little: false },
+            usize::from(has_be_bom) * 2,
+            false,
+        ),
+        Some(Encoding::Utf8Bom) => (Mode::Utf8, usize::from(has_utf8_bom) * 3, true),
+        Some(_) => (Mode::Utf8, usize::from(has_utf8_bom) * 3, false),
+        None => {
+            if has_utf8_bom {
+                (Mode::Utf8, 3, true)
+            } else if has_le_bom {
+                (Mode::Utf16 { little: true }, 2, false)
+            } else if has_be_bom {
+                (Mode::Utf16 { little: false }, 2, false)
+            } else if let Some(little) = sniff_utf16(head) {
+                (Mode::Utf16 { little }, 0, false)
+            } else {
+                (Mode::Utf8, 0, false)
+            }
+        }
     };
 
-    let mut stream = std::io::Cursor::new(head[skip..].to_vec()).chain(reader);
+    let mut stream = std::io::Cursor::new(head[skip.min(head.len())..].to_vec()).chain(reader);
     let mut buf = vec![0u8; IO_CHUNK];
     let mut rope = Rope::new();
     let mut scanner = EolScanner::default();
@@ -364,7 +471,7 @@ pub fn load_file(path: &Path) -> Result<LoadedFile, String> {
     let mut normalized = String::new();
 
     let had_error = match mode {
-        Mode::Utf8 { strict: _, bom: _ } => {
+        Mode::Utf8 => {
             let mut decoder = Utf8Chunker::new();
             loop {
                 let n = read_chunk(&mut stream, &mut buf, path)?;
@@ -429,18 +536,25 @@ pub fn load_file(path: &Path) -> Result<LoadedFile, String> {
         rope.insert(rope.len_chars(), &normalized);
     }
 
-    let encoding = match mode {
-        Mode::Utf8 {
-            strict: true,
-            bom: true,
-        } => {
-            if had_error {
-                return Err("File has a UTF-8 BOM but contains invalid UTF-8".into());
-            }
-            Encoding::Utf8Bom
+    if mode == Mode::Utf8 && had_error && !forced_ok && !bom_out {
+        // Not valid UTF-8 and no BOM: auto-detect a legacy code page and re-decode.
+        let enc = detect_legacy_encoding(path, head);
+        if let Some(codec) = enc.codec() {
+            // The pre-read head might contain NUL bytes that triggered the binary check
+            // before UTF-8 validation finished; legacy re-decode is authoritative here.
+            let _ = codec;
+            return decode_legacy_file(path, enc);
         }
-        Mode::Utf8 { .. } => {
-            if had_error {
+    }
+
+    let encoding = match mode {
+        Mode::Utf8 => {
+            if bom_out {
+                if had_error {
+                    return Err("File has a UTF-8 BOM but contains invalid UTF-8".into());
+                }
+                Encoding::Utf8Bom
+            } else if had_error {
                 Encoding::Utf8Lossy
             } else {
                 Encoding::Utf8
@@ -466,6 +580,11 @@ pub fn load_file(path: &Path) -> Result<LoadedFile, String> {
 /// leniently: binary data is never rejected and invalid bytes become U+FFFD
 /// (`Encoding::Utf8Lossy`). Used by hex mode to turn raw bytes back into text.
 pub fn decode_bytes(bytes: &[u8]) -> (Rope, Eol, Encoding) {
+    let _ = bytes;
+    decode_bytes_inner(bytes)
+}
+
+fn decode_bytes_inner(bytes: &[u8]) -> (Rope, Eol, Encoding) {
     let (utf16, little, skip, mut encoding) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         (false, false, 3, Encoding::Utf8Bom)
     } else if bytes.starts_with(&[0xFF, 0xFE]) {
@@ -569,6 +688,23 @@ pub fn write_file(path: &Path, rope: &Rope, eol: Eol, encoding: Encoding) -> Res
     res.map_err(|e| format!("Cannot write {}: {e}", path.display()))
 }
 
+/// Convert newlines of one rope chunk into `text` using the document's EOL style.
+fn push_with_eol(chunk: &str, eol: Eol, text: &mut String) {
+    if eol == Eol::Lf {
+        text.push_str(chunk);
+    } else {
+        let sep = eol.as_str();
+        for piece in chunk.split_inclusive('\n') {
+            if let Some(stripped) = piece.strip_suffix('\n') {
+                text.push_str(stripped);
+                text.push_str(sep);
+            } else {
+                text.push_str(piece);
+            }
+        }
+    }
+}
+
 fn write_stream<W: Write>(
     w: &mut W,
     rope: &Rope,
@@ -579,32 +715,55 @@ fn write_stream<W: Write>(
         Encoding::Utf8Bom => w.write_all(&[0xEF, 0xBB, 0xBF])?,
         Encoding::Utf16Le => w.write_all(&[0xFF, 0xFE])?,
         Encoding::Utf16Be => w.write_all(&[0xFE, 0xFF])?,
-        Encoding::Utf8 | Encoding::Utf8Lossy => {}
+        _ => {}
     }
-    let sep = eol.as_str();
-    let utf16 = matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be);
-    let little = encoding == Encoding::Utf16Le;
-    let mut scratch: Vec<u8> = Vec::with_capacity(IO_CHUNK * 2);
-    let mut buf: Vec<u8> = Vec::with_capacity(IO_CHUNK * 2 + 8);
+    let mut text = String::with_capacity(IO_CHUNK + 16);
 
-    for chunk in rope.chunks() {
-        buf.clear();
-        if eol == Eol::Lf {
-            buf.extend_from_slice(chunk.as_bytes());
-        } else {
-            for piece in chunk.split_inclusive('\n') {
-                if let Some(stripped) = piece.strip_suffix('\n') {
-                    buf.extend_from_slice(stripped.as_bytes());
-                    buf.extend_from_slice(sep.as_bytes());
-                } else {
-                    buf.extend_from_slice(piece.as_bytes());
+    // Legacy code pages: stream through encoding_rs.
+    if let Some(codec) = encoding.codec() {
+        let mut encoder = codec.new_encoder();
+        let mut out: Vec<u8> = Vec::with_capacity(IO_CHUNK + 16);
+        for chunk in rope.chunks() {
+            text.clear();
+            push_with_eol(chunk, eol, &mut text);
+            let mut src = text.as_str();
+            while !src.is_empty() {
+                out.clear();
+                let (res, read, _) = encoder.encode_from_utf8_to_vec(src, &mut out, false);
+                w.write_all(&out)?;
+                src = &src[read..];
+                if matches!(res, encoding_rs::CoderResult::InputEmpty) {
+                    break;
+                }
+                if read == 0 {
+                    // Defensive: avoid an infinite loop on a stuck encoder.
+                    break;
                 }
             }
         }
+        loop {
+            out.clear();
+            let (res, _read, _) = encoder.encode_from_utf8_to_vec("", &mut out, true);
+            if !out.is_empty() {
+                w.write_all(&out)?;
+            }
+            if matches!(res, encoding_rs::CoderResult::InputEmpty) {
+                break;
+            }
+        }
+        return Ok(());
+    }
+
+    let utf16 = encoding.is_utf16();
+    let little = encoding == Encoding::Utf16Le;
+    let mut scratch: Vec<u8> = Vec::with_capacity(IO_CHUNK * 2);
+    for chunk in rope.chunks() {
+        text.clear();
+        push_with_eol(chunk, eol, &mut text);
         if utf16 {
             scratch.clear();
-            scratch.reserve(buf.len() * 2);
-            for u in String::from_utf8_lossy(&buf).encode_utf16() {
+            scratch.reserve(text.len() * 2);
+            for u in text.encode_utf16() {
                 if little {
                     scratch.extend_from_slice(&u.to_le_bytes());
                 } else {
@@ -613,7 +772,7 @@ fn write_stream<W: Write>(
             }
             w.write_all(&scratch)?;
         } else {
-            w.write_all(&buf)?;
+            w.write_all(text.as_bytes())?;
         }
     }
     Ok(())
@@ -805,12 +964,69 @@ mod tests {
     }
 
     #[test]
-    fn lossy_utf8_is_flagged() {
+    fn invalid_utf8_auto_detects_legacy_and_forced_utf8_is_lossy() {
         let p = temp_path("lossy.txt");
         std::fs::write(&p, b"ok \xC3\x28 end").unwrap();
+        // Auto mode: no BOM and invalid UTF-8 → charset detection picks a legacy code page.
         let loaded = load_file(&p).unwrap();
-        assert_eq!(loaded.encoding, Encoding::Utf8Lossy);
-        assert_eq!(loaded.rope.to_string(), "ok \u{FFFD}( end");
+        assert!(loaded.encoding.is_legacy(), "{:?}", loaded.encoding);
+        // Forced UTF-8: decodes leniently and flags the lossy result.
+        let forced = load_file_with(&p, Some(Encoding::Utf8)).unwrap();
+        assert_eq!(forced.encoding, Encoding::Utf8Lossy);
+        assert_eq!(forced.rope.to_string(), "ok \u{FFFD}( end");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn gbk_roundtrip_and_auto_detection() {
+        let p = temp_path("gbk.txt");
+        let text = "中文测试 GBK 编码转换，包含标点符号。\r\n第二行内容\r\n";
+        let (bytes, _, had_errors) = encoding_rs::GBK.encode(text);
+        assert!(!had_errors);
+        std::fs::write(&p, &bytes).unwrap();
+        let loaded = load_file(&p).unwrap();
+        assert!(
+            matches!(loaded.encoding, Encoding::Gbk | Encoding::Gb18030),
+            "detected {:?}",
+            loaded.encoding
+        );
+        assert_eq!(loaded.eol, Eol::Crlf);
+        assert_eq!(
+            loaded.rope.to_string(),
+            "中文测试 GBK 编码转换，包含标点符号。\n第二行内容\n"
+        );
+        // Saving back with GBK reproduces the original byte stream.
+        let out = temp_path("gbk_out.txt");
+        write_file(&out, &loaded.rope, Eol::Crlf, Encoding::Gbk).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), bytes.as_ref());
+        // Forcing another legacy encoding re-decodes differently.
+        let forced = load_file_with(&p, Some(Encoding::Windows1252)).unwrap();
+        assert_eq!(forced.encoding, Encoding::Windows1252);
+        assert!(forced.rope.to_string().contains('Ö'));
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn utf16_without_bom_is_sniffed() {
+        let p = temp_path("u16le_nobom.txt");
+        let text = "hello 世界\nsecond line\n";
+        let mut bytes = Vec::new();
+        for u in text.encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&p, &bytes).unwrap();
+        let loaded = load_file(&p).unwrap();
+        assert_eq!(loaded.encoding, Encoding::Utf16Le);
+        assert_eq!(loaded.rope.to_string(), "hello 世界\nsecond line\n");
+        let mut be = Vec::new();
+        for u in text.encode_utf16() {
+            be.extend_from_slice(&u.to_be_bytes());
+        }
+        std::fs::write(&p, &be).unwrap();
+        let loaded = load_file(&p).unwrap();
+        assert_eq!(loaded.encoding, Encoding::Utf16Be);
+        assert_eq!(loaded.rope.to_string(), "hello 世界\nsecond line\n");
         let _ = std::fs::remove_file(&p);
     }
 

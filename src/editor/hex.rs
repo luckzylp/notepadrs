@@ -6,6 +6,7 @@
 
 use crate::core::document::Document;
 use crate::core::fileio;
+use crate::core::ops::EditorOp;
 use crate::editor::EditorEnv;
 use egui::{pos2, vec2, Align2, CursorIcon, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Ui};
 
@@ -181,9 +182,18 @@ fn ascii_char(b: u8) -> char {
     }
 }
 
-/// Paint and drive the hex view for one frame.
-pub fn show(ui: &mut Ui, hex: &mut HexState, env: &EditorEnv<'_>) {
+/// Paint the hex view for one frame. The state is read-only for the UI: edits and caret
+/// moves are emitted as [`EditorOp`]s for the engine thread. `scroll_row` is UI-local
+/// scroll state for this tab.
+pub fn show(
+    ui: &mut Ui,
+    hex: &HexState,
+    scroll_state: &mut usize,
+    env: &EditorEnv<'_>,
+    ops: &mut Vec<EditorOp>,
+) {
     let palette = env.palette;
+    let mut scroll_row = *scroll_state;
     let avail = ui.available_size();
     let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
     if rect.width() < 80.0 || rect.height() < 40.0 {
@@ -283,12 +293,12 @@ pub fn show(ui: &mut Ui, hex: &mut HexState, env: &EditorEnv<'_>) {
     if response.hovered() {
         let (dy, shift) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers.shift));
         if shift && dy != 0.0 {
-            // Shift + wheel moves the caret by a row.
-            hex.move_cursor(if dy > 0.0 {
-                -(BYTES_PER_ROW as isize)
+            // Shift + wheel moves the caret by a row (engine op).
+            ops.push(EditorOp::HexMove(if dy > 0.0 {
+                -(BYTES_PER_ROW as i32)
             } else {
-                BYTES_PER_ROW as isize
-            });
+                BYTES_PER_ROW as i32
+            }));
         } else if dy != 0.0 {
             let lines = (dy / m.line_h).round() as isize;
             let step = if lines == 0 {
@@ -300,8 +310,8 @@ pub fn show(ui: &mut Ui, hex: &mut HexState, env: &EditorEnv<'_>) {
             } else {
                 -lines
             };
-            let target = (hex.scroll_row as isize + step).clamp(0, max_scroll as isize);
-            hex.scroll_row = target as usize;
+            let target = (scroll_row as isize + step).clamp(0, max_scroll as isize);
+            scroll_row = target as usize;
         }
     }
 
@@ -310,20 +320,20 @@ pub fn show(ui: &mut Ui, hex: &mut HexState, env: &EditorEnv<'_>) {
     let window_focused = ui.input(|i| i.focused);
     let keyboard_active = env.keyboard_enabled && has_focus && window_focused;
     if keyboard_active {
-        handle_hex_keyboard(ui, hex, rows_visible);
+        handle_hex_keyboard(ui, rows_visible, ops);
     }
 
     // Keep the caret row visible.
     let caret_row = hex.cursor_row();
-    if caret_row < hex.scroll_row {
-        hex.scroll_row = caret_row;
-    } else if caret_row >= hex.scroll_row + rows_visible {
-        hex.scroll_row = caret_row + 1 - rows_visible;
+    if caret_row < scroll_row {
+        scroll_row = caret_row;
+    } else if caret_row >= scroll_row + rows_visible {
+        scroll_row = caret_row + 1 - rows_visible;
     }
     let max_scroll = total_rows.saturating_sub(rows_visible);
-    hex.scroll_row = hex.scroll_row.min(max_scroll);
+    scroll_row = scroll_row.min(max_scroll);
 
-    // ---- pointer ----
+    // ---- pointer → EditorOps ----
     let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
     let pos = ui.input(|i| i.pointer.interact_pos());
     if (primary_pressed || response.clicked() || response.dragged())
@@ -334,15 +344,12 @@ pub fn show(ui: &mut Ui, hex: &mut HexState, env: &EditorEnv<'_>) {
                 ui.memory_mut(|mm| mm.request_focus(canvas_id));
             }
             if p.y >= body_top && !hex.is_empty() {
-                let row = ((p.y - body_top) / m.line_h).floor().max(0.0) as usize + hex.scroll_row;
+                let row = ((p.y - body_top) / m.line_h).floor().max(0.0) as usize + scroll_row;
                 let row = row.min(total_rows - 1);
                 let col = column_at(&m, p.x, rect);
                 let idx = (row * BYTES_PER_ROW + col).min(hex.len() - 1);
                 let low_nibble = in_low_nibble(&m, p.x, col);
-                hex.set_cursor(idx);
-                if low_nibble {
-                    hex.high_nibble = false;
-                }
+                ops.push(EditorOp::HexSetCursor { idx, low_nibble });
             }
         }
     }
@@ -362,9 +369,9 @@ pub fn show(ui: &mut Ui, hex: &mut HexState, env: &EditorEnv<'_>) {
         Some(hex.cursor)
     };
     let blink_on = keyboard_active && (time.rem_euclid(1.06) < 0.62);
-    let last = hex.scroll_row + rows_visible;
-    for row in hex.scroll_row..last.min(total_rows) {
-        let y = body_top + (row - hex.scroll_row) as f32 * m.line_h;
+    let last = scroll_row + rows_visible;
+    for row in scroll_row..last.min(total_rows) {
+        let y = body_top + (row - scroll_row) as f32 * m.line_h;
         let baseline = y + m.row_h * 0.5;
         let row_start = row * BYTES_PER_ROW;
         // Offset column.
@@ -455,13 +462,14 @@ pub fn show(ui: &mut Ui, hex: &mut HexState, env: &EditorEnv<'_>) {
         let frac = rows_visible as f32 / total_rows as f32;
         let h = (track.height() * frac).max(24.0);
         let t = max_scroll.max(1) as f32;
-        let y = track.top() + (track.height() - h) * (hex.scroll_row as f32 / t);
+        let y = track.top() + (track.height() - h) * (scroll_row as f32 / t);
         painter.rect_filled(
             Rect::from_min_size(pos2(track.left(), y), vec2(track.width(), h)),
             2.0,
             palette.scrollbar,
         );
     }
+    *scroll_state = scroll_row;
 }
 
 /// Byte column (0..16) under a pointer x coordinate.
@@ -489,16 +497,15 @@ fn in_low_nibble(m: &Metrics, x: f32, col: usize) -> bool {
     x >= cell_x + m.char_w
 }
 
-fn handle_hex_keyboard(ui: &Ui, hex: &mut HexState, rows_visible: usize) {
+fn handle_hex_keyboard(ui: &Ui, rows_visible: usize, ops: &mut Vec<EditorOp>) {
     let consume =
         |mods: Modifiers, key: Key| -> bool { ui.input_mut(|i| i.consume_key(mods, key)) };
-    // Text input: hexadecimal digits only.
     let events = ui.input(|i| i.events.clone());
     for ev in events {
         if let Event::Text(text) = ev {
             for c in text.chars() {
                 if c.is_ascii_hexdigit() {
-                    hex.hex_digit(c);
+                    ops.push(EditorOp::HexDigit(c));
                 }
             }
         }
@@ -507,49 +514,36 @@ fn handle_hex_keyboard(ui: &Ui, hex: &mut HexState, rows_visible: usize) {
     let shift = Modifiers::SHIFT;
     let cmd = Modifiers::COMMAND;
     let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
-    let last = hex.len().saturating_sub(1);
-    let row_step = BYTES_PER_ROW as isize;
-    let page = (rows_visible.max(1) * BYTES_PER_ROW) as isize;
+    let row_step = BYTES_PER_ROW as i32;
+    let page = (rows_visible.max(1) * BYTES_PER_ROW) as i32;
 
-    // Most specific modifiers first (egui matches logically and ignores extras).
     if consume(cmd_shift, Key::ArrowLeft) || consume(cmd, Key::Home) {
-        hex.set_cursor(0);
+        ops.push(EditorOp::HexHome(false));
     } else if consume(cmd_shift, Key::ArrowRight) || consume(cmd, Key::End) {
-        hex.set_cursor(last);
+        ops.push(EditorOp::HexHome(true));
     }
     if consume(shift, Key::Tab) {
-        hex.move_cursor(-row_step);
+        ops.push(EditorOp::HexMove(-row_step));
     } else if consume(none, Key::Tab) {
-        hex.move_cursor(row_step);
+        ops.push(EditorOp::HexMove(row_step));
     }
     if consume(shift, Key::ArrowLeft) || consume(none, Key::ArrowLeft) {
-        hex.move_cursor(-1);
+        ops.push(EditorOp::HexMove(-1));
     }
     if consume(shift, Key::ArrowRight) || consume(none, Key::ArrowRight) {
-        hex.move_cursor(1);
+        ops.push(EditorOp::HexMove(1));
     }
     if consume(shift, Key::ArrowUp) || consume(none, Key::ArrowUp) {
-        hex.move_cursor(-row_step);
+        ops.push(EditorOp::HexMove(-row_step));
     }
     if consume(shift, Key::ArrowDown) || consume(none, Key::ArrowDown) {
-        hex.move_cursor(row_step);
+        ops.push(EditorOp::HexMove(row_step));
     }
     if consume(shift, Key::PageUp) || consume(none, Key::PageUp) {
-        hex.move_cursor(-page);
+        ops.push(EditorOp::HexMove(-page));
     }
     if consume(shift, Key::PageDown) || consume(none, Key::PageDown) {
-        hex.move_cursor(page);
-    }
-    if consume(none, Key::Home) || consume(shift, Key::Home) {
-        // Start of the current row.
-        hex.set_cursor(hex.cursor_row() * BYTES_PER_ROW);
-    }
-    if consume(none, Key::End) || consume(shift, Key::End) {
-        // Last byte of the current row.
-        let row_end = ((hex.cursor_row() + 1) * BYTES_PER_ROW)
-            .saturating_sub(1)
-            .min(last);
-        hex.set_cursor(row_end);
+        ops.push(EditorOp::HexMove(page));
     }
 }
 

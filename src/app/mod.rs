@@ -1,20 +1,23 @@
-//! Application state, commands and the command implementations.
-//! Rendering of the UI lives in `ui.rs`.
-
-mod ui;
+//! Engine state, commands and their implementations.
+//!
+//! This module is pure logic: it never touches egui widgets or the window. It is owned
+//! by a worker thread (see `crate::engine`) and mutated through [`Action`]s sent by the
+//! UI thread; the UI only reads the state behind the mutex while painting.
 
 use crate::core::document::{CaseMode, Document, EditKind, Encoding, Eol};
-use crate::core::findfiles::{self, FileMatch, FindFilesRequest, FindFilesResult};
+use crate::core::findfiles::{self, FileMatch, FindFilesRequest};
+use crate::core::fold::FoldInfo;
 use crate::core::fonts::FontReport;
+use crate::core::ops::EditorOp;
+use crate::core::print::{self, PrintDoc, PrintOptions};
 use crate::core::search::{next_match, Match, SearchEngine, SearchOptions, MATCH_LIMIT};
 use crate::core::settings::{RendererKind, Settings};
 use crate::core::syntax::SyntaxManager;
 use crate::core::theme::Palette;
-use crate::core::window_chrome::{ButtonLayout, WindowButton};
 use crate::editor::hex::HexState;
-use crate::editor::EditorView;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
 
 pub const APP_NAME: &str = "RS Editor";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -22,7 +25,6 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// One open document tab.
 pub struct Tab {
     pub doc: Document,
-    pub view: EditorView,
     pub id: u64,
     /// Effective syntax language name.
     pub language: String,
@@ -33,6 +35,12 @@ pub struct Tab {
     pub bookmarks: Vec<usize>,
     /// Hex editing state when this tab is in hex mode (Ctrl+Shift+H / View menu).
     pub hex: Option<HexState>,
+    /// Indentation-based code fold ranges and collapsed headers.
+    pub folds: FoldInfo,
+    /// Bumped by the engine whenever the caret should be scrolled into view.
+    pub reveal_seq: u64,
+    /// Bumped whenever cached view layout (wrap/fold/highlight) must be recomputed.
+    pub invalidate_seq: u64,
 }
 
 impl Tab {
@@ -43,6 +51,23 @@ impl Tab {
 
     pub fn in_hex_mode(&self) -> bool {
         self.hex.is_some()
+    }
+
+    /// Ask the UI to scroll the caret into view on its next frame.
+    pub fn reveal(&mut self) {
+        self.reveal_seq = self.reveal_seq.wrapping_add(1);
+    }
+
+    /// Ask the UI to drop cached text layout / highlight state.
+    pub fn invalidate(&mut self) {
+        self.invalidate_seq = self.invalidate_seq.wrapping_add(1);
+    }
+
+    /// Recompute code-fold ranges after an edit (skipped for very large documents).
+    pub fn refresh_folds(&mut self, tab_width: usize) {
+        if !self.in_hex_mode() && self.folds.is_stale(&self.doc) {
+            self.folds.refresh(&self.doc, tab_width);
+        }
     }
 
     /// Toggle a bookmark on `line`. Returns true when it was added.
@@ -141,6 +166,15 @@ pub enum Cmd {
     CloseFindFiles,
     RunFindFiles,
     OpenFindFileMatch(usize),
+    // Encoding re-decode, folding and printing
+    ReloadEncoding(Encoding),
+    ToggleFold,
+    FoldAll,
+    UnfoldAll,
+    PrintPreview,
+    ClosePrintPreview,
+    PrintNow,
+    ToggleSidebarDir(PathBuf),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,43 +252,101 @@ pub struct PaletteItem {
     pub cmd: Cmd,
 }
 
-/// Find in Files dialog state and background scan handle.
-pub struct FindFilesState {
-    pub open: bool,
-    pub query: String,
-    pub folder: String,
-    pub include: String,
-    pub regex: bool,
-    pub case_sensitive: bool,
-    pub whole_word: bool,
+/// Results / status of the last Find in Files scan (dialog inputs live in the UI).
+#[derive(Default)]
+pub struct FindFilesStore {
     pub results: Vec<FileMatch>,
     pub scanning: bool,
     pub status: Option<String>,
     pub files_scanned: usize,
     pub truncated: bool,
-    pub focus_query: bool,
-    rx: Option<std::sync::mpsc::Receiver<Result<FindFilesResult, String>>>,
 }
 
-impl Default for FindFilesState {
-    fn default() -> Self {
-        Self {
-            open: false,
-            query: String::new(),
-            folder: String::new(),
-            include: String::new(),
-            regex: false,
-            case_sensitive: false,
-            whole_word: false,
-            results: Vec::new(),
-            scanning: false,
-            status: None,
-            files_scanned: 0,
-            truncated: false,
-            focus_query: true,
-            rx: None,
-        }
-    }
+/// A native file dialog requested by the engine and shown by the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DialogRequest {
+    pub id: u64,
+    pub kind: DialogKind,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DialogKind {
+    OpenFiles,
+    OpenFolder,
+    SaveAs {
+        tab: usize,
+        hex: bool,
+        then: SaveThen,
+    },
+}
+
+/// What to do after a pending "Save As" dialog completes successfully.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveThen {
+    Nothing,
+    CloseTab(usize),
+    CloseAll,
+    Quit,
+}
+
+/// Result of a native dialog shown on the UI thread, sent back to the engine.
+#[derive(Clone, Debug, Default)]
+pub struct DialogResult {
+    pub id: u64,
+    pub paths: Vec<PathBuf>,
+    pub folder: Option<PathBuf>,
+    pub cancelled: bool,
+}
+
+/// Every message the UI thread can send to the engine thread.
+#[derive(Debug)]
+pub enum Action {
+    /// Run an application command.
+    Cmd(Cmd),
+    /// Apply editor operations produced by the canvas (batched per frame).
+    Ops(Vec<EditorOp>),
+    /// Update the find bar query / replacement / options (mirrored by the UI drafts).
+    SetFind {
+        query: String,
+        replacement: String,
+        opts: SearchOptions,
+    },
+    ClearFindFocus,
+    /// Jump to an absolute line number (1-based).
+    GotoLine(usize),
+    ConfirmSaveAndClose,
+    ConfirmDiscardAndClose,
+    CancelClose,
+    /// A close request coming from the OS window.
+    HandleCloseRequest,
+    /// Open dropped paths (files open in tabs, folders in the sidebar).
+    DropPaths(Vec<PathBuf>),
+    /// Expand/collapse a sidebar directory (the engine loads its children).
+    ToggleSidebarDir(PathBuf),
+    /// Collapse/expand without loading.
+    SetSidebarDirExpanded {
+        path: PathBuf,
+        expanded: bool,
+    },
+    /// Replace all settings (from the Settings dialog) and persist.
+    ApplySettings(Box<Settings>),
+    /// Background font-family enumeration finished.
+    FontFamiliesLoaded(Vec<String>, Vec<String>),
+    /// Run Find in Files with the dialog's current inputs.
+    FindFilesRun {
+        query: String,
+        folder: String,
+        include: String,
+        regex: bool,
+        case_sensitive: bool,
+        whole_word: bool,
+    },
+    /// Background Find in Files scan finished.
+    FindFilesDone(Result<crate::core::findfiles::FindFilesResult, String>),
+    /// Result of a native dialog shown by the UI thread.
+    DialogResult(DialogResult),
+    /// Block until the engine has processed all previous actions (tests / shutdown).
+    Sync(Sender<()>),
 }
 
 pub struct EditorApp {
@@ -273,36 +365,30 @@ pub struct EditorApp {
     pub fonts: FontReport,
 
     pub find: FindState,
-    pub goto: Option<GotoState>,
-    pub palette_ui: Option<PaletteState>,
-    pub modal: Modal,
     pub close_confirm: Option<CloseTarget>,
 
-    pub pending: Vec<Cmd>,
     pub sidebar_root: Option<PathBuf>,
-    sidebar_cache: HashMap<PathBuf, Vec<FsEntry>>,
-    sidebar_expanded: HashSet<PathBuf>,
-    pub sidebar_filter: String,
+    pub sidebar_cache: HashMap<PathBuf, Vec<FsEntry>>,
+    pub sidebar_expanded: HashSet<PathBuf>,
 
     pub toasts: Vec<Toast>,
-    /// Updated every frame (`egui` time, seconds since start).
+    /// Updated for each action batch from egui time (seconds since start).
     pub now: f64,
     pub exit_requested: bool,
-    pub applied_style: Option<(String, f32)>,
-    /// Keyboard focus captured at the start of the current frame.
-    pub text_focus_at_frame_start: bool,
-    /// Whether a modal / overlay was open at the start of the current frame.
-    pub overlay_at_frame_start: bool,
-    /// Where the window buttons sit in the self-drawn title bar (follows GNOME
-    /// `button-layout` on Linux, native conventions on Windows/macOS).
-    pub chrome: ButtonLayout,
-    /// Setting value `chrome` was resolved from (re-resolved when it changes).
-    pub chrome_key: String,
     /// True when the window surface is transparent and the UI draws rounded corners
     /// with real alpha (GPU backend on Wayland/X11/macOS).
     pub transparent_chrome: bool,
-    /// Find in Files dialog and background scan state.
-    pub find_files: FindFilesState,
+    /// Find in Files results / scan status.
+    pub find_files: FindFilesStore,
+    /// Native dialog the engine is waiting on (shown by the UI thread).
+    pub dialog_request: Option<DialogRequest>,
+    next_dialog_id: u64,
+    /// Paginated print preview for the active tab.
+    pub print_preview: Option<PrintDoc>,
+    /// Anchor position for a mouse drag selection.
+    pub drag_anchor: Option<usize>,
+    /// Channel back to the engine's own queue (used for background job results).
+    action_tx: Option<Sender<Action>>,
 }
 
 impl EditorApp {
@@ -314,8 +400,6 @@ impl EditorApp {
         syntax: SyntaxManager,
     ) -> Self {
         let palette = Palette::by_name(&settings.theme);
-        let chrome = ButtonLayout::resolve(&settings.button_layout);
-        let chrome_key = settings.button_layout.clone();
         Self {
             tabs: Vec::new(),
             active: 0,
@@ -328,26 +412,26 @@ impl EditorApp {
             renderer_info,
             fonts,
             find: FindState::default(),
-            goto: None,
-            palette_ui: None,
-            modal: Modal::None,
             close_confirm: None,
-            pending: Vec::new(),
             sidebar_root: None,
             sidebar_cache: HashMap::new(),
             sidebar_expanded: HashSet::new(),
-            sidebar_filter: String::new(),
             toasts: Vec::new(),
             now: 0.0,
             exit_requested: false,
-            applied_style: None,
-            text_focus_at_frame_start: false,
-            overlay_at_frame_start: false,
-            chrome,
-            chrome_key,
             transparent_chrome: false,
-            find_files: FindFilesState::default(),
+            find_files: FindFilesStore::default(),
+            dialog_request: None,
+            next_dialog_id: 1,
+            print_preview: None,
+            drag_anchor: None,
+            action_tx: None,
         }
+    }
+
+    /// Let the engine spawn background jobs that report back through its own queue.
+    pub fn set_action_sender(&mut self, tx: Sender<Action>) {
+        self.action_tx = Some(tx);
     }
 
     // ------------------------------------------------------------------
@@ -395,10 +479,6 @@ impl EditorApp {
         }
     }
 
-    pub fn focus_stop(&self, ctx: &egui::Context) {
-        ctx.memory_mut(|m| m.stop_text_input());
-    }
-
     // ------------------------------------------------------------------
     // Documents
     // ------------------------------------------------------------------
@@ -411,7 +491,9 @@ impl EditorApp {
         self.next_doc_id += 1;
         self.tabs.push(Tab {
             doc,
-            view: EditorView::new(),
+            folds: FoldInfo::default(),
+            reveal_seq: 0,
+            invalidate_seq: 0,
             id,
             language,
             language_override: None,
@@ -437,7 +519,9 @@ impl EditorApp {
         self.next_doc_id += 1;
         self.tabs.push(Tab {
             doc,
-            view: EditorView::new(),
+            folds: FoldInfo::default(),
+            reveal_seq: 0,
+            invalidate_seq: 0,
             id,
             language: lang,
             language_override: language.map(|s| s.to_string()),
@@ -445,6 +529,10 @@ impl EditorApp {
             hex: None,
         });
         self.active = self.tabs.len() - 1;
+        let width = self.settings.tab_width;
+        if let Some(t) = self.tabs.last_mut() {
+            t.refresh_folds(width);
+        }
         self.find.cache_key = None;
         self.active
     }
@@ -478,7 +566,9 @@ impl EditorApp {
                 self.next_doc_id += 1;
                 self.tabs.push(Tab {
                     doc,
-                    view: EditorView::new(),
+                    folds: FoldInfo::default(),
+                    reveal_seq: 0,
+                    invalidate_seq: 0,
                     id,
                     language,
                     language_override: None,
@@ -486,6 +576,10 @@ impl EditorApp {
                     hex: None,
                 });
                 self.active = self.tabs.len() - 1;
+                let width = self.settings.tab_width;
+                if let Some(t) = self.tabs.last_mut() {
+                    t.refresh_folds(width);
+                }
                 self.settings.add_recent(path);
                 self.persist();
                 self.find.cache_key = None;
@@ -509,7 +603,9 @@ impl EditorApp {
                             self.next_doc_id += 1;
                             self.tabs.push(Tab {
                                 doc,
-                                view: EditorView::new(),
+                                folds: FoldInfo::default(),
+                                reveal_seq: 0,
+                                invalidate_seq: 0,
                                 id,
                                 language,
                                 language_override: None,
@@ -582,7 +678,9 @@ impl EditorApp {
         }
     }
 
-    /// Save the tab at `idx`. Opens a "Save As" dialog when needed. Returns true on success.
+    /// Save the tab at `idx`. Without a file path (or with `save_as`) this requests a
+    /// native "Save As" dialog from the UI thread and returns false immediately; the
+    /// save completes when the dialog result comes back as an action.
     pub fn save_tab(&mut self, idx: usize, save_as: bool) -> bool {
         if idx >= self.tabs.len() {
             return false;
@@ -590,29 +688,27 @@ impl EditorApp {
         if self.tabs[idx].in_hex_mode() {
             return self.save_hex_tab(idx, save_as);
         }
-        let needs_dialog = save_as || self.tabs[idx].doc.path.is_none();
-        let mut target: Option<PathBuf> = None;
-        if needs_dialog {
-            let name = self.tabs[idx].doc.display_name.clone();
-            let mut dialog = rfd::FileDialog::new()
-                .set_title("Save As")
-                .set_file_name(&name)
-                .add_filter(
-                    "Text files",
-                    &[
-                        "txt", "md", "rs", "py", "json", "toml", "yaml", "yml", "c", "h", "cpp",
-                        "hpp", "cs", "java", "go", "js", "ts", "tsx", "html", "css", "xml", "sh",
-                        "bat", "ps1", "sql", "log", "csv", "ini", "conf",
-                    ],
-                )
-                .add_filter("All files", &["*"]);
-            if let Some(dir) = self.tabs[idx].doc.path.as_ref().and_then(|p| p.parent()) {
-                dialog = dialog.set_directory(dir);
-            }
-            match dialog.save_file() {
-                Some(p) => target = Some(p),
-                None => return false,
-            }
+        if save_as || self.tabs[idx].doc.path.is_none() {
+            self.request_save_as(idx, SaveThen::Nothing);
+            return false;
+        }
+        self.save_tab_to(idx, None)
+    }
+
+    fn request_save_as(&mut self, tab: usize, then: SaveThen) {
+        let hex = self.tabs.get(tab).map(|t| t.in_hex_mode()).unwrap_or(false);
+        let id = self.next_dialog_id;
+        self.next_dialog_id += 1;
+        self.dialog_request = Some(DialogRequest {
+            id,
+            kind: DialogKind::SaveAs { tab, hex, then },
+        });
+    }
+
+    /// Save tab `idx` to its own path or `target` (no dialogs).
+    fn save_tab_to(&mut self, idx: usize, target: Option<PathBuf>) -> bool {
+        if idx >= self.tabs.len() {
+            return false;
         }
         let trim = self.settings.trim_on_save;
         let (result, new_language) = {
@@ -637,7 +733,7 @@ impl EditorApp {
                 if let Some(lang) = new_language {
                     if let Some(tab) = self.tabs.get_mut(idx) {
                         tab.language = lang;
-                        tab.view.invalidate();
+                        tab.invalidate();
                     }
                 }
                 self.settings.add_recent(&path);
@@ -661,27 +757,57 @@ impl EditorApp {
         }
     }
 
-    /// Save every dirty tab. Returns false if the user cancelled any dialog or saving failed.
     fn save_all_dirty(&mut self) -> bool {
-        let indices: Vec<usize> = self
-            .tabs
-            .iter()
-            .enumerate()
-            .filter(|(_, t)| t.is_dirty())
-            .map(|(i, _)| i)
-            .collect();
-        for i in indices {
-            if i >= self.tabs.len() {
-                continue;
-            }
+        for i in 0..self.tabs.len() {
             if !self.tabs[i].is_dirty() {
                 continue;
+            }
+            if self.tabs[i].doc.path.is_none() && !self.tabs[i].in_hex_mode() {
+                self.request_save_as(i, SaveThen::Nothing);
+                return false;
             }
             if !self.save_tab(i, false) {
                 return false;
             }
         }
         true
+    }
+
+    /// Save every dirty tab (requesting dialogs as needed), then perform `then`.
+    fn save_all_then(&mut self, then: SaveThen) {
+        for i in 0..self.tabs.len() {
+            if !self.tabs[i].is_dirty() {
+                continue;
+            }
+            if self.tabs[i].doc.path.is_none() {
+                self.request_save_as(i, then);
+                return;
+            }
+            if !self.save_tab(i, false) {
+                return;
+            }
+        }
+        self.finish_save_then(then);
+    }
+
+    fn finish_save_then(&mut self, then: SaveThen) {
+        match then {
+            SaveThen::Nothing => {}
+            SaveThen::CloseTab(idx) => {
+                self.close_confirm = None;
+                self.close_tab_force(idx);
+            }
+            SaveThen::CloseAll => {
+                self.close_confirm = None;
+                while !self.tabs.is_empty() {
+                    self.close_tab_force(self.tabs.len() - 1);
+                }
+            }
+            SaveThen::Quit => {
+                self.close_confirm = None;
+                self.exit_requested = true;
+            }
+        }
     }
 
     pub fn confirm_save_and_close(&mut self) {
@@ -694,26 +820,17 @@ impl EditorApp {
                     self.close_confirm = None;
                     return;
                 }
+                if self.tabs[idx].doc.path.is_none() {
+                    self.request_save_as(idx, SaveThen::CloseTab(idx));
+                    return;
+                }
                 if self.save_tab(idx, false) {
                     self.close_confirm = None;
                     self.close_tab_force(idx);
                 }
-                // Otherwise keep the dialog open (save was cancelled or failed).
             }
-            CloseTarget::All => {
-                if self.save_all_dirty() {
-                    self.close_confirm = None;
-                    while !self.tabs.is_empty() {
-                        self.close_tab_force(self.tabs.len() - 1);
-                    }
-                }
-            }
-            CloseTarget::Quit => {
-                if self.save_all_dirty() {
-                    self.close_confirm = None;
-                    self.exit_requested = true;
-                }
-            }
+            CloseTarget::All => self.save_all_then(SaveThen::CloseAll),
+            CloseTarget::Quit => self.save_all_then(SaveThen::Quit),
         }
     }
 
@@ -733,8 +850,7 @@ impl EditorApp {
         }
     }
 
-    /// Called by the window backend when the OS asks to close the window.
-    /// Returns true when the app may exit immediately.
+    /// Called when the OS asks to close the window. Returns true to exit immediately.
     pub fn handle_close_request(&mut self) -> bool {
         if self.exit_requested {
             return true;
@@ -752,19 +868,10 @@ impl EditorApp {
     // Find / replace
     // ------------------------------------------------------------------
 
-    /// Open files (and folders) dropped onto the window from the OS file manager.
-    /// Returns the number of dropped items handled.
-    pub fn handle_dropped_files(&mut self, ctx: &egui::Context) -> usize {
-        let dropped: Vec<PathBuf> = ctx.input(|i| {
-            i.raw
-                .dropped_files
-                .iter()
-                .map(|f| f.path().to_path_buf())
-                .collect()
-        });
-        let mut files = 0usize;
-        let mut folders = 0usize;
-        for path in dropped {
+    /// Open dropped paths: files in tabs, folders in the sidebar.
+    pub fn drop_paths(&mut self, paths: Vec<PathBuf>) {
+        let (mut files, mut folders) = (0usize, 0usize);
+        for path in paths {
             if path.is_dir() {
                 self.open_folder(path);
                 folders += 1;
@@ -784,25 +891,12 @@ impl EditorApp {
             };
             self.toast(msg, ToastKind::Success);
         }
-        files + folders
     }
 
-    /// Paths currently being hovered over the window during a drag from the OS.
-    pub fn hovered_drop_paths(ctx: &egui::Context) -> Vec<PathBuf> {
-        ctx.input(|i| {
-            i.raw
-                .hovered_files
-                .iter()
-                .filter_map(|h| h.path.clone())
-                .collect()
-        })
-    }
-
-    pub fn close_find(&mut self, ctx: &egui::Context) {
+    pub fn close_find(&mut self, _ctx: &egui::Context) {
         self.find.open = false;
         self.find.replace_open = false;
         self.find.focus = None;
-        self.focus_stop(ctx);
     }
 
     pub fn open_find(&mut self, replace: bool) {
@@ -877,7 +971,7 @@ impl EditorApp {
             tab.doc.anchor = Some(m.start.min(tab.doc.len_chars()));
             tab.doc.goal_col = None;
             tab.doc.break_coalescing();
-            tab.view.reveal_cursor();
+            tab.reveal();
         }
     }
 
@@ -997,7 +1091,7 @@ impl EditorApp {
             tab.doc
                 .apply_edit(m.start, m.end, &new_text, EditKind::Other);
             tab.doc.break_coalescing();
-            tab.view.reveal_cursor();
+            tab.reveal();
         }
         self.find.cache_key = None;
         self.refresh_find();
@@ -1038,7 +1132,7 @@ impl EditorApp {
         if let Some(tab) = self.tabs.get_mut(self.active) {
             tab.doc.apply_multi_edits(&edits);
             tab.doc.break_coalescing();
-            tab.view.reveal_cursor();
+            tab.reveal();
         }
         self.find.cache_key = None;
         self.refresh_find();
@@ -1052,38 +1146,6 @@ impl EditorApp {
     // ------------------------------------------------------------------
     // Go to line
     // ------------------------------------------------------------------
-
-    pub fn open_goto(&mut self) {
-        if !self.has_tab() {
-            return;
-        }
-        self.goto = Some(GotoState {
-            input: String::new(),
-            focus: true,
-        });
-    }
-
-    pub fn submit_goto(&mut self, ctx: &egui::Context) {
-        let Some(goto) = self.goto.take() else {
-            return;
-        };
-        let Some(line_no) = goto.input.trim().parse::<usize>().ok() else {
-            self.toast("Enter a line number", ToastKind::Warning);
-            self.goto = Some(GotoState {
-                input: String::new(),
-                focus: true,
-            });
-            return;
-        };
-        if let Some(tab) = self.tabs.get_mut(self.active) {
-            let line = line_no.clamp(1, tab.doc.len_lines()) - 1;
-            let pos = tab.doc.line_start(line);
-            tab.doc.move_cursor_to(pos, false);
-            tab.doc.break_coalescing();
-            tab.view.reveal_cursor();
-        }
-        self.focus_stop(ctx);
-    }
 
     // ------------------------------------------------------------------
     // Command palette items
@@ -1450,8 +1512,8 @@ impl EditorApp {
                 }
                 match tab.doc.reload() {
                     Ok(()) => {
-                        tab.view.invalidate();
-                        tab.view.reveal_cursor();
+                        tab.invalidate();
+                        tab.reveal();
                         let name = tab.doc.display_name.clone();
                         self.find.cache_key = None;
                         self.toast(format!("Reloaded {name}"), ToastKind::Success);
@@ -1477,7 +1539,7 @@ impl EditorApp {
                 if let Some(tab) = self.active_tab_mut() {
                     if tab.doc.undo() {
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
             }
@@ -1485,7 +1547,7 @@ impl EditorApp {
                 if let Some(tab) = self.active_tab_mut() {
                     if tab.doc.redo() {
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
             }
@@ -1496,7 +1558,7 @@ impl EditorApp {
                         ctx.copy_text(text);
                         tab.doc.apply_edit(s, e, "", EditKind::Other);
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
             }
@@ -1517,7 +1579,7 @@ impl EditorApp {
                         let normalized = crate::core::document::normalize_newlines(&text);
                         tab.doc.insert_at_cursor(&normalized, EditKind::Other);
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
             }
@@ -1525,7 +1587,7 @@ impl EditorApp {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.doc.select_all();
                     tab.doc.break_coalescing();
-                    tab.view.reveal_cursor();
+                    tab.reveal();
                 }
             }
             Cmd::Find => self.open_find(false),
@@ -1547,7 +1609,17 @@ impl EditorApp {
             Cmd::ReplaceOne => self.replace_one(),
             Cmd::ReplaceAll => self.replace_all(),
             Cmd::CloseFind => self.close_find(ctx),
-            Cmd::GoToLine => self.open_goto(),
+            Cmd::GoToLine
+            | Cmd::CommandPalette
+            | Cmd::OpenSettings
+            | Cmd::OpenShortcuts
+            | Cmd::OpenAbout
+            | Cmd::CloseOverlay
+            | Cmd::FindInFiles
+            | Cmd::CloseFindFiles
+            | Cmd::RunFindFiles => {
+                // Dialog / overlay toggles are UI-local; the UI intercepts these.
+            }
             Cmd::SelectTab(i) => self.select_tab(i),
             Cmd::NextTab => {
                 if !self.tabs.is_empty() {
@@ -1570,7 +1642,7 @@ impl EditorApp {
                         if let Some(tab) = self.active_tab_mut() {
                             if tab.doc.toggle_comment(prefix) {
                                 tab.doc.break_coalescing();
-                                tab.view.reveal_cursor();
+                                tab.reveal();
                             }
                         }
                     }
@@ -1584,7 +1656,7 @@ impl EditorApp {
                 if let Some(tab) = self.active_tab_mut() {
                     if tab.doc.duplicate_lines() {
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
             }
@@ -1592,7 +1664,7 @@ impl EditorApp {
                 if let Some(tab) = self.active_tab_mut() {
                     if tab.doc.delete_lines() {
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
             }
@@ -1600,7 +1672,7 @@ impl EditorApp {
                 if let Some(tab) = self.active_tab_mut() {
                     if tab.doc.move_lines(true) {
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
             }
@@ -1608,7 +1680,7 @@ impl EditorApp {
                 if let Some(tab) = self.active_tab_mut() {
                     if tab.doc.move_lines(false) {
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
             }
@@ -1712,29 +1784,10 @@ impl EditorApp {
                 if let Some(tab) = self.active_tab_mut() {
                     tab.language = lang.clone();
                     tab.language_override = Some(lang.clone());
-                    tab.view.invalidate();
+                    tab.invalidate();
                     self.find.cache_key = None;
                 }
                 self.toast(format!("Language: {lang}"), ToastKind::Info);
-            }
-            Cmd::CommandPalette => {
-                self.palette_ui = Some(PaletteState {
-                    query: String::new(),
-                    selected: 0,
-                    focus: true,
-                });
-            }
-            Cmd::OpenSettings => {
-                self.modal = Modal::Settings;
-            }
-            Cmd::OpenShortcuts => {
-                self.modal = Modal::Shortcuts;
-            }
-            Cmd::OpenAbout => {
-                self.modal = Modal::About;
-            }
-            Cmd::CloseOverlay => {
-                self.focus_stop(ctx);
             }
             Cmd::ClearRecent => {
                 self.settings.recent_files.clear();
@@ -1757,7 +1810,7 @@ impl EditorApp {
                     changed = tab.doc.sort_lines(ascending, ignore_case, unique);
                     if changed {
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
                 if changed {
@@ -1780,7 +1833,7 @@ impl EditorApp {
                     changed = tab.doc.change_case(mode);
                     if changed {
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
                 if !changed {
@@ -1795,7 +1848,7 @@ impl EditorApp {
                     changed = tab.doc.convert_tabs(to_spaces, width);
                     if changed > 0 {
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                     }
                 }
                 self.toast(
@@ -1883,7 +1936,7 @@ impl EditorApp {
                         let pos = tab.doc.line_start(target);
                         tab.doc.move_cursor_to(pos, false);
                         tab.doc.break_coalescing();
-                        tab.view.reveal_cursor();
+                        tab.reveal();
                         target_line = target;
                         jumped = true;
                     }
@@ -1904,13 +1957,100 @@ impl EditorApp {
                 self.toast("Cleared all bookmarks", ToastKind::Info);
             }
             Cmd::ToggleHex => self.toggle_hex_mode(),
-            Cmd::FindInFiles => self.open_find_files(),
-            Cmd::CloseFindFiles => {
-                self.find_files.open = false;
-                self.focus_stop(ctx);
-            }
-            Cmd::RunFindFiles => self.start_find_files(ctx),
             Cmd::OpenFindFileMatch(i) => self.open_find_file_match(i),
+            Cmd::ReloadEncoding(enc) => {
+                let mut msg: Option<(String, ToastKind)> = None;
+                let width = self.settings.tab_width;
+                if let Some(tab) = self.active_tab_mut() {
+                    match tab.doc.reload_with_encoding(enc) {
+                        Ok(()) => {
+                            tab.invalidate();
+                            tab.reveal();
+                            tab.folds = FoldInfo::default();
+                            tab.refresh_folds(width);
+                            msg = Some((
+                                format!("Decoded as {}", tab.doc.encoding.label()),
+                                ToastKind::Success,
+                            ));
+                        }
+                        Err(e) => msg = Some((e, ToastKind::Error)),
+                    }
+                }
+                if let Some((text, kind)) = msg {
+                    self.toast(text, kind);
+                }
+            }
+            Cmd::ToggleFold => {
+                let width = self.settings.tab_width;
+                let mut toggled = None;
+                if let Some(tab) = self.active_tab_mut() {
+                    if !tab.in_hex_mode() {
+                        tab.refresh_folds(width);
+                        let line = tab.doc.line_col(tab.doc.cursor).0;
+                        if tab.folds.toggle(line) {
+                            toggled = Some(tab.folds.is_collapsed(line));
+                            tab.invalidate();
+                            tab.reveal();
+                        }
+                    }
+                }
+                if toggled.is_none() {
+                    self.toast("No foldable block at this line", ToastKind::Info);
+                }
+            }
+            Cmd::FoldAll | Cmd::UnfoldAll => {
+                let width = self.settings.tab_width;
+                let fold = matches!(cmd, Cmd::FoldAll);
+                if let Some(tab) = self.active_tab_mut() {
+                    if !tab.in_hex_mode() {
+                        tab.folds.refresh(&tab.doc, width);
+                        if fold {
+                            tab.folds.collapse_all();
+                        } else {
+                            tab.folds.expand_all();
+                        }
+                        tab.invalidate();
+                        tab.reveal();
+                    }
+                }
+            }
+            Cmd::ToggleSidebarDir(path) => self.toggle_sidebar_dir(&path),
+            Cmd::PrintPreview => {
+                if let Some(tab) = self.active_tab() {
+                    let options = PrintOptions {
+                        title: tab.doc.display_name.clone(),
+                        tab_width: self.settings.tab_width,
+                        ..Default::default()
+                    };
+                    let doc = if tab.in_hex_mode() {
+                        let mut d = Document::from_text(tab.doc.display_name.clone(), "");
+                        d.rope = ropey::Rope::from_str("");
+                        d
+                    } else {
+                        tab.doc.clone()
+                    };
+                    self.print_preview = Some(print::paginate(&doc, &options));
+                }
+            }
+            Cmd::ClosePrintPreview => self.print_preview = None,
+            Cmd::PrintNow => {
+                let preview = if let Some(p) = &self.print_preview {
+                    p.clone()
+                } else if let Some(tab) = self.active_tab() {
+                    let options = PrintOptions {
+                        title: tab.doc.display_name.clone(),
+                        tab_width: self.settings.tab_width,
+                        ..Default::default()
+                    };
+                    print::paginate(&tab.doc, &options)
+                } else {
+                    return;
+                };
+                match print::spool(&preview) {
+                    Ok(msg) => self.toast(msg, ToastKind::Success),
+                    Err(e) => self.toast(e, ToastKind::Error),
+                }
+            }
         }
     }
 
@@ -1928,8 +2068,8 @@ impl EditorApp {
             if hex.dirty {
                 tab.doc.replace_from_bytes(&hex.bytes);
                 tab.doc.break_coalescing();
-                tab.view.invalidate();
-                tab.view.reveal_cursor();
+                tab.invalidate();
+                tab.reveal();
                 (
                     "Hex changes applied to the document — save to write them".into(),
                     ToastKind::Info,
@@ -1951,27 +2091,22 @@ impl EditorApp {
         self.toast(msg.0, msg.1);
     }
 
-    /// Save the raw hex buffer of tab `idx`, optionally asking for a path, then
-    /// re-synchronise the text document with the written bytes.
     fn save_hex_tab(&mut self, idx: usize, save_as: bool) -> bool {
         if idx >= self.tabs.len() || self.tabs[idx].hex.is_none() {
             return false;
         }
-        let needs_dialog = save_as || self.tabs[idx].doc.path.is_none();
-        let mut target: Option<PathBuf> = None;
-        if needs_dialog {
-            let name = self.tabs[idx].doc.display_name.clone();
-            let mut dialog = rfd::FileDialog::new()
-                .set_title("Save As")
-                .set_file_name(&name)
-                .add_filter("All files", &["*"]);
-            if let Some(dir) = self.tabs[idx].doc.path.as_ref().and_then(|p| p.parent()) {
-                dialog = dialog.set_directory(dir);
-            }
-            match dialog.save_file() {
-                Some(p) => target = Some(p),
-                None => return false,
-            }
+        if save_as || self.tabs[idx].doc.path.is_none() {
+            self.request_save_as(idx, SaveThen::Nothing);
+            return false;
+        }
+        self.save_hex_tab_to(idx, None)
+    }
+
+    /// Save the raw hex buffer of tab `idx` to its path or `target` (no dialogs), then
+    /// re-synchronise the text document with the written bytes.
+    fn save_hex_tab_to(&mut self, idx: usize, target: Option<PathBuf>) -> bool {
+        if idx >= self.tabs.len() || self.tabs[idx].hex.is_none() {
+            return false;
         }
         let Some(path) = target.or_else(|| self.tabs[idx].doc.path.clone()) else {
             self.toast("No file path specified", ToastKind::Error);
@@ -1988,8 +2123,8 @@ impl EditorApp {
                     let bytes = hex.bytes.clone();
                     match tab.doc.sync_from_saved_bytes(&bytes, &path) {
                         Ok(()) => {
-                            tab.view.invalidate();
-                            tab.view.reveal_cursor();
+                            tab.invalidate();
+                            tab.reveal();
                             Ok((tab.doc.display_name.clone(), path.clone()))
                         }
                         Err(e) => Err((e, ToastKind::Error)),
@@ -2015,106 +2150,78 @@ impl EditorApp {
         }
     }
 
-    /// Open the Find in Files dialog, pre-filling folder and query when possible.
-    pub fn open_find_files(&mut self) {
-        let folder_default = self
-            .sidebar_root
-            .as_ref()
-            .map(|p| p.to_string_lossy().to_string())
-            .or_else(|| {
-                self.active_tab()
-                    .and_then(|t| t.doc.path.as_ref())
-                    .and_then(|p| p.parent())
-                    .map(|p| p.to_string_lossy().to_string())
-            })
-            .unwrap_or_else(|| ".".to_string());
-        let q = self.find.query.clone();
-        let st = &mut self.find_files;
-        st.open = true;
-        st.focus_query = true;
-        if st.folder.trim().is_empty() {
-            st.folder = folder_default;
-        }
-        if st.query.trim().is_empty() && !q.is_empty() {
-            st.query = q;
-        }
-    }
-
-    /// Start scanning the configured folder in a background thread.
-    pub fn start_find_files(&mut self, ctx: &egui::Context) {
-        let st = &mut self.find_files;
-        let query = st.query.trim().to_string();
+    /// Run a Find in Files scan in a background thread; completion arrives as
+    /// [`Action::FindFilesDone`] followed by a repaint request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_find_files(
+        &mut self,
+        query: String,
+        folder: String,
+        include: String,
+        regex: bool,
+        case_sensitive: bool,
+        whole_word: bool,
+        ctx: &egui::Context,
+    ) {
+        let query = query.trim().to_string();
         if query.is_empty() {
-            st.status = Some("Enter a search term".into());
-            st.focus_query = true;
+            self.find_files.status = Some("Enter a search term".into());
             return;
         }
-        let folder = PathBuf::from(if st.folder.trim().is_empty() {
+        let folder = PathBuf::from(if folder.trim().is_empty() {
             ".".to_string()
         } else {
-            st.folder.trim().to_string()
+            folder.trim().to_string()
         });
         let opts = SearchOptions {
-            regex: st.regex,
-            case_sensitive: st.case_sensitive,
-            whole_word: st.whole_word,
+            regex,
+            case_sensitive,
+            whole_word,
         };
         let mut req = FindFilesRequest::new(folder, query, opts);
-        req.include = st.include.clone();
-        let (tx, rx) = std::sync::mpsc::channel();
-        st.rx = Some(rx);
-        st.scanning = true;
-        st.results.clear();
-        st.files_scanned = 0;
-        st.truncated = false;
-        st.status = Some("Searching…".into());
+        req.include = include;
+        self.find_files.scanning = true;
+        self.find_files.results.clear();
+        self.find_files.files_scanned = 0;
+        self.find_files.truncated = false;
+        self.find_files.status = Some("Searching…".into());
+        let tx = self.action_tx.clone();
+        let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
-            let _ = tx.send(findfiles::search_folder(&req));
+            let res = findfiles::search_folder(&req);
+            if let Some(tx) = tx {
+                let _ = tx.send(Action::FindFilesDone(res));
+            }
+            repaint_ctx.request_repaint();
         });
-        ctx.request_repaint();
     }
 
-    /// Poll the background Find in Files scan (called once per frame).
-    pub fn poll_find_files(&mut self, ctx: &egui::Context) {
+    pub fn find_files_done(
+        &mut self,
+        res: Result<crate::core::findfiles::FindFilesResult, String>,
+    ) {
         let st = &mut self.find_files;
-        let Some(rx) = &st.rx else {
-            return;
-        };
-        match rx.try_recv() {
-            Ok(Ok(res)) => {
-                st.scanning = false;
-                st.rx = None;
-                st.files_scanned = res.files_scanned;
-                st.truncated = res.truncated;
-                st.status = Some(if res.matches.is_empty() {
-                    format!("No matches in {} files scanned", res.files_scanned)
+        st.scanning = false;
+        match res {
+            Ok(r) => {
+                st.files_scanned = r.files_scanned;
+                st.truncated = r.truncated;
+                st.status = Some(if r.matches.is_empty() {
+                    format!("No matches in {} files scanned", r.files_scanned)
                 } else {
                     format!(
                         "{} match{} in {} files{}",
-                        res.matches.len(),
-                        if res.matches.len() == 1 { "" } else { "es" },
-                        res.files_scanned,
-                        if res.truncated {
-                            " (limit reached)"
-                        } else {
-                            ""
-                        }
+                        r.matches.len(),
+                        if r.matches.len() == 1 { "" } else { "es" },
+                        r.files_scanned,
+                        if r.truncated { " (limit reached)" } else { "" }
                     )
                 });
-                st.results = res.matches;
+                st.results = r.matches;
             }
-            Ok(Err(e)) => {
-                st.scanning = false;
-                st.rx = None;
+            Err(e) => {
                 st.status = Some(e);
                 st.results.clear();
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint();
-            }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                st.scanning = false;
-                st.rx = None;
             }
         }
     }
@@ -2141,18 +2248,32 @@ impl EditorApp {
             tab.doc.anchor = Some(start);
             tab.doc.goal_col = None;
             tab.doc.break_coalescing();
-            tab.view.reveal_cursor();
+            tab.reveal();
         }
         self.find.cache_key = None;
     }
 
-    fn open_folder(&mut self, dir: PathBuf) {
+    pub fn open_folder(&mut self, dir: PathBuf) {
         self.sidebar_cache.clear();
         self.sidebar_expanded.clear();
-        self.sidebar_filter.clear();
+        let entries = self.sidebar_entries(&dir);
+        self.sidebar_cache.insert(dir.clone(), entries);
+        self.sidebar_expanded.insert(dir.clone());
         self.sidebar_root = Some(dir);
         self.settings.sidebar_visible = true;
         self.persist();
+    }
+
+    /// Expand / collapse a sidebar directory; expanding loads its entries on the engine.
+    pub fn toggle_sidebar_dir(&mut self, path: &Path) {
+        if self.sidebar_expanded.remove(path) {
+            return;
+        }
+        if !self.sidebar_cache.contains_key(path) {
+            let entries = self.sidebar_entries(path);
+            self.sidebar_cache.insert(path.to_path_buf(), entries);
+        }
+        self.sidebar_expanded.insert(path.to_path_buf());
     }
 
     /// Spawn a fresh instance of the editor (used to apply a renderer switch).
@@ -2214,10 +2335,417 @@ impl EditorApp {
     pub fn sidebar_is_expanded(&self, dir: &Path) -> bool {
         self.sidebar_expanded.contains(dir)
     }
+}
 
-    pub fn sidebar_toggle_expanded(&mut self, dir: &Path) {
-        if !self.sidebar_expanded.remove(dir) {
-            self.sidebar_expanded.insert(dir.to_path_buf());
+fn word_bounds_doc(doc: &Document, pos: usize) -> (usize, usize) {
+    let line = doc.line_col(pos).0;
+    let ls = doc.line_start(line);
+    let le = doc.line_end(line);
+    let line_str = doc.line_text(line);
+    let chars: Vec<char> = line_str.chars().collect();
+    if chars.is_empty() {
+        return (ls, ls);
+    }
+    let local = pos.saturating_sub(ls).min(chars.len().saturating_sub(1));
+    let class = |c: char| -> u8 {
+        if crate::core::document::is_word_char(c) {
+            1
+        } else if c.is_whitespace() {
+            0
+        } else {
+            2
+        }
+    };
+    let cl = class(chars[local]);
+    let mut a = local;
+    while a > 0 && class(chars[a - 1]) == cl {
+        a -= 1;
+    }
+    let mut b = local + 1;
+    while b < chars.len() && class(chars[b]) == cl {
+        b += 1;
+    }
+    ((ls + a).min(le), (ls + b).min(le))
+}
+
+fn vertical_move_doc(doc: &mut Document, delta: isize, extend: bool) {
+    let (line, col) = doc.line_col(doc.cursor);
+    let goal = doc.goal_col.unwrap_or(col);
+    let target = (line as isize + delta).clamp(0, doc.len_lines() as isize - 1) as usize;
+    let pos = doc.clamp_to_line(target, goal);
+    doc.move_cursor_to(pos, extend);
+    doc.goal_col = Some(goal);
+}
+
+impl EditorApp {
+    /// Apply one high-level action (called on the engine thread).
+    pub fn apply(&mut self, action: Action, ctx: &egui::Context) {
+        self.now = ctx.input(|i| i.time);
+        match action {
+            Action::Cmd(cmd) => self.execute(cmd, ctx),
+            Action::Ops(ops) => {
+                for op in ops {
+                    self.apply_op(op);
+                }
+            }
+            Action::SetFind {
+                query,
+                replacement,
+                opts,
+            } => {
+                self.find.query = query;
+                self.find.replacement = replacement;
+                self.find.opts = opts;
+                self.find.focus = None;
+                self.refresh_find();
+            }
+            Action::ClearFindFocus => self.find.focus = None,
+            Action::GotoLine(line_no) => {
+                if let Some(tab) = self.active_tab_mut() {
+                    tab.doc.clear_extras();
+                    let line = line_no.clamp(1, tab.doc.len_lines()) - 1;
+                    let pos = tab.doc.line_start(line);
+                    tab.doc.move_cursor_to(pos, false);
+                    tab.doc.break_coalescing();
+                    tab.reveal();
+                }
+            }
+            Action::ConfirmSaveAndClose => self.confirm_save_and_close(),
+            Action::ConfirmDiscardAndClose => self.confirm_discard_and_close(),
+            Action::CancelClose => self.close_confirm = None,
+            Action::HandleCloseRequest => {
+                self.handle_close_request();
+            }
+            Action::DropPaths(paths) => self.drop_paths(paths),
+            Action::ToggleSidebarDir(path) => self.toggle_sidebar_dir(&path),
+            Action::SetSidebarDirExpanded { path, expanded } => {
+                if expanded && !self.sidebar_expanded.contains(&path) {
+                    self.toggle_sidebar_dir(&path);
+                } else if !expanded {
+                    self.sidebar_expanded.remove(&path);
+                }
+            }
+            Action::ApplySettings(settings) => self.apply_settings(*settings, ctx),
+            Action::FontFamiliesLoaded(ui, mono) => {
+                if !ui.is_empty() {
+                    self.fonts.ui_families = ui;
+                }
+                if !mono.is_empty() {
+                    self.fonts.mono_families = mono;
+                }
+            }
+            Action::FindFilesRun {
+                query,
+                folder,
+                include,
+                regex,
+                case_sensitive,
+                whole_word,
+            } => self.run_find_files(
+                query,
+                folder,
+                include,
+                regex,
+                case_sensitive,
+                whole_word,
+                ctx,
+            ),
+            Action::FindFilesDone(res) => self.find_files_done(res),
+            Action::DialogResult(res) => self.handle_dialog_result(res),
+            Action::Sync(ack) => {
+                let _ = ack.send(());
+            }
+        }
+    }
+
+    fn handle_dialog_result(&mut self, res: DialogResult) {
+        if self.dialog_request.as_ref().map(|r| r.id) != Some(res.id) {
+            return;
+        }
+        let Some(req) = self.dialog_request.take() else {
+            return;
+        };
+        if res.cancelled {
+            return;
+        }
+        match req.kind {
+            DialogKind::OpenFiles => {
+                for p in &res.paths {
+                    self.open_path(p);
+                }
+            }
+            DialogKind::OpenFolder => {
+                if let Some(dir) = res.folder.or_else(|| res.paths.first().cloned()) {
+                    self.open_folder(dir);
+                }
+            }
+            DialogKind::SaveAs { tab, hex, then } => {
+                let Some(path) = res.paths.into_iter().next() else {
+                    return;
+                };
+                let ok = if hex {
+                    self.save_hex_tab_to(tab, Some(path))
+                } else {
+                    self.save_tab_to(tab, Some(path))
+                };
+                if ok {
+                    self.finish_save_then(then);
+                }
+            }
+        }
+    }
+
+    fn apply_settings(&mut self, mut new_settings: Settings, ctx: &egui::Context) {
+        new_settings.normalize();
+        let fonts_changed = new_settings.ui_font != self.settings.ui_font
+            || new_settings.editor_font != self.settings.editor_font;
+        let theme_changed = new_settings.theme != self.settings.theme;
+        let old_ui_fams = std::mem::take(&mut self.fonts.ui_families);
+        let old_mono_fams = std::mem::take(&mut self.fonts.mono_families);
+        self.settings = new_settings;
+        if theme_changed {
+            self.palette = Palette::by_name(&self.settings.theme);
+        }
+        if fonts_changed {
+            let mut report = crate::core::fonts::install_with(
+                ctx,
+                self.settings.ui_font.as_deref(),
+                self.settings.editor_font.as_deref(),
+            );
+            if report.ui_families.is_empty() {
+                report.ui_families = old_ui_fams;
+            }
+            if report.mono_families.is_empty() {
+                report.mono_families = old_mono_fams;
+            }
+            self.fonts = report;
+            for tab in &mut self.tabs {
+                tab.invalidate();
+            }
+        } else {
+            self.fonts.ui_families = old_ui_fams;
+            self.fonts.mono_families = old_mono_fams;
+        }
+        self.persist();
+    }
+
+    fn apply_op(&mut self, op: EditorOp) {
+        let tab_width = self.settings.tab_width;
+        let insert_spaces = self.settings.insert_spaces;
+        let auto_indent = self.settings.auto_indent;
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        // Hex mode consumes only hex operations.
+        if let Some(hex) = tab.hex.as_mut() {
+            match op {
+                EditorOp::HexDigit(c) => {
+                    hex.hex_digit(c);
+                }
+                EditorOp::HexMove(d) => hex.move_cursor(d as isize),
+                EditorOp::HexHome(end) => {
+                    hex.set_cursor(if end { hex.len().saturating_sub(1) } else { 0 });
+                }
+                EditorOp::HexSetCursor { idx, low_nibble } => {
+                    hex.set_cursor(idx);
+                    if low_nibble {
+                        hex.high_nibble = false;
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        match op {
+            EditorOp::Click {
+                pos,
+                line,
+                col,
+                extend,
+                count,
+                add_caret,
+                block,
+            } => {
+                let len = tab.doc.len_chars();
+                let pos = pos.min(len);
+                if add_caret {
+                    tab.doc.block = None;
+                    if pos != tab.doc.cursor && !tab.doc.extra_carets.contains(&pos) {
+                        tab.doc.extra_carets.push(pos);
+                        tab.doc.extra_carets.sort_unstable();
+                    }
+                    self.drag_anchor = None;
+                } else if block {
+                    tab.doc.anchor = None;
+                    tab.doc.extra_carets.clear();
+                    tab.doc.block = Some(crate::core::document::BlockSel {
+                        anchor: (line, col),
+                        cursor: (line, col),
+                    });
+                    self.drag_anchor = None;
+                } else {
+                    tab.doc.block = None;
+                    tab.doc.extra_carets.clear();
+                    match count {
+                        1 => {
+                            tab.doc.move_cursor_to(pos, extend);
+                            self.drag_anchor = Some(if extend {
+                                tab.doc.anchor.unwrap_or(pos)
+                            } else {
+                                pos
+                            });
+                        }
+                        2 => {
+                            let (a, b) = word_bounds_doc(&tab.doc, pos);
+                            tab.doc.anchor = Some(a);
+                            tab.doc.cursor = b.min(len);
+                            self.drag_anchor = None;
+                        }
+                        _ => {
+                            let line = tab.doc.line_col(pos).0;
+                            tab.doc.anchor = Some(tab.doc.line_start(line));
+                            tab.doc.cursor = tab.doc.line_end_with_newline(line).min(len);
+                            self.drag_anchor = None;
+                        }
+                    }
+                    tab.doc.goal_col = None;
+                    tab.doc.break_coalescing();
+                }
+                tab.doc.break_coalescing();
+                tab.reveal();
+            }
+            EditorOp::DragTo { pos, line, col } => {
+                if let Some(b) = tab.doc.block.as_mut() {
+                    b.cursor = (line, col);
+                    tab.reveal();
+                } else if let Some(anchor) = self.drag_anchor {
+                    let len = tab.doc.len_chars();
+                    tab.doc.anchor = Some(anchor.min(len));
+                    tab.doc.cursor = pos.min(len);
+                    tab.doc.goal_col = None;
+                    tab.reveal();
+                }
+            }
+            EditorOp::MoveChar { dir, extend } => {
+                tab.doc.move_carets_horizontal(dir as isize, extend);
+                tab.doc.break_coalescing();
+                tab.reveal();
+            }
+            EditorOp::MoveWord { dir, extend } => {
+                tab.doc.clear_extras();
+                let p = if dir < 0 {
+                    crate::core::document::word_left(&tab.doc.rope, tab.doc.cursor)
+                } else {
+                    crate::core::document::word_right(&tab.doc.rope, tab.doc.cursor)
+                };
+                tab.doc.move_cursor_to(p, extend);
+                tab.doc.break_coalescing();
+                tab.reveal();
+            }
+            EditorOp::MoveVertical { delta, extend } => {
+                tab.doc.clear_extras();
+                vertical_move_doc(&mut tab.doc, delta as isize, extend);
+                tab.doc.break_coalescing();
+                tab.reveal();
+            }
+            EditorOp::Home { ctrl, extend } => {
+                tab.doc.clear_extras();
+                let target = if ctrl {
+                    0
+                } else {
+                    let (line, _) = tab.doc.line_col(tab.doc.cursor);
+                    let ls = tab.doc.line_start(line);
+                    let text = tab.doc.line_text(line);
+                    let indent = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                    let first_non_ws = (ls + indent).min(tab.doc.line_end(line));
+                    if indent > 0 && tab.doc.cursor == first_non_ws {
+                        ls
+                    } else {
+                        first_non_ws
+                    }
+                };
+                tab.doc.move_cursor_to(target, extend);
+                tab.doc.break_coalescing();
+                tab.reveal();
+            }
+            EditorOp::End { ctrl, extend } => {
+                tab.doc.clear_extras();
+                let target = if ctrl {
+                    tab.doc.len_chars()
+                } else {
+                    let (line, _) = tab.doc.line_col(tab.doc.cursor);
+                    tab.doc.line_end(line)
+                };
+                tab.doc.move_cursor_to(target, extend);
+                tab.doc.break_coalescing();
+                tab.reveal();
+            }
+            EditorOp::InsertText(text) => {
+                if !text.is_empty() {
+                    tab.doc.insert_text_smart(&text, EditKind::Typing);
+                    tab.refresh_folds(tab_width);
+                    tab.reveal();
+                }
+            }
+            EditorOp::InsertNewline => {
+                tab.doc.insert_newline_smart(auto_indent);
+                tab.refresh_folds(tab_width);
+                tab.reveal();
+            }
+            EditorOp::Backspace => {
+                if tab.doc.backspace_smart() {
+                    tab.refresh_folds(tab_width);
+                    tab.reveal();
+                }
+            }
+            EditorOp::Delete => {
+                if tab.doc.delete_forward_smart() {
+                    tab.refresh_folds(tab_width);
+                    tab.reveal();
+                }
+            }
+            EditorOp::Tab { outdent } => {
+                if outdent {
+                    tab.doc.clear_extras();
+                    tab.doc.indent_lines(true, tab_width, false);
+                } else if tab.doc.block.is_some() {
+                    tab.doc.block = None;
+                } else if tab.doc.has_selection() && tab.doc.extra_carets.is_empty() {
+                    tab.doc.indent_lines(false, tab_width, !insert_spaces);
+                } else {
+                    let text = if insert_spaces {
+                        " ".repeat(tab_width.max(1))
+                    } else {
+                        "\t".to_string()
+                    };
+                    tab.doc.insert_text_smart(&text, EditKind::Other);
+                }
+                tab.refresh_folds(tab_width);
+                tab.reveal();
+            }
+            EditorOp::Cut => {
+                tab.doc.cut_smart();
+                tab.refresh_folds(tab_width);
+                tab.reveal();
+            }
+            EditorOp::ToggleFold { line } => {
+                tab.folds.refresh(&tab.doc, tab_width);
+                if tab.folds.toggle(line) {
+                    tab.invalidate();
+                    tab.reveal();
+                }
+            }
+            EditorOp::Escape => {
+                tab.doc.clear_extras();
+                tab.doc.anchor = None;
+                tab.doc.goal_col = None;
+                tab.doc.break_coalescing();
+            }
+            EditorOp::ScrollDown { .. } => {}
+            EditorOp::HexDigit(_)
+            | EditorOp::HexMove(_)
+            | EditorOp::HexHome(_)
+            | EditorOp::HexSetCursor { .. } => {}
         }
     }
 }

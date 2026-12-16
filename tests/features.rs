@@ -1,16 +1,18 @@
-//! End-to-end tests for the core editor features added on top of RS Editor:
-//! text tools (sort / case / tabs / encoding), bookmarks, hex mode, Find in Files and
-//! the self-drawn title bar window controls.
+//! End-to-end tests for core editor features on the engine/UI architecture:
+//! text tools, bookmarks, hex mode, Find in Files, encodings, fonts, block selection,
+//! multi-caret, code folding, printing and the self-drawn title bar.
 
 use egui::{Key, Modifiers};
-use rseditor::app::Cmd;
+use rseditor::app::{Action, Cmd};
 use rseditor::core::document::{CaseMode, Encoding};
+use rseditor::core::ops::EditorOp;
+use rseditor::core::print::{self, PrintOptions};
 use rseditor::core::theme::Palette;
 use rseditor::core::window_chrome::ButtonLayout;
 use rseditor::headless::Headless;
 use std::path::PathBuf;
 use std::sync::Once;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 fn init_env() {
     static ONCE: Once = Once::new();
@@ -38,51 +40,143 @@ fn app_with(name: &str, text: &str) -> Headless {
     init_env();
     let mut h = Headless::new(Palette::midnight(), 1280, 820);
     h.frames(2);
-    h.app.add_text_document(name, text, None);
-    h.frames(2);
+    h.add_text_document(name, text, None);
+    h.frames(3);
     h
 }
 
 fn text_of(h: &Headless) -> String {
-    h.app.active_tab().unwrap().doc.text()
+    h.active_text()
+}
+
+fn run(h: &Headless, cmd: Cmd) {
+    h.act(Action::Cmd(cmd));
+}
+
+fn ops(h: &Headless, ops: Vec<EditorOp>) {
+    h.act(Action::Ops(ops));
 }
 
 #[test]
 fn sort_and_case_commands() {
     let mut h = app_with("sort.txt", "pear\napple\nbanana\n");
-    let ctx = h.ctx.clone();
-    h.app.execute(
+    run(
+        &h,
         Cmd::SortLines {
             ascending: true,
             ignore_case: false,
             unique: false,
         },
-        &ctx,
     );
     assert_eq!(text_of(&h), "apple\nbanana\npear\n");
     h.frames(1);
-    // Select everything, then uppercase it.
     h.press_key(Key::A, Modifiers::COMMAND, None);
-    h.frames(1);
-    h.app.execute(Cmd::ChangeCase(CaseMode::Upper), &ctx);
+    run(&h, Cmd::ChangeCase(CaseMode::Upper));
     assert_eq!(text_of(&h), "APPLE\nBANANA\nPEAR\n");
-    // Undo restores the sorted-but-lowercase text in one step.
-    h.app.execute(Cmd::Undo, &ctx);
+    run(&h, Cmd::Undo);
     assert_eq!(text_of(&h), "apple\nbanana\npear\n");
 }
 
 #[test]
 fn tabs_spaces_and_encoding_commands() {
-    let mut h = app_with("tabs.txt", "\tx\n  \ty\n");
-    let ctx = h.ctx.clone();
-    h.app.settings.tab_width = 4;
-    h.app.execute(Cmd::ConvertTabsToSpaces, &ctx);
+    let h = app_with("tabs.txt", "\tx\n  \ty\n");
+    h.with_state(|s| s.settings.tab_width = 4);
+    run(&h, Cmd::ConvertTabsToSpaces);
     assert_eq!(text_of(&h), "    x\n    y\n");
-    h.app.execute(Cmd::ConvertSpacesToTabs, &ctx);
+    run(&h, Cmd::ConvertSpacesToTabs);
     assert_eq!(text_of(&h), "\tx\n\ty\n");
-    h.app.execute(Cmd::SetEncoding(Encoding::Utf16Le), &ctx);
-    assert_eq!(h.app.active_tab().unwrap().doc.encoding, Encoding::Utf16Le);
-    assert!(h.app.active_tab().unwrap().doc.dirty);
+    run(&h, Cmd::SetEncoding(Encoding::Utf16Le));
+    {
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
+        assert_eq!(tab.doc.encoding, Encoding::Utf16Le);
+        assert!(tab.doc.dirty);
+    }
+}
+
+#[test]
+fn gbk_auto_detection_and_manual_encoding_reload() {
+    init_env();
+    let dir = temp_dir("enc");
+    let path = dir.join("chinese_gbk.txt");
+    let text = "中文编码测试：GBK 自动识别\r\n第二行内容\r\n";
+    let (bytes, _, had_errors) = encoding_rs::GBK.encode(text);
+    assert!(!had_errors);
+    std::fs::write(&path, &bytes).unwrap();
+
+    let mut h = Headless::new(Palette::midnight(), 1280, 820);
+    h.frames(2);
+    assert!(h.open_path(&path));
+    h.frames(2);
+    {
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
+        assert!(
+            matches!(tab.doc.encoding, Encoding::Gbk | Encoding::Gb18030),
+            "detected {:?}",
+            tab.doc.encoding
+        );
+        assert_eq!(tab.doc.text(), "中文编码测试：GBK 自动识别\n第二行内容\n");
+    }
+    // Manual re-decode with a different encoding: "Reload as Windows-1252".
+    run(&h, Cmd::ReloadEncoding(Encoding::Windows1252));
+    h.frames(1);
+    {
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
+        assert_eq!(tab.doc.encoding, Encoding::Windows1252);
+        assert!(!tab.doc.text().contains("中文编码测试"));
+    }
+    // Back to GBK → original text again.
+    run(&h, Cmd::ReloadEncoding(Encoding::Gbk));
+    h.frames(1);
+    assert_eq!(h.active_text(), "中文编码测试：GBK 自动识别\n第二行内容\n");
+    // Menus expose the full encoding list.
+    assert!(Encoding::all().contains(&Encoding::Utf16Be));
+    assert!(Encoding::all().contains(&Encoding::Gb18030));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn font_switching_reinstalls_families() {
+    init_env();
+    init_env();
+    let mut h = Headless::new(Palette::midnight(), 1280, 820);
+    h.frames(2);
+    let (ui_fams, mono_fams) = rseditor::core::fonts::list_families();
+    if !mono_fams.is_empty() {
+        let pick = mono_fams[0].clone();
+        h.act(Action::ApplySettings(Box::new({
+            let mut s = h.state().settings.clone();
+            s.editor_font = Some(pick.clone());
+            s
+        })));
+        h.frames(1);
+        assert_eq!(
+            h.state().settings.editor_font.as_deref(),
+            Some(pick.as_str())
+        );
+        assert_eq!(h.state().fonts.mono.as_deref(), Some(pick.as_str()));
+    }
+    if !ui_fams.is_empty() {
+        let pick = ui_fams[0].clone();
+        h.act(Action::ApplySettings(Box::new({
+            let mut s = h.state().settings.clone();
+            s.ui_font = Some(pick.clone());
+            s
+        })));
+        h.frames(1);
+        assert_eq!(h.state().fonts.ui.as_deref(), Some(pick.as_str()));
+    }
+    // Invalid family falls back gracefully.
+    h.act(Action::ApplySettings(Box::new({
+        let mut s = h.state().settings.clone();
+        s.editor_font = Some("No Such Font".into());
+        s.ui_font = Some("No Such UI Font".into());
+        s
+    })));
+    h.frames(1);
+    assert!(h.state().fonts.mono.is_some());
 }
 
 #[test]
@@ -90,57 +184,262 @@ fn bookmarks_shortcuts_and_navigation() {
     let mut h = app_with("marks.txt", "line0\nline1\nline2\nline3\nline4\n");
     let ctrl = Modifiers::COMMAND;
     // Bookmark line 2 (index 1).
-    {
-        let tab = h.app.active_tab_mut().unwrap();
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
         let p = tab.doc.line_start(1);
         tab.doc.move_cursor_to(p, false);
-    }
+    });
     h.frames(1);
     h.press_key(Key::F2, ctrl, None);
-    h.frames(2);
-    assert_eq!(h.app.active_tab().unwrap().bookmarks, vec![1]);
+    h.frames(1);
+    assert_eq!(h.state().active_tab().unwrap().bookmarks, vec![1]);
 
     // Bookmark line 4 (index 3).
-    {
-        let tab = h.app.active_tab_mut().unwrap();
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
         let p = tab.doc.line_start(3);
         tab.doc.move_cursor_to(p, false);
-    }
+    });
     h.frames(1);
     h.press_key(Key::F2, ctrl, None);
-    h.frames(2);
-    assert_eq!(h.app.active_tab().unwrap().bookmarks, vec![1, 3]);
-
-    // Go to the start, then F2 jumps to the first bookmark, F2 again to the second.
-    h.press_key(Key::Home, ctrl, None);
     h.frames(1);
+    assert_eq!(h.state().active_tab().unwrap().bookmarks, vec![1, 3]);
+
+    // Go to the start, then F2 jumps to bookmarks; Shift+F2 goes back and wraps.
+    h.press_key(Key::Home, ctrl, None);
     h.press_key(Key::F2, Modifiers::NONE, None);
-    h.frames(2);
+    h.frames(1);
     {
-        let tab = h.app.active_tab().unwrap();
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
         assert_eq!(tab.doc.cursor, tab.doc.line_start(1));
     }
     h.press_key(Key::F2, Modifiers::NONE, None);
-    h.frames(2);
+    h.frames(1);
     {
-        let tab = h.app.active_tab().unwrap();
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
         assert_eq!(tab.doc.cursor, tab.doc.line_start(3));
     }
-    // Shift+F2 goes back to the previous bookmark and wraps around.
     h.press_key(Key::F2, Modifiers::SHIFT, None);
-    h.frames(2);
+    h.frames(1);
     {
-        let tab = h.app.active_tab().unwrap();
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
         assert_eq!(tab.doc.cursor, tab.doc.line_start(1));
     }
     // Ctrl+F2 on line 1 removes its bookmark.
     h.press_key(Key::F2, ctrl, None);
-    h.frames(2);
-    assert_eq!(h.app.active_tab().unwrap().bookmarks, vec![3]);
-    let ctx = h.ctx.clone();
-    h.app.execute(Cmd::ClearBookmarks, &ctx);
     h.frames(1);
-    assert!(h.app.active_tab().unwrap().bookmarks.is_empty());
+    assert_eq!(h.state().active_tab().unwrap().bookmarks, vec![3]);
+    run(&h, Cmd::ClearBookmarks);
+    h.frames(1);
+    assert!(h.state().active_tab().unwrap().bookmarks.is_empty());
+}
+
+#[test]
+fn column_block_mode_selects_and_edits_rectangles() {
+    let mut h = app_with("block.txt", "abcdef\n123456\nABCDEF\n");
+    // Block from (line 0, col 1) to (line 2, col 3): "bc", "23", "BC".
+    ops(
+        &h,
+        vec![
+            EditorOp::Click {
+                pos: 1,
+                line: 0,
+                col: 1,
+                extend: false,
+                count: 1,
+                add_caret: false,
+                block: true,
+            },
+            EditorOp::DragTo {
+                pos: 19,
+                line: 2,
+                col: 3,
+            },
+        ],
+    );
+    h.frames(1);
+    {
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
+        assert_eq!(tab.doc.block.map(|b| b.normalized()), Some((0, 1, 2, 3)));
+        assert_eq!(tab.doc.clipboard_text(), "bc\n23\nBC");
+    }
+    // Typing replaces the rectangle on every line.
+    ops(&h, vec![EditorOp::InsertText("X".into())]);
+    h.frames(1);
+    assert_eq!(text_of(&h), "aXdef\n1X456\nAXDEF\n");
+    {
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
+        assert!(tab.doc.block.is_none());
+    }
+    // A second block selection deleted with Backspace.
+    ops(
+        &h,
+        vec![
+            EditorOp::Click {
+                pos: 0,
+                line: 0,
+                col: 0,
+                extend: false,
+                count: 1,
+                add_caret: false,
+                block: true,
+            },
+            EditorOp::DragTo {
+                pos: 7,
+                line: 1,
+                col: 1,
+            },
+            EditorOp::Backspace,
+        ],
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "Xdef\nX456\nAXDEF\n");
+}
+
+#[test]
+fn multi_caret_typing_and_backspace() {
+    let mut h = app_with("multi.txt", "alpha\nbeta\ngamma\n");
+    // Primary caret at start of line 0, extra carets at start of lines 1 and 2.
+    log_editor_rect(&mut h);
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
+        tab.doc.cursor = tab.doc.line_start(0);
+        tab.doc.extra_carets = vec![tab.doc.line_start(1), tab.doc.line_start(2)];
+    });
+    ops(
+        &h,
+        vec![
+            EditorOp::InsertText("> ".into()),
+            EditorOp::InsertText("> ".into()),
+        ],
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "> > alpha\n> > beta\n> > gamma\n");
+    // Backspace at all three carets.
+    ops(
+        &h,
+        vec![
+            EditorOp::Backspace,
+            EditorOp::Backspace,
+            EditorOp::Backspace,
+            EditorOp::Backspace,
+        ],
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "alpha\nbeta\ngamma\n");
+    ops(&h, vec![EditorOp::Escape]);
+    h.frames(1);
+    assert!(h.state().active_tab().unwrap().doc.extra_carets.is_empty());
+
+    // Ctrl+click adds a caret through the real mouse path.
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
+        tab.doc.cursor = 0;
+        tab.doc.extra_carets.clear();
+    });
+    let (rect, text_x0, line_h, char_w) = editor_metrics(&h);
+    h.click_with(
+        text_x0 + 0.2 * char_w,
+        rect.top() + 1.5 * line_h,
+        Modifiers::COMMAND,
+    );
+    h.frames(1);
+    assert_eq!(h.state().active_tab().unwrap().doc.extra_carets.len(), 1);
+}
+
+fn log_editor_rect(h: &mut Headless) {
+    h.frames(1);
+}
+
+fn editor_metrics(h: &Headless) -> (egui::Rect, f32, f32, f32) {
+    let st = h.state();
+    let tab = st.active_tab().unwrap();
+    let slot = h.local.views.get(&tab.id).unwrap();
+    (
+        slot.view.last_rect,
+        slot.view.last_text_x0,
+        slot.view.last_line_h,
+        slot.view.last_char_w,
+    )
+}
+
+#[test]
+fn code_folding_hides_lines_and_moves_caret_rows() {
+    let mut h = app_with(
+        "fold.rs",
+        "fn main() {\n    if a {\n        body();\n    }\n    after();\n}\n\ntail();\n",
+    );
+    h.frames(2);
+    {
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
+        assert_eq!(tab.folds.end_of(0), Some(5), "fold ranges computed on open");
+        assert_eq!(tab.folds.end_of(1), Some(3));
+    }
+    // Toggle the fold at line 1 (clicking the gutter marker goes through the same op).
+    ops(&h, vec![EditorOp::ToggleFold { line: 1 }]);
+    h.frames(2);
+    {
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
+        assert!(tab.folds.is_collapsed(1));
+        let n = tab.doc.len_lines();
+        assert_eq!(tab.folds.visible_rows(n), n - 2);
+        assert!(tab.folds.is_hidden(2) && tab.folds.is_hidden(3));
+        // The editor painted fewer rows: line 4 now sits where line 2 used to be.
+        let slot = h.local.views.get(&tab.id).unwrap();
+        assert_eq!(
+            slot.view.last_visible_lines,
+            9 - 2,
+            "visible rows minus hidden"
+        );
+    }
+    // Cursor moved onto a hidden line is clamped to the fold header row for scrolling.
+    {
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
+        assert_eq!(tab.folds.row_of_line(3, tab.doc.len_lines()), 1);
+    }
+    // Unfold all / fold all commands.
+    run(&h, Cmd::FoldAll);
+    h.frames(1);
+    assert!(!h.state().active_tab().unwrap().folds.collapsed.is_empty());
+    run(&h, Cmd::UnfoldAll);
+    h.frames(1);
+    assert!(h.state().active_tab().unwrap().folds.collapsed.is_empty());
+}
+
+#[test]
+#[allow(clippy::field_reassign_with_default)]
+fn print_paginates_and_preview_command() {
+    let mut h = app_with(
+        "print.txt",
+        &(1..=130).map(|i| format!("line {i}\n")).collect::<String>(),
+    );
+    let doc = h.state().active_tab().unwrap().doc.clone();
+    let mut options = PrintOptions::default();
+    options.title = "print.txt".into();
+    options.rows_per_page = 40;
+    let pages = print::paginate(&doc, &options);
+    assert_eq!(pages.pages.len(), 4);
+    let rendered = print::render_text(&pages);
+    assert!(rendered.contains("Page 1 of 4"));
+    assert!(rendered.contains('\u{0C}'));
+
+    // Print preview is built and shown by the UI; the preview overlay is rendered.
+    run(&h, Cmd::PrintPreview);
+    h.frames(3);
+    let preview = h.state().print_preview.clone().expect("preview built");
+    assert!(preview.pages.len() >= 3);
+    assert!(!h.state().exit_requested);
+    run(&h, Cmd::ClosePrintPreview);
+    h.frames(2);
+    assert!(h.state().print_preview.is_none());
 }
 
 #[test]
@@ -152,59 +451,74 @@ fn hex_mode_edits_bytes_and_saves_raw() {
 
     let mut h = app_with("other.txt", "irrelevant");
     // Opening a binary file enters hex mode directly.
-    assert!(h.app.open_path(&path));
+    assert!(h.open_path(&path));
+    h.frames(2);
     {
-        let tab = h.app.active_tab().unwrap();
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
         assert!(tab.in_hex_mode());
         assert_eq!(tab.hex.as_ref().unwrap().bytes, original);
         assert_eq!(tab.language, "Plain Text");
     }
-    h.frames(2); // render hex view without panicking
-                 // Edit byte 3 (0xFF) to 0x7E by typing hex digits.
-    {
-        let hex = h.app.active_tab_mut().unwrap().hex.as_mut().unwrap();
-        hex.set_cursor(3);
-        assert!(hex.hex_digit('7'));
-        assert!(hex.hex_digit('e'));
-        assert_eq!(hex.bytes[3], 0x7E);
-        assert!(hex.dirty);
-    }
+    // Edit byte 3 (0xFF) to 0x7E through editor ops.
+    ops(
+        &h,
+        vec![
+            EditorOp::HexSetCursor {
+                idx: 3,
+                low_nibble: false,
+            },
+            EditorOp::HexDigit('7'),
+            EditorOp::HexDigit('e'),
+        ],
+    );
     h.frames(2);
-    assert!(h.app.active_tab().unwrap().is_dirty());
+    {
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
+        assert_eq!(tab.hex.as_ref().unwrap().bytes[3], 0x7E);
+        assert!(tab.is_dirty());
+    }
     // Ctrl+S saves the raw buffer (no dialog: the tab has a path).
-    let hex_idx = h.app.active;
+    let hex_idx = h.state().active;
     assert_ne!(hex_idx, 0, "the hex tab is the newly opened one");
-    assert!(h.app.save_tab(hex_idx, false));
+    assert!(h.with_state(|s| s.save_tab(hex_idx, false)));
     let on_disk = std::fs::read(&path).unwrap();
     assert_eq!(on_disk, vec![0x41, 0x42, 0x00, 0x7E, 0x43, 0x44, 0x0A]);
-    assert!(!h.app.active_tab().unwrap().is_dirty());
+    assert!(!h.state().active_tab().unwrap().is_dirty());
     // The text model was re-synchronised from the saved bytes.
     assert_eq!(text_of(&h), "AB\0~CD\n");
 
     // Leave hex mode: the text view shows the updated content.
-    let ctx = h.ctx.clone();
-    h.app.execute(Cmd::ToggleHex, &ctx);
-    assert!(!h.app.active_tab().unwrap().in_hex_mode());
+    run(&h, Cmd::ToggleHex);
+    h.frames(1);
+    assert!(!h.state().active_tab().unwrap().in_hex_mode());
     assert_eq!(text_of(&h), "AB\0~CD\n");
 
     // Hex edits that were not saved are applied to the document when leaving hex mode.
-    h.app.execute(Cmd::ToggleHex, &ctx);
+    run(&h, Cmd::ToggleHex);
+    ops(
+        &h,
+        vec![
+            EditorOp::HexSetCursor {
+                idx: 0,
+                low_nibble: false,
+            },
+            EditorOp::HexDigit('4'),
+            EditorOp::HexDigit('8'), // 0x41 -> 0x48 ('H')
+        ],
+    );
+    run(&h, Cmd::ToggleHex);
     {
-        let hex = h.app.active_tab_mut().unwrap().hex.as_mut().unwrap();
-        hex.set_cursor(0);
-        hex.hex_digit('4');
-        hex.hex_digit('8'); // 0x41 -> 0x48 ('H')
-    }
-    h.app.execute(Cmd::ToggleHex, &ctx);
-    {
-        let tab = h.app.active_tab().unwrap();
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
         assert!(!tab.in_hex_mode());
         assert!(tab.doc.dirty, "unsaved hex edits leave the document dirty");
     }
     assert!(text_of(&h).starts_with("HB"));
     // Nothing was written to disk yet.
     assert_eq!(std::fs::read(&path).unwrap(), on_disk);
-    std::fs::remove_dir_all(&dir).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -216,40 +530,49 @@ fn find_in_files_scans_in_background_and_jumps_to_matches() {
     std::fs::write(dir.join("sub/gamma.txt"), "needle twice needle\n").unwrap();
 
     let mut h = app_with("notes.md", "just a tab");
-    let ctx = h.ctx.clone();
-    h.app.execute(Cmd::FindInFiles, &ctx);
+    h.press_key(Key::F, Modifiers::COMMAND | Modifiers::SHIFT, None);
     h.frames(2);
-    assert!(h.app.find_files.open);
-    h.app.find_files.query = "needle".into();
-    h.app.find_files.folder = dir.to_string_lossy().to_string();
-    h.app.find_files.include = "txt".into();
-    h.app.execute(Cmd::RunFindFiles, &ctx);
-    for _ in 0..300 {
-        h.frames(1);
-        if !h.app.find_files.scanning {
+    assert!(h.local.fif.open, "Ctrl+Shift+F opens the dialog");
+    h.local.fif.query = "needle".into();
+    h.local.fif.folder = dir.to_string_lossy().to_string();
+    h.local.fif.include = "txt".into();
+    h.act(Action::FindFilesRun {
+        query: "needle".into(),
+        folder: dir.to_string_lossy().to_string(),
+        include: "txt".into(),
+        regex: false,
+        case_sensitive: false,
+        whole_word: false,
+    });
+    for _ in 0..200 {
+        std::thread::sleep(Duration::from_millis(10));
+        h.engine.sync();
+        if !h.state().find_files.scanning {
             break;
         }
     }
-    assert!(!h.app.find_files.scanning, "background scan should finish");
-    assert_eq!(h.app.find_files.results.len(), 3, "1 in alpha + 2 in gamma");
-    assert_eq!(h.app.find_files.files_scanned, 3);
+    h.frames(2);
+    {
+        let st = h.state();
+        assert!(!st.find_files.scanning, "background scan should finish");
+        assert_eq!(st.find_files.results.len(), 3, "1 in alpha + 2 in gamma");
+        assert_eq!(st.find_files.files_scanned, 3);
+    }
     let gamma_idx = h
-        .app
+        .state()
         .find_files
         .results
         .iter()
         .position(|m| m.path.ends_with("gamma.txt"))
         .expect("match in gamma.txt");
-    let m = h.app.find_files.results[gamma_idx].clone();
+    let m = h.state().find_files.results[gamma_idx].clone();
     assert_eq!((m.line, m.col), (1, 1));
 
-    // Render the dialog with results before jumping.
-    h.frames(3);
-
-    h.app.execute(Cmd::OpenFindFileMatch(gamma_idx), &ctx);
+    run(&h, Cmd::OpenFindFileMatch(gamma_idx));
     h.frames(2);
     {
-        let tab = h.app.active_tab().unwrap();
+        let st = h.state();
+        let tab = st.active_tab().unwrap();
         assert!(tab.doc.path.as_ref().unwrap().ends_with("gamma.txt"));
         assert_eq!(tab.doc.selected_text(), "needle");
         assert!(tab.doc.has_selection());
@@ -258,8 +581,8 @@ fn find_in_files_scans_in_background_and_jumps_to_matches() {
     // Escape closes the dialog.
     h.press_key(Key::Escape, Modifiers::NONE, None);
     h.frames(2);
-    assert!(!h.app.find_files.open);
-    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(!h.local.fif.open);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -268,30 +591,31 @@ fn title_bar_close_button_follows_button_layout() {
     // Default layout on Windows/Linux: buttons on the right, close is right-most.
     let mut h = Headless::new(Palette::midnight(), 1280, 820);
     h.frames(3);
-    assert_eq!(h.app.chrome.count(), 3);
+    assert_eq!(h.local.chrome.count(), 3);
     let w = 1280.0f32;
     let y = 19.0f32;
-    if h.app.chrome.right.last() == Some(&rseditor::core::window_chrome::WindowButton::Close) {
+    if h.local.chrome.right.last() == Some(&rseditor::core::window_chrome::WindowButton::Close) {
         h.click(w - 23.0, y);
     } else {
         h.click(23.0, y);
     }
     h.frames(2);
     assert!(
-        h.app.exit_requested,
+        h.state().exit_requested,
         "clicking the close button should request quit"
     );
 
     // GNOME-style left layout ("close,minimize,maximize:"): close is now on the left.
     let mut h2 = Headless::new(Palette::midnight(), 1280, 820);
     h2.frames(2);
-    h2.app.chrome = ButtonLayout::parse("close,minimize,maximize:");
-    h2.app.chrome_key = h2.app.settings.button_layout.clone();
+    h2.local.chrome = ButtonLayout::parse("close,minimize,maximize:");
+    let key = h2.state().settings.button_layout.clone();
+    h2.local.chrome_key = key;
     h2.frames(2);
     h2.click(23.0, y);
     h2.frames(2);
     assert!(
-        h2.app.exit_requested,
+        h2.state().exit_requested,
         "GNOME left layout: clicking the left-most button closes the window"
     );
 
@@ -300,5 +624,82 @@ fn title_bar_close_button_follows_button_layout() {
     h3.frames(2);
     h3.click(640.0, 19.0);
     h3.frames(2);
-    assert!(!h3.app.exit_requested);
+    assert!(!h3.state().exit_requested);
+}
+
+#[test]
+fn title_bar_drag_and_maximize_emit_viewport_commands() {
+    use egui::ViewportCommand as V;
+    use egui::{Event, PointerButton, Pos2};
+    init_env();
+    // Drag inside the title bar's draggable region (between menus and icons).
+    let mut h = Headless::new(Palette::midnight(), 1280, 820);
+    h.frames(3);
+    let start = Pos2::new(620.0, 19.0);
+    h.frame(vec![Event::PointerMoved(start)]);
+    h.frame(vec![Event::PointerButton {
+        pos: start,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    // Move past egui's drag threshold while the button is held.
+    h.frame(vec![Event::PointerMoved(Pos2::new(662.0, 21.0))]);
+    h.frame(vec![Event::PointerMoved(Pos2::new(700.0, 24.0))]);
+    h.frame(vec![Event::PointerButton {
+        pos: Pos2::new(700.0, 24.0),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(
+        h.viewport_log.iter().any(|c| matches!(c, V::StartDrag)),
+        "dragging the title bar must request StartDrag, log={:?}",
+        h.viewport_log
+    );
+
+    // Double-clicking the title bar toggles maximise.
+    let mut h2 = Headless::new(Palette::midnight(), 1280, 820);
+    h2.frames(3);
+    for _ in 0..2 {
+        h2.frame(vec![Event::PointerMoved(start)]);
+        h2.frame(vec![Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        h2.frame(vec![Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    h2.frames(2);
+    assert!(
+        h2.viewport_log
+            .iter()
+            .any(|c| matches!(c, V::Maximized(true))),
+        "double-clicking the title bar must request Maximized(true), log={:?}",
+        h2.viewport_log
+    );
+
+    // Clicking the maximise button (middle of three right-side buttons) does the same.
+    let mut h3 = Headless::new(Palette::midnight(), 1280, 820);
+    h3.frames(3);
+    let clicked_x = if h3.local.chrome.left.is_empty() {
+        1280.0 - 46.0 * 1.5
+    } else {
+        46.0 * 1.5
+    };
+    h3.click(clicked_x, 19.0);
+    h3.frames(1);
+    assert!(
+        h3.viewport_log
+            .iter()
+            .any(|c| matches!(c, V::Maximized(true))),
+        "maximise button click should emit Maximized(true), log={:?}",
+        h3.viewport_log
+    );
 }
