@@ -1,0 +1,9 @@
+@echo off
+rem Build the benchmark binary for fast-anything verification trials.
+rem CARGO_TARGET_DIR may point at a shared target directory to reuse dependency builds.
+setlocal
+set "TD=%CARGO_TARGET_DIR%"
+if "%TD%"=="" set "TD=target"
+cargo build --release --bin rseditor-bench
+if errorlevel 1 exit /b 1
+copy /Y "%TD%\release\rseditor-bench.exe" "rseditor-bench.exe" >nul

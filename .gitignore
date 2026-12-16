@@ -6,3 +6,6 @@
 
 # local tooling (fast-anything install)
 .tools/
+target-fa/
+rseditor-bench.exe
+.fast-anything/

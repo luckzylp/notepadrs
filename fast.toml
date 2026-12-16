@@ -1,0 +1,21 @@
+# fast-anything (https://github.com/EL4CTEO/fast-anything) workload configuration.
+# The benchmark prints deterministic `check.*` lines and volatile `measure.*` lines;
+# only the checks are compared, the timings are what fast-anything optimises.
+[project]
+languages = ["rust"]
+
+[[workload]]
+name = "bench"
+run = ["./rseditor-bench.exe"]
+warmup = 1
+timeout = "180s"
+ignore_lines = ['^measure\.']
+
+[checks]
+build = ["cmd", "/c", "scripts\\fa-build.cmd"]
+
+[proof]
+runs = 5
+max_runs = 9
+min_gain = "3%"
+max_memory_growth = "15%"
