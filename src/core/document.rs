@@ -1,0 +1,1837 @@
+//! Text document model: rope storage, cursor/selection, undo/redo and file I/O.
+
+use crate::core::fileio;
+use ropey::Rope;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Line ending style.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Eol {
+    Lf,
+    Crlf,
+    Cr,
+}
+
+impl Eol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Eol::Lf => "\n",
+            Eol::Crlf => "\r\n",
+            Eol::Cr => "\r",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Eol::Lf => "LF",
+            Eol::Crlf => "CRLF",
+            Eol::Cr => "CR",
+        }
+    }
+
+    pub fn all() -> [Eol; 3] {
+        [Eol::Lf, Eol::Crlf, Eol::Cr]
+    }
+
+    /// Detect the dominant line ending in `text`.
+    pub fn detect(text: &str) -> Eol {
+        let (mut crlf, mut lf, mut cr) = (0usize, 0usize, 0usize);
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\r' => {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                        crlf += 1;
+                        i += 2;
+                        continue;
+                    }
+                    cr += 1;
+                }
+                b'\n' => lf += 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        if crlf >= lf && crlf >= cr && crlf > 0 {
+            Eol::Crlf
+        } else if cr > lf && cr > 0 {
+            Eol::Cr
+        } else {
+            Eol::Lf
+        }
+    }
+}
+
+/// File encoding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Encoding {
+    Utf8,
+    Utf8Bom,
+    Utf16Le,
+    Utf16Be,
+    Utf8Lossy,
+}
+
+impl Encoding {
+    pub fn label(self) -> &'static str {
+        match self {
+            Encoding::Utf8 => "UTF-8",
+            Encoding::Utf8Bom => "UTF-8 BOM",
+            Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16Be => "UTF-16 BE",
+            Encoding::Utf8Lossy => "UTF-8 (lossy)",
+        }
+    }
+}
+
+/// How an edit should be grouped in the undo history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EditKind {
+    Typing,
+    Backspace,
+    Delete,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct EditRecord {
+    start: usize,
+    removed: String,
+    inserted: String,
+    cursor_before: (usize, Option<usize>),
+    cursor_after: (usize, Option<usize>),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LineStats {
+    pub chars: usize,
+    pub words: usize,
+}
+
+/// A single open text document.
+#[derive(Clone)]
+pub struct Document {
+    pub rope: Rope,
+    pub path: Option<PathBuf>,
+    pub display_name: String,
+    pub dirty: bool,
+    pub eol: Eol,
+    pub encoding: Encoding,
+    /// Size in bytes of the file on disk when it was last loaded/saved.
+    pub disk_bytes: u64,
+    pub version: u64,
+    /// Line from which cached syntax highlighting must be recomputed.
+    pub highlight_dirty_from: usize,
+    /// Cursor position as a char index.
+    pub cursor: usize,
+    /// Selection anchor (char index). `None` when there is no selection.
+    pub anchor: Option<usize>,
+    /// Preferred column for vertical cursor movement.
+    pub goal_col: Option<usize>,
+
+    undo_stack: Vec<EditRecord>,
+    redo_stack: Vec<EditRecord>,
+    last_kind: Option<EditKind>,
+    last_edit_time: Instant,
+    saved_version: u64,
+}
+
+impl std::fmt::Debug for Document {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Document")
+            .field("name", &self.display_name)
+            .field("path", &self.path)
+            .field("dirty", &self.dirty)
+            .field("chars", &self.rope.len_chars())
+            .field("lines", &self.rope.len_lines())
+            .finish()
+    }
+}
+
+impl Default for Document {
+    fn default() -> Self {
+        Self::new_untitled(1)
+    }
+}
+
+impl Document {
+    pub fn new_untitled(n: usize) -> Self {
+        Self {
+            rope: Rope::new(),
+            path: None,
+            display_name: format!("Untitled-{n}"),
+            dirty: false,
+            eol: Eol::Lf,
+            encoding: Encoding::Utf8,
+            disk_bytes: 0,
+            version: 1,
+            highlight_dirty_from: 0,
+            cursor: 0,
+            anchor: None,
+            goal_col: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            last_kind: None,
+            last_edit_time: Instant::now(),
+            saved_version: 0,
+        }
+    }
+
+    pub fn from_text(name: impl Into<String>, text: &str) -> Self {
+        let normalized = normalize_newlines(text);
+        let mut doc = Self::new_untitled(1);
+        doc.rope = Rope::from_str(&normalized);
+        doc.display_name = name.into();
+        doc.eol = Eol::detect(text);
+        doc.dirty = false;
+        doc.version = 1;
+        doc.saved_version = 1;
+        doc.disk_bytes = doc.rope.len_bytes() as u64;
+        doc
+    }
+
+    /// Open a file from disk using streaming decoding (supports files of any size).
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let loaded = fileio::load_file(path)?;
+        let mut doc = Self::new_untitled(1);
+        doc.rope = loaded.rope;
+        doc.path = Some(path.to_path_buf());
+        doc.display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        doc.eol = loaded.eol;
+        doc.encoding = loaded.encoding;
+        doc.disk_bytes = loaded.disk_bytes;
+        doc.dirty = false;
+        doc.version = 1;
+        doc.saved_version = 1;
+        Ok(doc)
+    }
+
+    /// Large-file mode: highlighting and word wrap are disabled to keep editing snappy.
+    pub fn is_large(&self) -> bool {
+        self.len_chars() > fileio::LARGE_FILE_CHARS
+    }
+
+    /// Human-readable document size (from disk when available, else in-memory bytes).
+    pub fn size_label(&self) -> String {
+        let mem = self.rope.len_bytes() as u64;
+        fileio::human_bytes(self.disk_bytes.max(mem))
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines().max(1)
+    }
+
+    pub fn file_size_hint(&self) -> usize {
+        self.rope.len_bytes()
+    }
+
+    // ------------------------------------------------------------------
+    // Positions and lines
+    // ------------------------------------------------------------------
+
+    /// Convert a char index to `(line, col)`. `col` is measured in chars.
+    pub fn line_col(&self, pos: usize) -> (usize, usize) {
+        let len = self.len_chars();
+        let pos = pos.min(len);
+        if pos == len {
+            let line = self.len_lines() - 1;
+            let line_start = self.rope.line_to_char(line);
+            return (line, len - line_start);
+        }
+        let line = self.rope.char_to_line(pos);
+        let line_start = self.rope.line_to_char(line);
+        (line, pos - line_start)
+    }
+
+    /// Char index of the start of a line.
+    pub fn line_start(&self, line: usize) -> usize {
+        let line = line.min(self.len_lines().saturating_sub(1));
+        self.rope.line_to_char(line)
+    }
+
+    /// Char index of the end of a line's content (excluding `\n`).
+    pub fn line_end(&self, line: usize) -> usize {
+        let line = line.min(self.len_lines().saturating_sub(1));
+        let start = self.rope.line_to_char(line);
+        let mut len = self.rope.line(line).len_chars();
+        if len > 0 && self.rope.line(line).char(len - 1) == '\n' {
+            len -= 1;
+        }
+        start + len
+    }
+
+    /// Char index just after a line, including its trailing `\n` if present.
+    pub fn line_end_with_newline(&self, line: usize) -> usize {
+        let line = line.min(self.len_lines().saturating_sub(1));
+
+        if line + 1 < self.len_lines() {
+            self.rope.line_to_char(line + 1)
+        } else {
+            self.len_chars()
+        }
+    }
+
+    /// Chars of a line, without the trailing newline.
+    pub fn line_chars(&self, line: usize) -> usize {
+        self.line_end(line).saturating_sub(self.line_start(line))
+    }
+
+    /// Content of a line without the trailing newline.
+    pub fn line_text(&self, line: usize) -> String {
+        let line = line.min(self.len_lines().saturating_sub(1));
+        let slice = self.rope.line(line);
+        let mut s: String = slice.to_string();
+        if s.ends_with('\n') {
+            s.pop();
+        }
+        if s.ends_with('\r') {
+            s.pop();
+        }
+        s
+    }
+
+    /// Clamp a position to the content of a line.
+    pub fn clamp_to_line(&self, line: usize, col: usize) -> usize {
+        self.line_start(line) + col.min(self.line_chars(line))
+    }
+
+    /// Full document text with `\n` line endings.
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    /// Text encoded with the document's EOL style, ready to be written to disk.
+    pub fn text_for_save(&self) -> String {
+        match self.eol {
+            Eol::Lf => self.rope.to_string(),
+            other => self.rope.to_string().replace('\n', other.as_str()),
+        }
+    }
+
+    pub fn line_count(&self) -> usize {
+        self.len_lines()
+    }
+
+    // ------------------------------------------------------------------
+    // Selection
+    // ------------------------------------------------------------------
+
+    /// Sorted selection range, or `None` when there is no (non-empty) selection.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let a = self.anchor?;
+        let c = self.cursor.min(self.len_chars());
+        let a = a.min(self.len_chars());
+        if a == c {
+            None
+        } else if a < c {
+            Some((a, c))
+        } else {
+            Some((c, a))
+        }
+    }
+
+    /// Sorted selection including empty selections (anchor != cursor).
+    pub fn selection_or_cursor(&self) -> (usize, usize) {
+        match self.selection() {
+            Some(r) => r,
+            None => (self.cursor, self.cursor),
+        }
+    }
+
+    pub fn selected_text(&self) -> String {
+        match self.selection() {
+            Some((a, b)) => self.rope.slice(a..b).to_string(),
+            None => String::new(),
+        }
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection().is_some()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.anchor = None;
+    }
+
+    /// Select the whole document.
+    pub fn select_all(&mut self) {
+        self.anchor = Some(0);
+        self.cursor = self.len_chars();
+    }
+
+    /// Set the cursor. When `extend` is true, the existing anchor is kept (or set to the
+    /// current cursor if none exists yet).
+    pub fn move_cursor_to(&mut self, pos: usize, extend: bool) {
+        let pos = pos.min(self.len_chars());
+        if extend {
+            if self.anchor.is_none() {
+                self.anchor = Some(self.cursor.min(self.len_chars()));
+            }
+            self.cursor = pos;
+        } else {
+            self.anchor = None;
+            self.cursor = pos;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Editing primitives
+    // ------------------------------------------------------------------
+
+    fn now_ms() -> Instant {
+        Instant::now()
+    }
+
+    /// Replace `start..end` (char indices) with `text`, recording an undo entry.
+    /// Returns the cursor position after the edit.
+    pub fn apply_edit(&mut self, start: usize, end: usize, text: &str, kind: EditKind) -> usize {
+        let len = self.len_chars();
+        let start = start.min(len);
+        let end = end.clamp(start, len);
+        if start == end && text.is_empty() {
+            return self.cursor;
+        }
+        let removed = self.rope.slice(start..end).to_string();
+        if removed == text {
+            return self.cursor;
+        }
+        let inserted_chars = text.chars().count();
+
+        // Try to merge with the previous edit for smoother undo granularity.
+        let now = Self::now_ms();
+        let mut merged = false;
+        if kind != EditKind::Other
+            && self.last_kind == Some(kind)
+            && now.duration_since(self.last_edit_time) < Duration::from_millis(1500)
+        {
+            if let Some(prev) = self.undo_stack.last_mut() {
+                match kind {
+                    EditKind::Typing
+                        if start == prev.start + prev.inserted.chars().count()
+                            && prev.removed.is_empty()
+                            && end == start
+                            && !text.contains('\n')
+                            && !prev.inserted.contains('\n') =>
+                    {
+                        prev.inserted.push_str(text);
+                        prev.cursor_after = (start + inserted_chars, None);
+                        merged = true;
+                    }
+                    EditKind::Backspace
+                        if text.is_empty()
+                            && end == prev.start
+                            && prev.inserted.is_empty()
+                            && !removed.contains('\n')
+                            && !prev.removed.contains('\n') =>
+                    {
+                        prev.start = start;
+                        prev.removed = format!("{removed}{}", prev.removed);
+                        prev.cursor_after = (start, None);
+                        merged = true;
+                    }
+                    EditKind::Delete
+                        if text.is_empty()
+                            && start == prev.start
+                            && prev.inserted.is_empty()
+                            && !removed.contains('\n')
+                            && !prev.removed.contains('\n') =>
+                    {
+                        prev.removed.push_str(&removed);
+                        prev.cursor_after = (start, None);
+                        merged = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Mutate the rope.
+        if end > start {
+            self.rope.remove(start..end);
+        }
+        if !text.is_empty() {
+            self.rope.insert(start, text);
+        }
+        let new_cursor = start + inserted_chars;
+
+        if !merged {
+            self.undo_stack.push(EditRecord {
+                start,
+                removed,
+                inserted: text.to_string(),
+                cursor_before: (self.cursor, self.anchor),
+                cursor_after: (new_cursor, None),
+            });
+            if self.undo_stack.len() > 4000 {
+                self.undo_stack.remove(0);
+            }
+        }
+        self.redo_stack.clear();
+        self.last_kind = Some(kind);
+        self.last_edit_time = now;
+
+        self.cursor = new_cursor;
+        self.anchor = None;
+        self.goal_col = None;
+        self.version = self.version.wrapping_add(1);
+        self.highlight_dirty_from = self.highlight_dirty_from.min(
+            self.rope
+                .char_to_line(start.min(self.rope.len_chars().saturating_sub(1))),
+        );
+        self.dirty = true;
+        new_cursor
+    }
+
+    /// Break undo coalescing (e.g. after a cursor movement).
+    pub fn break_coalescing(&mut self) {
+        self.last_kind = None;
+    }
+
+    /// Apply several non-overlapping, ascending edits as a single undoable edit.
+    pub fn apply_multi_edits(&mut self, edits: &[(usize, usize, String)]) -> usize {
+        if edits.is_empty() {
+            return self.cursor;
+        }
+        let first = edits[0].0;
+        let last = edits.iter().map(|e| e.1).max().unwrap_or(first);
+        let mut new_text = String::new();
+        let mut pos = first;
+        for (s, e, text) in edits {
+            if *s > pos {
+                new_text.push_str(&self.rope.slice(pos..*s).to_string());
+            }
+            new_text.push_str(text);
+            pos = (*e).max(pos);
+        }
+        if pos < last {
+            new_text.push_str(&self.rope.slice(pos..last).to_string());
+        }
+        self.apply_edit(first, last, &new_text, EditKind::Other)
+    }
+
+    /// Replace the current selection (or insert at cursor) as a single edit.
+    pub fn insert_at_cursor(&mut self, text: &str, kind: EditKind) -> usize {
+        let (s, e) = self.selection_or_cursor();
+        // If the caller is replacing a selection, it must never merge with previous typing.
+        let kind = if self.selection().is_some() {
+            EditKind::Other
+        } else {
+            kind
+        };
+        self.apply_edit(s, e, text, kind)
+    }
+
+    pub fn undo(&mut self) -> bool {
+        let Some(mut rec) = self.undo_stack.pop() else {
+            return false;
+        };
+        let s = rec.start;
+        let e = s + rec.inserted.chars().count();
+        if e > s {
+            self.rope.remove(s..e);
+        }
+        if !rec.removed.is_empty() {
+            self.rope.insert(s, &rec.removed);
+        }
+        self.cursor = rec.cursor_before.0.min(self.len_chars());
+        self.anchor = rec.cursor_before.1.map(|a| a.min(self.len_chars()));
+        self.goal_col = None;
+        self.version = self.version.wrapping_add(1);
+        self.last_kind = None;
+        self.dirty = true;
+        self.highlight_dirty_from = self.highlight_dirty_from.min(
+            self.rope
+                .char_to_line(s.min(self.rope.len_chars().saturating_sub(1))),
+        );
+        // For redo, the cursor to restore on undo is the current (post-undo) one.
+        rec.cursor_before = (self.cursor, self.anchor);
+        self.redo_stack.push(rec);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        let Some(mut rec) = self.redo_stack.pop() else {
+            return false;
+        };
+        let s = rec.start;
+        let before = (self.cursor, self.anchor);
+        let e = s + rec.removed.chars().count();
+        if e > s {
+            self.rope.remove(s..e);
+        }
+        if !rec.inserted.is_empty() {
+            self.rope.insert(s, &rec.inserted);
+        }
+        self.cursor = rec.cursor_after.0.min(self.len_chars());
+        self.anchor = rec.cursor_after.1.map(|a| a.min(self.len_chars()));
+        self.goal_col = None;
+        self.version = self.version.wrapping_add(1);
+        self.last_kind = None;
+        self.dirty = true;
+        self.highlight_dirty_from = self.highlight_dirty_from.min(
+            self.rope
+                .char_to_line(s.min(self.rope.len_chars().saturating_sub(1))),
+        );
+        rec.cursor_before = before;
+        self.undo_stack.push(rec);
+        true
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_depth(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    // ------------------------------------------------------------------
+    // Higher-level line operations
+    // ------------------------------------------------------------------
+
+    /// Insert a newline with the same leading indentation as the current line.
+    pub fn insert_newline_autoindent(&mut self) -> usize {
+        let (line, col) = self.line_col(self.cursor);
+        let line_start = self.line_start(line);
+        let content_len = self.line_chars(line);
+        let prefix_len = col.min(content_len);
+        let mut indent = String::new();
+        {
+            let slice = self.rope.slice(line_start..line_start + prefix_len);
+            for ch in slice.chars() {
+                if ch == ' ' || ch == '\t' {
+                    indent.push(ch);
+                } else {
+                    break;
+                }
+            }
+        }
+        let insert = format!("\n{indent}");
+        self.apply_edit(self.cursor, self.cursor, &insert, EditKind::Other)
+    }
+
+    /// Backspace at the cursor / selection.
+    pub fn backspace(&mut self) -> bool {
+        if let Some((s, e)) = self.selection() {
+            self.apply_edit(s, e, "", EditKind::Other);
+            return true;
+        }
+        if self.cursor == 0 {
+            return false;
+        }
+        let start = self.cursor - 1;
+        self.apply_edit(start, self.cursor, "", EditKind::Backspace);
+        true
+    }
+
+    /// Delete the character after the cursor / selection.
+    pub fn delete_forward(&mut self) -> bool {
+        if let Some((s, e)) = self.selection() {
+            self.apply_edit(s, e, "", EditKind::Other);
+            return true;
+        }
+        if self.cursor >= self.len_chars() {
+            return false;
+        }
+        let end = self.cursor + 1;
+        self.apply_edit(self.cursor, end, "", EditKind::Delete);
+        true
+    }
+
+    /// Lines touched by the selection (or the current line).
+    /// Returns inclusive `(first_line, last_line)`.
+    pub fn selected_line_range(&self) -> (usize, usize) {
+        let (s, e) = match self.selection() {
+            Some((a, b)) => (a, b),
+            None => (self.cursor, self.cursor),
+        };
+        let (l0, _) = self.line_col(s);
+        let (mut l1, c1) = self.line_col(e);
+        if c1 == 0 && e > s && l1 > l0 {
+            l1 -= 1;
+        }
+        (l0, l1.min(self.len_lines() - 1))
+    }
+
+    /// Indent or outdent the selected lines. Returns true when something changed.
+    pub fn indent_lines(&mut self, outdent: bool, tab_width: usize, use_tabs: bool) -> bool {
+        let (l0, l1) = self.selected_line_range();
+        let indent_unit: String = if use_tabs {
+            "\t".to_string()
+        } else {
+            " ".repeat(tab_width.max(1))
+        };
+        let mut new_block = String::new();
+        let mut deltas = Vec::with_capacity(l1 - l0 + 1);
+        for line in l0..=l1 {
+            let text = self.line_text(line);
+            let ends_nl = self.line_end_with_newline(line) > self.line_end(line);
+            let mut line_delta: isize = 0;
+            if outdent {
+                let remove_count = if text.starts_with('\t') {
+                    1
+                } else {
+                    let spaces = text.chars().take_while(|c| *c == ' ').count();
+                    spaces.min(tab_width.max(1))
+                };
+                if remove_count > 0 {
+                    new_block.extend(text.chars().skip(remove_count));
+                    line_delta = -(remove_count as isize);
+                } else {
+                    new_block.push_str(&text);
+                }
+            } else {
+                new_block.push_str(&indent_unit);
+                new_block.push_str(&text);
+                line_delta = indent_unit.chars().count() as isize;
+            }
+            if ends_nl {
+                new_block.push('\n');
+            }
+            deltas.push(line_delta);
+        }
+        let block_start = self.line_start(l0);
+        let block_end = self.line_end_with_newline(l1);
+        let old_block = self.rope.slice(block_start..block_end).to_string();
+        if old_block == new_block {
+            return true;
+        }
+        let cursor_info = self.line_col(self.cursor);
+        let anchor_info = self.anchor.map(|a| self.line_col(a));
+        let old_cursor = self.cursor;
+        let old_anchor = self.anchor;
+        self.apply_edit(block_start, block_end, &new_block, EditKind::Other);
+        let total_delta: isize = deltas.iter().sum();
+        let map = |pos: usize, info: (usize, usize)| -> usize {
+            self.remap_in_block(
+                pos,
+                info,
+                l0,
+                l1,
+                &deltas,
+                block_start,
+                block_end,
+                total_delta,
+            )
+        };
+        let new_cursor = map(old_cursor, cursor_info);
+        let new_anchor = old_anchor.map(|a| map(a, anchor_info.unwrap_or((0, 0))));
+        self.cursor = new_cursor.min(self.len_chars());
+        self.anchor = new_anchor.map(|a| a.min(self.len_chars()));
+        self.goal_col = None;
+        true
+    }
+
+    /// Remap a position after an edit that only changed prefixes of lines `l0..=l1`.
+    #[allow(clippy::too_many_arguments)]
+    fn remap_in_block(
+        &self,
+        pos: usize,
+        info: (usize, usize),
+        l0: usize,
+        l1: usize,
+        deltas: &[isize],
+        block_start: usize,
+        block_end: usize,
+        total_delta: isize,
+    ) -> usize {
+        if pos < block_start {
+            return pos;
+        }
+        if pos >= block_end {
+            return ((pos as isize) + total_delta).max(0) as usize;
+        }
+        let line = info.0.clamp(l0, l1);
+        let col = info.1 as isize + deltas[line - l0];
+        let col = col.max(0) as usize;
+        let line_len = self.line_chars(line);
+        self.line_start(line) + col.min(line_len)
+    }
+
+    /// Toggle line comments for the selected lines.
+    pub fn toggle_comment(&mut self, prefix: &str) -> bool {
+        let prefix = prefix.trim_end();
+        if prefix.is_empty() {
+            return false;
+        }
+        let (l0, l1) = self.selected_line_range();
+        let texts: Vec<String> = (l0..=l1).map(|l| self.line_text(l)).collect();
+        let non_empty: Vec<&String> = texts.iter().filter(|t| !t.trim().is_empty()).collect();
+        let all_commented =
+            !non_empty.is_empty() && non_empty.iter().all(|t| t.trim_start().starts_with(prefix));
+
+        let mut new_block = String::new();
+        let mut deltas = Vec::with_capacity(l1 - l0 + 1);
+        let min_indent = non_empty
+            .iter()
+            .map(|t| t.chars().take_while(|c| *c == ' ' || *c == '\t').count())
+            .min()
+            .unwrap_or(0);
+
+        for (i, line) in (l0..=l1).enumerate() {
+            let text = &texts[i];
+            let ends_nl = self.line_end_with_newline(line) > self.line_end(line);
+            let new_line: String = if all_commented {
+                let indent_len = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                let rest: String = text.chars().skip(indent_len).collect();
+                let mut rest = rest.as_str();
+                if let Some(r) = rest.strip_prefix(prefix) {
+                    rest = r.strip_prefix(' ').unwrap_or(r);
+                }
+                let indent: String = text.chars().take(indent_len).collect();
+                format!("{indent}{rest}")
+            } else if text.trim().is_empty() {
+                text.clone()
+            } else {
+                let chars: Vec<char> = text.chars().collect();
+                let (before, after) = chars.split_at(min_indent.min(chars.len()));
+                let before: String = before.iter().collect();
+                let after: String = after.iter().collect();
+                format!("{before}{prefix} {after}")
+            };
+            deltas.push(new_line.chars().count() as isize - text.chars().count() as isize);
+            new_block.push_str(&new_line);
+            if ends_nl {
+                new_block.push('\n');
+            }
+        }
+        let block_start = self.line_start(l0);
+        let block_end = self.line_end_with_newline(l1);
+        let old_block = self.rope.slice(block_start..block_end).to_string();
+        if old_block != new_block {
+            let cursor_info = self.line_col(self.cursor);
+            let anchor_info = self.anchor.map(|a| self.line_col(a));
+            let old_cursor = self.cursor;
+            let old_anchor = self.anchor;
+            self.apply_edit(block_start, block_end, &new_block, EditKind::Other);
+            let total_delta: isize = deltas.iter().sum();
+            let map = |pos: usize, info: (usize, usize)| -> usize {
+                self.remap_in_block(
+                    pos,
+                    info,
+                    l0,
+                    l1,
+                    &deltas,
+                    block_start,
+                    block_end,
+                    total_delta,
+                )
+            };
+            let new_cursor = map(old_cursor, cursor_info).min(self.len_chars());
+            let new_anchor =
+                old_anchor.map(|a| map(a, anchor_info.unwrap_or((0, 0))).min(self.len_chars()));
+            self.cursor = new_cursor;
+            self.anchor = new_anchor;
+            self.goal_col = None;
+        }
+        true
+    }
+
+    /// Duplicate the current line (or selected lines) below itself.
+    pub fn duplicate_lines(&mut self) -> bool {
+        let (l0, l1) = self.selected_line_range();
+        let block_start = self.line_start(l0);
+        let block_end = self.line_end_with_newline(l1);
+        let block = self.rope.slice(block_start..block_end).to_string();
+        let last_line_has_nl = self.line_end_with_newline(l1) > self.line_end(l1);
+        let (insert_at, text) = if last_line_has_nl {
+            (block_end, block.clone())
+        } else {
+            (block_end, format!("\n{block}"))
+        };
+        let _ = block_start;
+        let (cur_line, _cur_col) = self.line_col(self.cursor);
+        let cur_line = cur_line.clamp(l0, l1);
+        let offset_in_block = self.cursor - self.line_start(cur_line);
+        self.apply_edit(insert_at, insert_at, &text, EditKind::Other);
+        // Move the cursor to the duplicated block.
+        let new_line = cur_line + (l1 - l0 + 1);
+        self.cursor = (self.line_start(new_line) + offset_in_block).min(self.len_chars());
+        self.anchor = None;
+        true
+    }
+
+    /// Delete all selected lines (or the current line).
+    pub fn delete_lines(&mut self) -> bool {
+        let (l0, l1) = self.selected_line_range();
+        let start = self.line_start(l0);
+        let end = self.line_end_with_newline(l1);
+        if start == end {
+            return false;
+        }
+        self.apply_edit(start, end, "", EditKind::Other);
+        self.cursor = start.min(self.len_chars());
+        self.anchor = None;
+        true
+    }
+
+    /// Move the selected lines up or down by one line.
+    pub fn move_lines(&mut self, up: bool) -> bool {
+        let (l0, l1) = self.selected_line_range();
+        let (_, col_before) = self.line_col(self.cursor);
+        let (block_end, new_block): (usize, String);
+        if up {
+            if l0 == 0 {
+                return false;
+            }
+            let prev_start = self.line_start(l0 - 1);
+            let prev_text = self.rope.slice(prev_start..self.line_start(l0)).to_string();
+            let block = self
+                .rope
+                .slice(self.line_start(l0)..self.line_end_with_newline(l1))
+                .to_string();
+            if block.ends_with('\n') {
+                new_block = format!("{}{}", block, prev_text);
+            } else {
+                let prev_trimmed = prev_text.strip_suffix('\n').unwrap_or(&prev_text);
+                new_block = format!("{block}\n{prev_trimmed}");
+            }
+            block_end = self.line_end_with_newline(l1);
+            let block_start = prev_start;
+            self.apply_edit(block_start, block_end, &new_block, EditKind::Other);
+        } else {
+            if l1 + 1 >= self.len_lines() {
+                return false;
+            }
+            let next_start = self.line_start(l1 + 1);
+            let next_end = self.line_end_with_newline(l1 + 1);
+            let next_text = self.rope.slice(next_start..next_end).to_string();
+            let block = self
+                .rope
+                .slice(self.line_start(l0)..self.line_end_with_newline(l1))
+                .to_string();
+            let next_has_nl = next_text.ends_with('\n');
+            let new_text = if next_has_nl {
+                format!("{}{}", next_text, block)
+            } else {
+                let trimmed = block.strip_suffix('\n').unwrap_or(&block);
+                let next_trimmed = next_text.strip_suffix('\n').unwrap_or(&next_text);
+                format!("{next_trimmed}\n{trimmed}")
+            };
+            let block_start = self.line_start(l0);
+            block_end = next_end;
+            new_block = new_text;
+            self.apply_edit(block_start, block_end, &new_block, EditKind::Other);
+        }
+        let _ = block_end;
+        // Restore a selection covering the moved block at its new position.
+        let total_lines = self.len_lines();
+        let new_l0 = if up { l0 - 1 } else { l0 + 1 };
+        let new_l1 = (new_l0 + (l1 - l0)).min(total_lines - 1);
+        if l0 != l1 {
+            let start = self.line_start(new_l0);
+            let end = self.line_end(new_l1);
+            self.anchor = Some(start);
+            self.cursor = end;
+        } else {
+            self.anchor = None;
+            self.cursor = self.clamp_to_line(new_l0, col_before);
+        }
+        self.goal_col = None;
+        true
+    }
+
+    /// Remove trailing spaces and tabs from every line. Returns the number removed.
+    pub fn trim_trailing_whitespace(&mut self) -> usize {
+        let mut new_text = String::new();
+        let lines = self.len_lines();
+        let mut removed = 0usize;
+        for line in 0..lines {
+            let text = self.line_text(line);
+            let ends_nl = self.line_end_with_newline(line) > self.line_end(line);
+            let trimmed = text.trim_end_matches([' ', '\t']);
+            removed += text.chars().count() - trimmed.chars().count();
+            new_text.push_str(trimmed);
+            if ends_nl {
+                new_text.push('\n');
+            }
+        }
+        if removed > 0 {
+            self.apply_edit(0, self.len_chars(), &new_text, EditKind::Other);
+            self.cursor = self.cursor.min(self.len_chars());
+        }
+        removed
+    }
+
+    /// Convert all line endings to `eol`.
+    pub fn set_eol(&mut self, eol: Eol) {
+        if self.eol != eol {
+            self.eol = eol;
+            self.dirty = true;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Text transformations (sort, case, tabs/spaces, encoding)
+    // ------------------------------------------------------------------
+
+    /// Sort the selected lines, or the whole document when nothing is selected.
+    /// `ignore_case` compares lowercased lines; `unique` removes duplicate lines.
+    /// Returns true when the document changed.
+    pub fn sort_lines(&mut self, ascending: bool, ignore_case: bool, unique: bool) -> bool {
+        let has_sel = self.has_selection();
+        let (l0, mut l1) = if has_sel {
+            self.selected_line_range()
+        } else {
+            (0, self.len_lines().saturating_sub(1))
+        };
+        // A trailing newline creates a virtual empty last line; never sort that.
+        if l1 > l0 && self.line_start(l1) == self.len_chars() && self.line_text(l1).is_empty() {
+            l1 -= 1;
+        }
+        if l1 <= l0 && !has_sel {
+            return false;
+        }
+        let block_start = self.line_start(l0);
+        let block_end = self.line_end_with_newline(l1);
+        let ends_nl = block_end > self.line_end(l1);
+        let mut lines: Vec<String> = (l0..=l1).map(|i| self.line_text(i)).collect();
+        let before: Vec<String> = lines.clone();
+        let key = |s: &str| -> String {
+            if ignore_case {
+                s.to_lowercase()
+            } else {
+                s.to_string()
+            }
+        };
+        if unique {
+            // Stable de-duplication keeping the first occurrence, then sort.
+            let mut seen = std::collections::HashSet::new();
+            lines.retain(|line| seen.insert(key(line)));
+        }
+        if ascending {
+            lines.sort_by_key(|a| key(a));
+        } else {
+            lines.sort_by_key(|a| std::cmp::Reverse(key(a)));
+        }
+        if lines == before {
+            return false;
+        }
+        let mut new_block = lines.join("\n");
+        if ends_nl {
+            new_block.push('\n');
+        }
+        let old_cursor = self.cursor;
+        let old_anchor = self.anchor;
+        self.apply_edit(block_start, block_end, &new_block, EditKind::Other);
+        let new_end = block_start + new_block.chars().count() - usize::from(ends_nl);
+        if has_sel {
+            self.anchor = Some(block_start);
+            self.cursor = new_end.min(self.len_chars());
+        } else {
+            // Keep the caret on the same line number.
+            let (line, col) = self.line_col(old_cursor.min(self.len_chars()));
+            let _ = old_anchor;
+            self.anchor = None;
+            self.cursor = self.clamp_to_line(line, col);
+        }
+        true
+    }
+
+    /// Convert the case of the selection, or of the word under the caret when nothing
+    /// is selected. Returns true when the text changed.
+    pub fn change_case(&mut self, mode: CaseMode) -> bool {
+        let (start, end) = match self.selection() {
+            Some((s, e)) => (s, e),
+            None => word_range(&self.rope, self.cursor),
+        };
+        if start >= end {
+            return false;
+        }
+        let src = self.rope.slice(start..end).to_string();
+        let out = apply_case_mode(&src, mode);
+        if out == src {
+            // Select the word/selection anyway so repeated invocations are visible.
+            if self.anchor.is_none() {
+                self.anchor = Some(start);
+                self.cursor = end;
+            }
+            return false;
+        }
+        let new_len = out.chars().count();
+        self.apply_edit(start, end, &out, EditKind::Other);
+        self.anchor = Some(start);
+        self.cursor = start + new_len;
+        true
+    }
+
+    /// Convert tabs to spaces (`to_spaces = true`) or leading spaces to tabs.
+    /// Applies to the selected lines, or the whole document when nothing is selected.
+    /// Returns the number of characters inserted or removed (0 = unchanged).
+    pub fn convert_tabs(&mut self, to_spaces: bool, tab_width: usize) -> usize {
+        let tab_width = tab_width.max(1);
+        let has_sel = self.has_selection();
+        let (l0, l1) = if has_sel {
+            self.selected_line_range()
+        } else {
+            (0, self.len_lines().saturating_sub(1))
+        };
+        let block_start = self.line_start(l0);
+        let block_end = self.line_end_with_newline(l1);
+        let ends_nl = block_end > self.line_end(l1);
+        let mut changed = 0usize;
+        let mut new_lines: Vec<String> = Vec::with_capacity(l1 - l0 + 1);
+        for line in l0..=l1 {
+            let text = self.line_text(line);
+            let (out, delta) = if to_spaces {
+                tabs_to_spaces_line(&text, tab_width)
+            } else {
+                spaces_to_tabs_line(&text, tab_width)
+            };
+            changed += delta;
+            new_lines.push(out);
+        }
+        if changed == 0 {
+            return 0;
+        }
+        let mut new_block = new_lines.join("\n");
+        if ends_nl {
+            new_block.push('\n');
+        }
+        let old_cursor = self.cursor;
+        let old_anchor = self.anchor;
+        self.apply_edit(block_start, block_end, &new_block, EditKind::Other);
+        if has_sel {
+            self.anchor = Some(block_start);
+            self.cursor = (block_start + new_block.chars().count() - usize::from(ends_nl))
+                .min(self.len_chars());
+        } else {
+            let (line, _) = self.line_col_before(old_cursor);
+            let _ = old_anchor;
+            self.anchor = None;
+            self.cursor = self.line_start(line.min(self.len_lines() - 1));
+        }
+        changed
+    }
+
+    /// Approximate the line of a char index captured before the last edit (clamped).
+    fn line_col_before(&self, pos: usize) -> (usize, usize) {
+        self.line_col(pos.min(self.len_chars()))
+    }
+
+    /// Change the encoding used the next time the document is saved.
+    pub fn set_encoding(&mut self, encoding: Encoding) -> bool {
+        if self.encoding == encoding {
+            return false;
+        }
+        self.encoding = encoding;
+        self.dirty = true;
+        true
+    }
+
+    /// Replace the buffer with the text decoded from raw bytes (lenient: invalid UTF-8
+    /// becomes U+FFFD). Clears undo history and marks the document dirty.
+    pub fn replace_from_bytes(&mut self, bytes: &[u8]) {
+        let (rope, eol, encoding) = fileio::decode_bytes(bytes);
+        self.rope = rope;
+        self.eol = eol;
+        self.encoding = encoding;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_kind = None;
+        self.cursor = 0;
+        self.anchor = None;
+        self.goal_col = None;
+        self.highlight_dirty_from = 0;
+        self.version = self.version.wrapping_add(1);
+        self.dirty = true;
+    }
+
+    // ------------------------------------------------------------------
+    // Saving
+    // ------------------------------------------------------------------
+
+    /// Save to `path` (or the current path). On success the document becomes clean.
+    /// Uses streaming encoding so even huge buffers never need a second full-size copy.
+    pub fn save(&mut self, path: Option<&Path>) -> Result<PathBuf, String> {
+        let target: PathBuf = match path {
+            Some(p) => p.to_path_buf(),
+            None => self
+                .path
+                .clone()
+                .ok_or_else(|| "No file path specified".to_string())?,
+        };
+        fileio::write_file(&target, &self.rope, self.eol, self.encoding)?;
+        self.path = Some(target.clone());
+        self.display_name = target
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| target.display().to_string());
+        self.dirty = false;
+        self.saved_version = self.version;
+        if self.encoding == Encoding::Utf8Lossy {
+            self.encoding = Encoding::Utf8;
+        }
+        self.disk_bytes = std::fs::metadata(&target).map(|m| m.len()).unwrap_or(0);
+        Ok(target)
+    }
+
+    /// Re-synchronise the text model after raw bytes were written to `path` by hex
+    /// mode: decodes the bytes leniently, adopts the path and marks the document clean.
+    pub fn sync_from_saved_bytes(&mut self, bytes: &[u8], path: &Path) -> Result<(), String> {
+        let meta =
+            std::fs::metadata(path).map_err(|e| format!("Cannot stat {}: {e}", path.display()))?;
+        let (rope, eol, encoding) = fileio::decode_bytes(bytes);
+        self.rope = rope;
+        self.eol = eol;
+        self.encoding = encoding;
+        self.path = Some(path.to_path_buf());
+        self.display_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| path.display().to_string());
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.last_kind = None;
+        self.cursor = 0;
+        self.anchor = None;
+        self.goal_col = None;
+        self.highlight_dirty_from = 0;
+        self.version = self.version.wrapping_add(1);
+        self.dirty = false;
+        self.saved_version = self.version;
+        self.disk_bytes = meta.len();
+        Ok(())
+    }
+
+    /// Revert to the on-disk contents (clears undo history).
+    pub fn reload(&mut self) -> Result<(), String> {
+        let Some(path) = self.path.clone() else {
+            return Err("Document is not backed by a file".into());
+        };
+        let fresh = Document::open(&path)?;
+        let cursor = self.cursor.min(fresh.len_chars());
+        *self = fresh;
+        self.cursor = cursor;
+        Ok(())
+    }
+}
+
+/// Case conversion mode for [`Document::change_case`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CaseMode {
+    Upper,
+    Lower,
+    Title,
+    Invert,
+}
+
+/// Char range `(start, end)` of the word at `pos`. If the caret sits on a word
+/// character the word is taken from it; otherwise the word ending at `pos` is used.
+pub fn word_range(rope: &Rope, pos: usize) -> (usize, usize) {
+    let len = rope.len_chars();
+    if len == 0 {
+        return (0, 0);
+    }
+    let mut p = pos.min(len);
+    if p == len || !is_word_char(rope.char(p)) {
+        if p == 0 || !is_word_char(rope.char(p - 1)) {
+            return (0, 0);
+        }
+        p -= 1;
+    }
+    let mut start = p;
+    while start > 0 && is_word_char(rope.char(start - 1)) {
+        start -= 1;
+    }
+    let mut end = p + 1;
+    while end < len && is_word_char(rope.char(end)) {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Apply a [`CaseMode`] to a string.
+pub fn apply_case_mode(text: &str, mode: CaseMode) -> String {
+    match mode {
+        CaseMode::Upper => text.to_uppercase(),
+        CaseMode::Lower => text.to_lowercase(),
+        CaseMode::Invert => text
+            .chars()
+            .flat_map(|c| {
+                if c.is_uppercase() {
+                    c.to_lowercase().collect::<Vec<_>>()
+                } else {
+                    c.to_uppercase().collect::<Vec<_>>()
+                }
+            })
+            .collect(),
+        CaseMode::Title => {
+            let mut out = String::with_capacity(text.len());
+            let mut start_of_word = true;
+            for c in text.chars() {
+                if is_word_char(c) {
+                    if start_of_word {
+                        out.extend(c.to_uppercase());
+                    } else {
+                        out.extend(c.to_lowercase());
+                    }
+                    start_of_word = false;
+                } else {
+                    out.extend(c.to_lowercase());
+                    start_of_word = true;
+                }
+            }
+            out
+        }
+    }
+}
+
+fn tabs_to_spaces_line(line: &str, tab_width: usize) -> (String, usize) {
+    if !line.contains('\t') {
+        return (line.to_string(), 0);
+    }
+    let mut out = String::with_capacity(line.len());
+    let mut col = 0usize;
+    let mut replaced = 0usize;
+    for c in line.chars() {
+        if c == '\t' {
+            let n = tab_width - (col % tab_width);
+            out.extend(std::iter::repeat_n(' ', n));
+            col += n;
+            replaced += 1;
+        } else {
+            out.push(c);
+            col += 1;
+        }
+    }
+    (out, replaced)
+}
+
+fn spaces_to_tabs_line(line: &str, tab_width: usize) -> (String, usize) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut spaces = 0usize;
+    while i < bytes.len() && bytes[i] == b' ' {
+        spaces += 1;
+        i += 1;
+    }
+    if spaces < tab_width {
+        return (line.to_string(), 0);
+    }
+    let tabs = spaces / tab_width;
+    let rem = spaces % tab_width;
+    let mut out = String::with_capacity(line.len() - spaces + tabs + rem);
+    out.extend(std::iter::repeat_n('\t', tabs));
+    out.extend(std::iter::repeat_n(' ', rem));
+    out.push_str(&line[i..]);
+    // Report removed characters (tabs replace tab_width spaces).
+    (out, spaces - (tabs + rem))
+}
+
+/// Convert CRLF and lone CR to LF.
+pub fn normalize_newlines(text: &str) -> String {
+    if !text.contains('\r') {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\r' {
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            out.push('\n');
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Word character classification used for Ctrl+Arrow navigation.
+pub fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Move one "word" to the left from `pos`.
+pub fn word_left(rope: &Rope, pos: usize) -> usize {
+    let mut p = pos.min(rope.len_chars());
+    let mut chars = (0..p).rev().map(|i| rope.char(i));
+    // Skip whitespace.
+    let mut next = chars.next();
+    while let Some(c) = next {
+        if c.is_whitespace() {
+            p -= 1;
+            next = chars.next();
+        } else {
+            break;
+        }
+    }
+    if let Some(c) = next {
+        let word = is_word_char(c);
+        // Consume the run of same-class characters.
+        loop {
+            p -= 1;
+            match chars.next() {
+                Some(n) if is_word_char(n) == word && n != '\n' => {}
+                _ => break,
+            }
+        }
+    }
+    p
+}
+
+/// Move one "word" to the right from `pos`.
+pub fn word_right(rope: &Rope, pos: usize) -> usize {
+    let len = rope.len_chars();
+    let mut p = pos.min(len);
+    let mut chars = (p..len).map(|i| rope.char(i));
+    let mut next = chars.next();
+    while let Some(c) = next {
+        if c.is_whitespace() {
+            p += 1;
+            next = chars.next();
+        } else {
+            break;
+        }
+    }
+    if let Some(c) = next {
+        let word = is_word_char(c);
+        loop {
+            p += 1;
+            match chars.next() {
+                Some(n) if is_word_char(n) == word && n != '\n' => {}
+                _ => break,
+            }
+        }
+    }
+    p
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_document_basics() {
+        let doc = Document::new_untitled(1);
+        assert_eq!(doc.len_lines(), 1);
+        assert_eq!(doc.len_chars(), 0);
+        assert_eq!(doc.line_col(0), (0, 0));
+        assert_eq!(doc.line_text(0), "");
+    }
+
+    #[test]
+    fn insert_and_undo_redo() {
+        let mut doc = Document::new_untitled(1);
+        doc.apply_edit(0, 0, "hello", EditKind::Typing);
+        assert_eq!(doc.text(), "hello");
+        doc.apply_edit(5, 5, " world", EditKind::Typing);
+        assert_eq!(doc.text(), "hello world");
+        assert_eq!(doc.cursor, 11);
+        assert!(doc.undo());
+        // typing edits are coalesced
+        assert_eq!(doc.text(), "");
+        assert!(doc.redo());
+        assert_eq!(doc.text(), "hello world");
+        assert_eq!(doc.cursor, 11);
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "");
+        assert!(!doc.can_undo());
+    }
+
+    #[test]
+    fn backspace_coalesces_and_undoes() {
+        let mut doc = Document::from_text("t", "abc");
+        doc.cursor = 3;
+        assert!(doc.backspace());
+        assert!(doc.backspace());
+        assert_eq!(doc.text(), "a");
+        assert_eq!(doc.cursor, 1);
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "abc");
+        assert_eq!(doc.cursor, 3);
+    }
+
+    #[test]
+    fn line_col_mapping() {
+        let doc = Document::from_text("t", "alpha\nbeta\ngamma");
+        assert_eq!(doc.len_lines(), 3);
+        assert_eq!(doc.line_col(0), (0, 0));
+        assert_eq!(doc.line_col(5), (0, 5));
+        assert_eq!(doc.line_col(6), (1, 0));
+        assert_eq!(doc.line_col(11), (2, 0));
+        assert_eq!(doc.line_col(16), (2, 5));
+        assert_eq!(doc.line_start(2), 11);
+        assert_eq!(doc.line_end(1), 10);
+        assert_eq!(doc.line_text(1), "beta");
+    }
+
+    #[test]
+    fn trailing_newline_creates_empty_line() {
+        let doc = Document::from_text("t", "a\n");
+        assert_eq!(doc.len_lines(), 2);
+        assert_eq!(doc.line_text(1), "");
+        assert_eq!(doc.line_col(2), (1, 0));
+    }
+
+    #[test]
+    fn eol_detection() {
+        assert_eq!(Eol::detect("a\r\nb\r\n"), Eol::Crlf);
+        assert_eq!(Eol::detect("a\nb\n"), Eol::Lf);
+        assert_eq!(Eol::detect("a\rb\r"), Eol::Cr);
+        assert_eq!(Eol::detect("plain"), Eol::Lf);
+    }
+
+    #[test]
+    fn multiline_edit_and_selection() {
+        let mut doc = Document::from_text("t", "one\ntwo\nthree");
+        doc.anchor = Some(4);
+        doc.cursor = 7;
+        assert_eq!(doc.selected_text(), "two");
+        doc.insert_at_cursor("2", EditKind::Typing);
+        assert_eq!(doc.text(), "one\n2\nthree");
+        assert_eq!(doc.cursor, 5);
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "one\ntwo\nthree");
+    }
+
+    #[test]
+    fn duplicate_line_works() {
+        let mut doc = Document::from_text("t", "alpha\nbeta\ngamma");
+        doc.cursor = 1; // line 0
+        assert!(doc.duplicate_lines());
+        assert_eq!(doc.text(), "alpha\nalpha\nbeta\ngamma");
+        assert_eq!(doc.line_col(doc.cursor), (1, 1));
+        doc.cursor = 15; // beta
+        assert!(doc.duplicate_lines());
+        assert_eq!(doc.text(), "alpha\nalpha\nbeta\nbeta\ngamma");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "alpha\nalpha\nbeta\ngamma");
+    }
+
+    #[test]
+    fn duplicate_last_line_without_newline() {
+        let mut doc = Document::from_text("t", "a\nb");
+        doc.cursor = 2;
+        assert!(doc.duplicate_lines());
+        assert_eq!(doc.text(), "a\nb\nb");
+        assert_eq!(doc.line_col(doc.cursor), (2, 0));
+    }
+
+    #[test]
+    fn delete_lines_works() {
+        let mut doc = Document::from_text("t", "a\nb\nc");
+        doc.cursor = 2; // line 1
+        assert!(doc.delete_lines());
+        assert_eq!(doc.text(), "a\nc");
+        assert_eq!(doc.line_col(doc.cursor), (1, 0));
+        doc.cursor = 2;
+        assert!(doc.delete_lines());
+        assert_eq!(doc.text(), "a\n");
+        assert_eq!(doc.line_col(doc.cursor), (1, 0));
+    }
+
+    #[test]
+    fn move_lines_up_and_down() {
+        let mut doc = Document::from_text("t", "one\ntwo\nthree");
+        doc.cursor = 5; // line 1
+        assert!(doc.move_lines(true));
+        assert_eq!(doc.text(), "two\none\nthree");
+        assert_eq!(doc.line_text(0), "two");
+        assert_eq!(doc.line_col(doc.cursor), (0, 1));
+        assert!(doc.move_lines(false));
+        assert_eq!(doc.text(), "one\ntwo\nthree");
+
+        doc.cursor = 8; // line 2 "three"
+        assert!(doc.move_lines(true));
+        assert_eq!(doc.text(), "one\nthree\ntwo");
+        assert!(doc.move_lines(false));
+    }
+
+    #[test]
+    fn move_last_line_down_swaps_without_trailing_newline() {
+        let mut doc = Document::from_text("t", "a\nb");
+        doc.cursor = 0;
+        assert!(doc.move_lines(false));
+        assert_eq!(doc.text(), "b\na");
+        assert!(doc.move_lines(true));
+        assert_eq!(doc.text(), "a\nb");
+    }
+
+    #[test]
+    fn indent_and_outdent() {
+        let mut doc = Document::from_text("t", "a\nb\nc");
+        doc.cursor = 0;
+        assert!(doc.indent_lines(false, 4, false));
+        assert_eq!(doc.text(), "    a\nb\nc");
+        assert_eq!(doc.cursor, 4);
+        doc.anchor = Some(0);
+        doc.cursor = doc.len_chars();
+        assert!(doc.indent_lines(false, 4, false));
+        assert_eq!(doc.text(), "        a\n    b\n    c");
+        assert!(doc.indent_lines(true, 4, false));
+        assert_eq!(doc.text(), "    a\nb\nc");
+        assert!(doc.indent_lines(true, 4, false));
+        assert_eq!(doc.text(), "a\nb\nc");
+    }
+
+    #[test]
+    fn toggle_comments() {
+        let mut doc = Document::from_text("t", "fn a() {\n    let x = 1;\n}");
+        doc.anchor = Some(0);
+        doc.cursor = doc.len_chars();
+        assert!(doc.toggle_comment("//"));
+        assert_eq!(doc.text(), "// fn a() {\n//     let x = 1;\n// }");
+        assert!(doc.toggle_comment("//"));
+        assert_eq!(doc.text(), "fn a() {\n    let x = 1;\n}");
+    }
+
+    #[test]
+    fn toggle_comments_mixed_indent() {
+        let mut doc = Document::from_text("t", "    a\n  b");
+        doc.anchor = Some(0);
+        doc.cursor = doc.len_chars();
+        assert!(doc.toggle_comment("#"));
+        assert_eq!(doc.text(), "  #   a\n  # b");
+        assert!(doc.toggle_comment("#"));
+        assert_eq!(doc.text(), "    a\n  b");
+    }
+
+    #[test]
+    fn trim_trailing_whitespace_works() {
+        let mut doc = Document::from_text("t", "a  \nb\t\nc");
+        assert_eq!(doc.trim_trailing_whitespace(), 3);
+        assert_eq!(doc.text(), "a\nb\nc");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "a  \nb\t\nc");
+    }
+
+    #[test]
+    fn apply_multi_edits_single_undo() {
+        let mut doc = Document::from_text("t", "foo bar foo baz foo");
+        doc.apply_multi_edits(&[
+            (0, 3, "qux".to_string()),
+            (8, 11, "qux".to_string()),
+            (16, 19, "qux".to_string()),
+        ]);
+        assert_eq!(doc.text(), "qux bar qux baz qux");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "foo bar foo baz foo");
+    }
+
+    #[test]
+    fn word_navigation() {
+        let doc = Document::from_text("t", "hello big_world  foo.bar");
+        assert_eq!(word_right(&doc.rope, 0), 5);
+        assert_eq!(word_right(&doc.rope, 5), 15);
+        assert_eq!(word_right(&doc.rope, 15), 20);
+        assert_eq!(word_left(&doc.rope, 22), 21);
+        assert_eq!(word_left(&doc.rope, 21), 20);
+        assert_eq!(word_left(&doc.rope, 20), 17);
+        assert_eq!(word_left(&doc.rope, 17), 6);
+        assert_eq!(word_left(&doc.rope, 6), 0);
+    }
+
+    #[test]
+    fn autoindent_on_newline() {
+        let mut doc = Document::from_text("t", "    let x = 1;");
+        doc.cursor = 14;
+        let pos = doc.insert_newline_autoindent();
+        assert_eq!(doc.text(), "    let x = 1;\n    ");
+        assert_eq!(pos, 19);
+    }
+
+    #[test]
+    fn save_and_open_roundtrip() {
+        let dir = std::env::temp_dir().join("rseditor_test_io");
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("roundtrip_crlf.txt");
+        let mut doc = Document::from_text("x", "a\r\nb\r\n");
+        doc.path = Some(path.clone());
+        doc.eol = Eol::Crlf;
+        doc.apply_edit(0, 0, "zz", EditKind::Other);
+        doc.save(None).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        assert_eq!(bytes, b"zza\r\nb\r\n");
+        let reopened = Document::open(&path).unwrap();
+        assert_eq!(reopened.text(), "zza\nb\n");
+        assert_eq!(reopened.eol, Eol::Crlf);
+        assert_eq!(reopened.encoding, Encoding::Utf8);
+        assert!(!reopened.dirty);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn utf16_and_bom_roundtrip() {
+        let dir = std::env::temp_dir().join("rseditor_test_io");
+        let _ = std::fs::create_dir_all(&dir);
+
+        let p16 = dir.join("utf16.txt");
+        let mut bytes = vec![0xFF, 0xFE];
+        for u in "héllo\r\nwörld".encode_utf16() {
+            bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        std::fs::write(&p16, bytes).unwrap();
+        let mut doc = Document::open(&p16).unwrap();
+        assert_eq!(doc.text(), "héllo\nwörld");
+        assert_eq!(doc.encoding, Encoding::Utf16Le);
+        assert_eq!(doc.eol, Eol::Crlf);
+        doc.apply_edit(0, 0, ">", EditKind::Other);
+        doc.save(None).unwrap();
+        let reread = Document::open(&p16).unwrap();
+        assert_eq!(reread.text(), ">héllo\nwörld");
+        assert_eq!(reread.encoding, Encoding::Utf16Le);
+
+        let pb = dir.join("bom.txt");
+        std::fs::write(&pb, b"\xEF\xBB\xBFhello").unwrap();
+        let doc = Document::open(&pb).unwrap();
+        assert_eq!(doc.text(), "hello");
+        assert_eq!(doc.encoding, Encoding::Utf8Bom);
+        let _ = std::fs::remove_file(&p16);
+        let _ = std::fs::remove_file(&pb);
+    }
+
+    #[test]
+    fn binary_files_are_rejected() {
+        let dir = std::env::temp_dir().join("rseditor_test_io");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("bin.dat");
+        std::fs::write(&p, [0x00, 0x01, 0x02, 0x00, 0xFF]).unwrap();
+        assert!(Document::open(&p).is_err());
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn reload_discards_changes() {
+        let dir = std::env::temp_dir().join("rseditor_test_io");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("reload.txt");
+        std::fs::write(&p, "original").unwrap();
+        let mut doc = Document::open(&p).unwrap();
+        doc.apply_edit(0, 0, "X", EditKind::Other);
+        assert!(doc.dirty);
+        doc.reload().unwrap();
+        assert_eq!(doc.text(), "original");
+        assert!(!doc.dirty);
+        let _ = std::fs::remove_file(&p);
+    }
+}
+
+#[cfg(test)]
+mod parity_tests {
+    use super::*;
+
+    #[test]
+    fn sort_lines_whole_document_and_selection() {
+        let mut doc = Document::from_text("sort.txt", "pear\nApple\nbanana\n");
+        assert!(doc.sort_lines(true, false, false));
+        assert_eq!(doc.text(), "Apple\nbanana\npear\n");
+        assert!(doc.sort_lines(false, true, false));
+        assert_eq!(doc.text(), "pear\nbanana\nApple\n");
+        // Already sorted → false.
+        assert!(!doc.sort_lines(false, true, false));
+        // Unique removes duplicates.
+        let mut dup = Document::from_text("d.txt", "b\na\nb\nc\n");
+        assert!(dup.sort_lines(true, false, true));
+        assert_eq!(dup.text(), "a\nb\nc\n");
+        // Selection sorts only the selected lines.
+        let mut sel = Document::from_text("s.txt", "z\nc\na\ny\n");
+        sel.anchor = Some(2);
+        sel.cursor = 6; // covers lines 1..2 ("c\na\n")
+        assert!(sel.sort_lines(true, false, false));
+        assert_eq!(sel.text(), "z\na\nc\ny\n");
+        assert!(sel.has_selection());
+    }
+
+    #[test]
+    fn change_case_modes_and_word_at_cursor() {
+        let mut doc = Document::from_text("c.txt", "hello World");
+        doc.cursor = 2;
+        assert!(doc.change_case(CaseMode::Upper));
+        assert_eq!(doc.text(), "HELLO World");
+        assert_eq!(doc.selected_text(), "HELLO");
+        assert!(doc.change_case(CaseMode::Lower));
+        assert_eq!(doc.text(), "hello World");
+        assert!(doc.change_case(CaseMode::Title));
+        assert_eq!(doc.text(), "Hello World");
+        assert!(doc.change_case(CaseMode::Invert));
+        // The selection covers the converted word ("Hello"), so only it inverts.
+        assert_eq!(doc.text(), "hELLO World");
+        // Already upper → no change reported.
+        doc.select_all();
+        assert!(doc.change_case(CaseMode::Upper));
+        assert!(!doc.change_case(CaseMode::Upper));
+        assert_eq!(doc.text(), "HELLO WORLD");
+        // Title case handles punctuation boundaries.
+        assert_eq!(
+            apply_case_mode("foo-bar_baz qux", CaseMode::Title),
+            "Foo-Bar_baz Qux"
+        );
+    }
+
+    #[test]
+    fn convert_tabs_round_trip() {
+        // Tabs expand to the next tab stop: both lines' tabs land on column 4.
+        let mut doc = Document::from_text("t.txt", "\ta\n  \tb\n");
+        assert_eq!(doc.convert_tabs(true, 4), 2);
+        assert_eq!(doc.text(), "    a\n    b\n");
+        assert_eq!(doc.convert_tabs(false, 4), 6);
+        assert_eq!(doc.text(), "\ta\n\tb\n");
+        assert_eq!(doc.convert_tabs(true, 4), 2);
+        assert_eq!(doc.text(), "    a\n    b\n");
+        // Selection-limited conversion.
+        let mut sel = Document::from_text("t2.txt", "\tx\nplain\n\ty\n");
+        sel.anchor = Some(0);
+        sel.cursor = 2; // first line only
+        assert_eq!(sel.convert_tabs(true, 2), 1);
+        assert_eq!(sel.text(), "  x\nplain\n\ty\n");
+    }
+
+    #[test]
+    fn encoding_switch_marks_dirty() {
+        let mut doc = Document::from_text("e.txt", "hi");
+        assert!(!doc.set_encoding(Encoding::Utf8));
+        assert!(doc.set_encoding(Encoding::Utf16Le));
+        assert!(doc.dirty);
+        assert_eq!(doc.encoding, Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn replace_from_bytes_decodes_leniently() {
+        let mut doc = Document::from_text("h.bin", "ignored");
+        doc.replace_from_bytes(&[0x41, 0x00, 0xFF, 0x0A, 0x42]);
+        assert_eq!(doc.text(), "A\0\u{FFFD}\nB");
+        assert_eq!(doc.encoding, Encoding::Utf8Lossy);
+        assert!(doc.dirty);
+        // UTF-16 LE BOM with CRLF.
+        doc.replace_from_bytes(&[0xFF, 0xFE, b'h', 0, b'i', 0, 13, 0, 10, 0]);
+        assert_eq!(doc.text(), "hi\n");
+        assert_eq!(doc.eol, Eol::Crlf);
+        assert_eq!(doc.encoding, Encoding::Utf16Le);
+    }
+
+    #[test]
+    fn encode_rope_round_trips_through_decode_bytes() {
+        let doc = Document::from_text("r.txt", "line1\nline2 世界\n");
+        for enc in [
+            Encoding::Utf8,
+            Encoding::Utf8Bom,
+            Encoding::Utf16Le,
+            Encoding::Utf16Be,
+        ] {
+            for eol in [Eol::Lf, Eol::Crlf] {
+                let bytes = fileio::encode_rope(&doc.rope, eol, enc, 1 << 20).unwrap();
+                let (rope, got_eol, got_enc) = fileio::decode_bytes(&bytes);
+                assert_eq!(rope.to_string(), doc.rope.to_string(), "{enc:?} {eol:?}");
+                assert_eq!(got_eol, eol);
+                assert_eq!(got_enc, enc);
+            }
+        }
+        assert!(fileio::encode_rope(&doc.rope, Eol::Lf, Encoding::Utf8, 4).is_err());
+    }
+}

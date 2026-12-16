@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=RS Editor
+Comment=Modern native text editor with GPU and CPU rendering
+Exec=rseditor %F
+Terminal=false
+Categories=Utility;TextEditor;Development;
+MimeType=text/plain;text/x-rust;text/x-python;application/json;text/markdown;
+StartupNotify=true
+StartupWMClass=rseditor

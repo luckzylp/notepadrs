@@ -1,0 +1,1604 @@
+//! The text editor canvas: virtualised line rendering, syntax colours, selection, caret,
+//! line numbers, minimap and all keyboard / mouse editing interactions.
+
+pub mod hex;
+
+use crate::core::document::{word_left, word_right, Document, EditKind};
+use crate::core::search::Match;
+use crate::core::settings::RendererKind;
+use crate::core::syntax::{HighlightCache, SyntaxManager, MAX_HIGHLIGHT_LINES};
+use crate::core::theme::Palette;
+use egui::text::{ByteIndex, LayoutJob, LayoutSection};
+use egui::{
+    pos2, vec2, Align2, Color32, CursorIcon, Event, FontId, Galley, Key, Modifiers, Painter, Pos2,
+    Rect, Sense, Stroke, TextFormat, Ui,
+};
+use std::sync::Arc;
+use std::time::Duration;
+
+const GUTTER_PAD_LEFT: f32 = 14.0;
+const GUTTER_PAD_RIGHT: f32 = 14.0;
+const TEXT_PAD_X: f32 = 12.0;
+const LINE_GAP: f32 = 3.0;
+const MINIMAP_W: f32 = 84.0;
+const SCROLLBAR_W: f32 = 9.0;
+const BLINK_PERIOD: f64 = 1.06;
+const BLINK_ON: f64 = 0.62;
+
+/// Stable widget id of the editor canvas (owns keyboard focus while editing).
+pub fn editor_canvas_id() -> egui::Id {
+    egui::Id::new("rs_editor_canvas")
+}
+
+/// Everything the editor canvas needs to know about the current appearance/settings.
+pub struct EditorEnv<'a> {
+    pub palette: &'a Palette,
+    pub font_size: f32,
+    pub word_wrap: bool,
+    pub show_whitespace: bool,
+    pub show_minimap: bool,
+    pub highlight_current_line: bool,
+    pub tab_width: usize,
+    pub insert_spaces: bool,
+    pub auto_indent: bool,
+    pub language: &'a str,
+    pub syntect_theme: &'a str,
+    pub disable_syntax: bool,
+    pub find: Option<FindPaint<'a>>,
+    pub renderer: RendererKind,
+    /// False when a modal/overlay is open or a text field had keyboard focus at frame start.
+    pub keyboard_enabled: bool,
+    /// Bookmarked line numbers (0-based) drawn as markers in the gutter.
+    pub bookmarks: &'a [usize],
+}
+
+pub struct FindPaint<'a> {
+    pub matches: &'a [Match],
+    pub current: Option<usize>,
+}
+
+impl EditorEnv<'_> {
+    fn highlight_enabled(&self, line: usize) -> bool {
+        !self.disable_syntax && line < MAX_HIGHLIGHT_LINES
+    }
+
+    fn mono(&self) -> FontId {
+        FontId::new(self.font_size, egui::FontFamily::Monospace)
+    }
+}
+
+struct LayoutKey {
+    wrap: bool,
+    wrap_width_bits: u32,
+    font_bits: u32,
+}
+
+impl LayoutKey {
+    fn new(wrap: bool, wrap_width: f32, font_size: f32) -> Self {
+        Self {
+            wrap,
+            wrap_width_bits: wrap_width.max(0.0).to_bits(),
+            font_bits: font_size.to_bits(),
+        }
+    }
+    fn matches(&self, other: &Self) -> bool {
+        self.wrap == other.wrap
+            && self.wrap_width_bits == other.wrap_width_bits
+            && self.font_bits == other.font_bits
+    }
+}
+
+/// Cache for wrapped line heights and measured galleys.
+struct LayoutCache {
+    key: Option<LayoutKey>,
+    version: u64,
+    heights: Vec<f32>,
+    /// Cumulative tops; `tops.len() == heights.len() + 1`, `tops[0] == 0`.
+    tops: Vec<f32>,
+    galleys: Vec<Arc<Galley>>,
+}
+
+impl Default for LayoutCache {
+    fn default() -> Self {
+        Self {
+            key: None,
+            version: 0,
+            heights: Vec::new(),
+            tops: vec![0.0],
+            galleys: Vec::new(),
+        }
+    }
+}
+
+impl LayoutCache {
+    fn clear(&mut self) {
+        self.heights.clear();
+        self.tops.clear();
+        self.tops.push(0.0);
+        self.galleys.clear();
+    }
+
+    fn sync(&mut self, doc: &Document, key: LayoutKey) {
+        let changed = !matches!(&self.key, Some(k) if k.matches(&key));
+        if changed {
+            self.key = Some(key);
+            self.clear();
+            self.version = doc.version;
+            return;
+        }
+        if self.version != doc.version {
+            let n = doc.len_lines();
+            if n < self.heights.len() {
+                self.heights.truncate(n);
+                self.tops.truncate(n + 1);
+                self.galleys.truncate(n);
+            }
+            let from = doc.highlight_dirty_from.min(self.heights.len());
+            self.heights.truncate(from);
+            self.tops.truncate(from + 1);
+            self.galleys.truncate(from);
+            self.version = doc.version;
+        }
+    }
+
+    fn total_height(&self, n_lines: usize, line_h: f32) -> f32 {
+        if self.heights.len() >= n_lines {
+            *self.tops.last().unwrap_or(&0.0)
+        } else if self.heights.is_empty() {
+            n_lines as f32 * line_h
+        } else {
+            let avg = *self.tops.last().unwrap_or(&0.0) / self.heights.len() as f32;
+            avg * n_lines as f32
+        }
+    }
+
+    /// Index of the first line whose bottom is below `y`.
+    fn line_at_y(&self, y: f32) -> usize {
+        let idx = self.tops.partition_point(|t| *t <= y);
+        idx.saturating_sub(1)
+            .min(self.heights.len().saturating_sub(1))
+    }
+}
+
+struct VisibleLine {
+    line: usize,
+    /// Screen y of the top of the line slot.
+    slot_y: f32,
+    slot_h: f32,
+    /// Screen y of the galley origin.
+    text_y: f32,
+    galley: Arc<Galley>,
+}
+
+/// Persistent per-document view state.
+pub struct EditorView {
+    pub scroll_y: f32,
+    pub scroll_x: f32,
+    blink_epoch: f64,
+    last_click: Option<(f64, Pos2, u8)>,
+    drag_anchor: Option<usize>,
+    pub scroll_to_cursor: bool,
+    layout: LayoutCache,
+    pub highlights: HighlightCache,
+    scrollbar_drag: bool,
+    minimap_drag: bool,
+    pub last_visible_lines: usize,
+    pub last_rect: Rect,
+    // Layout metrics of the last painted frame (used for hit-testing and tests).
+    pub last_gutter_w: f32,
+    pub last_text_x0: f32,
+    pub last_row_h: f32,
+    pub last_line_h: f32,
+    pub last_char_w: f32,
+}
+
+impl Default for EditorView {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditorView {
+    pub fn new() -> Self {
+        Self {
+            scroll_y: 0.0,
+            scroll_x: 0.0,
+            blink_epoch: 0.0,
+            last_click: None,
+            drag_anchor: None,
+            scroll_to_cursor: false,
+            layout: LayoutCache::default(),
+            highlights: HighlightCache::new(),
+            scrollbar_drag: false,
+            minimap_drag: false,
+            last_visible_lines: 0,
+            last_rect: Rect::NOTHING,
+            last_gutter_w: 0.0,
+            last_text_x0: 0.0,
+            last_row_h: 16.0,
+            last_line_h: 19.0,
+            last_char_w: 8.0,
+        }
+    }
+
+    /// Ask the next frame to scroll so the caret is visible.
+    pub fn reveal_cursor(&mut self) {
+        self.scroll_to_cursor = true;
+    }
+
+    /// Reset view caches (e.g. after changing language).
+    pub fn invalidate(&mut self) {
+        self.layout.key = None;
+        self.highlights.reset();
+    }
+
+    fn touch_blink(&mut self, time: f64) {
+        self.blink_epoch = time;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Galley helpers
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct CaretGeom {
+    x: f32,
+    y: f32,
+    height: f32,
+}
+
+/// Position of a caret placed before `char_idx` inside `galley` (in galley-local coords).
+fn caret_geom(galley: &Galley, char_idx: usize, fallback_h: f32) -> CaretGeom {
+    let mut row_start = 0usize;
+    let mut last: Option<CaretGeom> = None;
+    for placed in &galley.rows {
+        let glyphs = &placed.row.glyphs;
+        let n = glyphs.len();
+        let y = placed.pos.y;
+        let h = placed.row.height().max(1.0);
+        if char_idx < row_start + n {
+            let g = &glyphs[char_idx - row_start];
+            return CaretGeom {
+                x: placed.pos.x + g.pos.x,
+                y,
+                height: h,
+            };
+        }
+        let end_x = placed.pos.x + placed.row.size.x;
+        last = Some(CaretGeom {
+            x: end_x,
+            y,
+            height: h,
+        });
+        row_start += n;
+    }
+    last.unwrap_or(CaretGeom {
+        x: 0.0,
+        y: 0.0,
+        height: fallback_h,
+    })
+}
+
+/// x coordinate of a char boundary within a specific row.
+fn x_in_row(placed: &egui::epaint::text::PlacedRow, row_start: usize, char_idx: usize) -> f32 {
+    let glyphs = &placed.row.glyphs;
+    if char_idx >= row_start + glyphs.len() {
+        placed.pos.x + placed.row.size.x
+    } else if char_idx <= row_start {
+        placed.pos.x
+    } else {
+        placed.pos.x + glyphs[char_idx - row_start].pos.x
+    }
+}
+
+/// Map a point in galley-local coordinates to a char index.
+fn index_from_local_pos(galley: &Galley, pos: egui::Vec2, fallback_h: f32) -> usize {
+    if galley.rows.is_empty() {
+        return 0;
+    }
+    let mut row_start = 0usize;
+    for (ri, placed) in galley.rows.iter().enumerate() {
+        let glyphs = &placed.row.glyphs;
+        let n = glyphs.len();
+        let y0 = placed.pos.y;
+        let y1 = y0 + placed.row.height().max(fallback_h).max(1.0);
+        let is_last = ri + 1 == galley.rows.len();
+        if pos.y < y1 || is_last {
+            for (k, g) in glyphs.iter().enumerate() {
+                let gx0 = placed.pos.x + g.pos.x;
+                let gx1 = gx0 + g.advance_width;
+                if pos.x < gx0 + (gx1 - gx0) * 0.5 {
+                    return row_start + k;
+                }
+            }
+            return row_start + n;
+        }
+        row_start += n;
+    }
+    row_start
+}
+
+/// Paint a simple char range highlight (no newline) inside a galley.
+fn paint_char_range(
+    painter: &Painter,
+    origin: Pos2,
+    galley: &Galley,
+    start: usize,
+    end: usize,
+    color: Color32,
+    radius: f32,
+) {
+    if start >= end {
+        return;
+    }
+    let mut row_start = 0usize;
+    for placed in &galley.rows {
+        let n = placed.row.glyphs.len();
+        let row_end = row_start + n;
+        let a = start.max(row_start);
+        let b = end.min(row_end);
+        if a < b {
+            let x0 = origin.x + x_in_row(placed, row_start, a);
+            let x1 = origin.x + x_in_row(placed, row_start, b);
+            let y0 = origin.y + placed.pos.y;
+            let h = placed.row.height().max(1.0);
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x0, y0), pos2(x1.max(x0 + 1.0), y0 + h)),
+                radius,
+                color,
+            );
+        }
+        row_start = row_end;
+    }
+}
+
+/// Paint a selection portion inside one line's galley.
+#[allow(clippy::too_many_arguments)]
+fn paint_selection_range(
+    painter: &Painter,
+    origin: Pos2,
+    galley: &Galley,
+    local_start: usize,
+    local_end: usize,
+    extends_newline: bool,
+    line_chars: usize,
+    right_edge_x: f32,
+    color: Color32,
+    fallback_h: f32,
+) {
+    if local_start > line_chars && !extends_newline {
+        return;
+    }
+    let end_clamped = local_end.min(line_chars);
+    if galley.rows.is_empty() {
+        if local_start < line_chars || extends_newline {
+            let x0 = origin.x;
+            let x1 = if extends_newline || end_clamped >= line_chars {
+                right_edge_x
+            } else {
+                origin.x + (end_clamped.saturating_sub(local_start)) as f32 * 7.0
+            };
+            painter.rect_filled(
+                Rect::from_min_max(pos2(x0, origin.y), pos2(x1, origin.y + fallback_h)),
+                0.0,
+                color,
+            );
+        }
+        return;
+    }
+    let rows_len = galley.rows.len();
+    let mut row_start = 0usize;
+    for (ri, placed) in galley.rows.iter().enumerate() {
+        let n = placed.row.glyphs.len();
+        let row_end = row_start + n;
+        let is_last = ri + 1 == rows_len;
+        let y0 = origin.y + placed.pos.y;
+        let h = placed.row.height().max(1.0);
+        let a = local_start.max(row_start);
+        let b = end_clamped.min(row_end);
+        let continues =
+            local_end > row_end || (is_last && extends_newline && local_start <= line_chars);
+        if a < b
+            || (a == b
+                && continues
+                && local_start <= row_end
+                && end_clamped >= row_end
+                && row_end > row_start)
+        {
+            let x0 = origin.x + x_in_row(placed, row_start, a);
+            let mut x1 = origin.x + x_in_row(placed, row_start, b.max(a));
+            // A selection that continues past this row fills the remaining row width.
+            if (local_end > row_end && !is_last)
+                || (is_last && extends_newline && end_clamped >= line_chars && x1 < right_edge_x)
+            {
+                x1 = right_edge_x;
+            }
+            if x1 > x0 {
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(x0, y0), pos2(x1, y0 + h)),
+                    0.0,
+                    color,
+                );
+            }
+        }
+        row_start = row_end;
+    }
+    // Trailing newline highlight when selection starts exactly at line end.
+    if extends_newline && local_start >= line_chars {
+        if let Some(placed) = galley.rows.last() {
+            let y0 = origin.y + placed.pos.y;
+            let h = placed.row.height().max(1.0);
+            let last_start = line_chars.saturating_sub(placed.row.glyphs.len());
+            let x0 = origin.x + x_in_row(placed, last_start, line_chars);
+            if right_edge_x > x0 {
+                painter.rect_filled(
+                    Rect::from_min_max(pos2(x0, y0), pos2(right_edge_x, y0 + h)),
+                    0.0,
+                    color,
+                );
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Galley construction
+// ---------------------------------------------------------------------------
+
+fn expand_ws_char(c: char) -> char {
+    match c {
+        ' ' => '·',
+        '\t' => '→',
+        other => other,
+    }
+}
+
+fn push_section(
+    sections: &mut Vec<LayoutSection>,
+    text: &mut String,
+    chunk: &str,
+    color: Color32,
+    font_id: &FontId,
+    show_ws: bool,
+) {
+    if chunk.is_empty() {
+        return;
+    }
+    let start = text.len();
+    if show_ws {
+        for ch in chunk.chars() {
+            text.push(expand_ws_char(ch));
+        }
+    } else {
+        text.push_str(chunk);
+    }
+    let end = text.len();
+    if start == end {
+        return;
+    }
+    sections.push(LayoutSection {
+        leading_space: 0.0,
+        byte_range: ByteIndex(start)..ByteIndex(end),
+        format: TextFormat {
+            font_id: font_id.clone(),
+            color,
+            ..Default::default()
+        },
+    });
+}
+
+/// Build the syntax-coloured layout for one line.
+#[allow(clippy::too_many_arguments)]
+fn build_galley(
+    ui: &Ui,
+    doc: &Document,
+    highlights: &mut HighlightCache,
+    mgr: &SyntaxManager,
+    env: &EditorEnv<'_>,
+    line: usize,
+    wrap_width: f32,
+) -> Arc<Galley> {
+    let enabled = env.highlight_enabled(line);
+    mgr.ensure_highlighted(
+        doc,
+        highlights,
+        env.language,
+        env.syntect_theme,
+        line,
+        enabled,
+    );
+    let text = doc.line_text(line);
+    let mono = env.mono();
+    let default_color = env.palette.text;
+    let mut job = LayoutJob {
+        break_on_newline: false,
+        ..Default::default()
+    };
+    job.wrap.max_width = if wrap_width.is_finite() {
+        wrap_width
+    } else {
+        f32::INFINITY
+    };
+    let mut out = String::new();
+    let mut sections: Vec<LayoutSection> = Vec::new();
+    let spans = if enabled {
+        highlights.spans(line).unwrap_or(&[])
+    } else {
+        &[]
+    };
+    if spans.is_empty() {
+        push_section(
+            &mut sections,
+            &mut out,
+            &text,
+            default_color,
+            &mono,
+            env.show_whitespace,
+        );
+    } else {
+        let mut covered = 0usize;
+        for sp in spans {
+            let s = sp.start.min(text.len());
+            let e = sp.end.min(text.len());
+            if s > covered {
+                push_section(
+                    &mut sections,
+                    &mut out,
+                    &text[covered..s],
+                    default_color,
+                    &mono,
+                    env.show_whitespace,
+                );
+            }
+            if e > s {
+                push_section(
+                    &mut sections,
+                    &mut out,
+                    &text[s..e],
+                    sp.color,
+                    &mono,
+                    env.show_whitespace,
+                );
+            }
+            covered = covered.max(e);
+        }
+        if covered < text.len() {
+            push_section(
+                &mut sections,
+                &mut out,
+                &text[covered..],
+                default_color,
+                &mono,
+                env.show_whitespace,
+            );
+        }
+    }
+    job.text = out;
+    job.sections = sections;
+    ui.painter().layout_job(job)
+}
+
+// ---------------------------------------------------------------------------
+// Main entry point
+// ---------------------------------------------------------------------------
+
+/// Draw and interact with the editor canvas. Fills the remaining space of `ui`.
+pub fn show(
+    ui: &mut Ui,
+    doc: &mut Document,
+    view: &mut EditorView,
+    mgr: &SyntaxManager,
+    env: &EditorEnv<'_>,
+) {
+    let avail = ui.available_size();
+    let (rect, _) = ui.allocate_exact_size(avail, Sense::hover());
+    if rect.width() < 40.0 || rect.height() < 20.0 {
+        return;
+    }
+    // The canvas is a focusable widget: it owns keyboard focus while editing and uses a
+    // focus lock filter so Tab / arrow keys reach the editor instead of moving focus.
+    let canvas_id = editor_canvas_id();
+    let response = ui.interact(rect, canvas_id, Sense::click_and_drag());
+    let has_focus = ui.memory(|m| m.has_focus(canvas_id));
+    if has_focus {
+        ui.memory_mut(|m| {
+            m.set_focus_lock_filter(
+                canvas_id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+    }
+    let time = ui.input(|i| i.time);
+    let palette = env.palette;
+    let painter = ui.painter_at(rect);
+    let mono = env.mono();
+    let row_h = ui.fonts_mut(|f| f.row_height(&mono));
+    let char_w = ui.fonts_mut(|f| f.glyph_width(&mono, '0')).max(1.0);
+    let line_h = row_h + LINE_GAP;
+    let n_lines = doc.len_lines();
+    let n_chars = doc.len_chars();
+    // Guard against a stale cursor after undo / external edits.
+    if doc.cursor > n_chars {
+        doc.cursor = n_chars;
+    }
+    if let Some(a) = doc.anchor {
+        if a > n_chars {
+            doc.anchor = Some(n_chars);
+        }
+    }
+
+    // Keyboard input reaches the editor only while the canvas owns focus, the window is
+    // focused, and no overlay was active at frame start (so pressing Enter inside the
+    // find field can never leak a newline into the document).
+    let window_focused = ui.input(|i| i.focused);
+    let keyboard_active = env.keyboard_enabled && has_focus && window_focused;
+
+    // ---- geometry ----
+    let digits = n_lines.to_string().len().max(3) as f32;
+    let gutter_w = digits * char_w + GUTTER_PAD_LEFT + GUTTER_PAD_RIGHT;
+    let minimap_w = if env.show_minimap && rect.width() > 760.0 {
+        MINIMAP_W
+    } else {
+        0.0
+    };
+    let scrollbar_w = SCROLLBAR_W;
+    let text_area_left = rect.left() + gutter_w;
+    let text_area_right = rect.right() - minimap_w - scrollbar_w;
+    let text_area_w = (text_area_right - text_area_left).max(40.0);
+    let wrap = env.word_wrap && !doc.is_large();
+    let wrap_width = (text_area_w - 2.0 * TEXT_PAD_X).max(60.0);
+    let text_x0_base = text_area_left + TEXT_PAD_X;
+    let right_edge_x = text_area_right - 4.0;
+    view.last_rect = rect;
+    view.last_gutter_w = gutter_w;
+    view.last_text_x0 = text_x0_base;
+    view.last_row_h = row_h;
+    view.last_line_h = line_h;
+    view.last_char_w = char_w;
+    let _ = window_focused;
+
+    // ---- keyboard + clipboard input (before layout so edits are reflected immediately) ----
+    if keyboard_active {
+        handle_keyboard(ui, doc, view, env, &mono, rect, line_h);
+    }
+
+    // ---- mouse wheel scrolling ----
+    let hovered = response.hovered();
+    if hovered {
+        ui.ctx().set_cursor_icon(CursorIcon::Text);
+        let (delta, shift) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
+        if delta != egui::Vec2::ZERO {
+            if shift || delta.x.abs() > delta.y.abs() {
+                view.scroll_x =
+                    (view.scroll_x - if delta.x != 0.0 { delta.x } else { delta.y }).max(0.0);
+            } else {
+                view.scroll_y = (view.scroll_y - delta.y).max(0.0);
+            }
+        }
+    }
+
+    // ---- layout sync ----
+    let key = LayoutKey::new(wrap, wrap_width, env.font_size);
+    let view_h = rect.height();
+    let total_h;
+    if !wrap {
+        total_h = n_lines as f32 * line_h;
+        view.scroll_y = view.scroll_y.clamp(0.0, (total_h - view_h).max(0.0));
+        view.layout.sync(doc, key);
+    } else {
+        view.layout.sync(doc, key);
+        // Extend measured lines until the viewport is covered (plus one line of overscan).
+        // To measure a line we need its galley, which needs up-to-date highlighting.
+        let mut guard = 0usize;
+        loop {
+            let computed = view.layout.heights.len();
+            let need_more = computed < n_lines
+                && *view.layout.tops.last().unwrap_or(&0.0) < view.scroll_y + view_h + line_h;
+            if !need_more || guard > 4000 {
+                break;
+            }
+            guard += 1;
+            let galley = build_galley(
+                ui,
+                doc,
+                &mut view.highlights,
+                mgr,
+                env,
+                computed,
+                wrap_width,
+            );
+            let h = galley.size().y.max(row_h) + LINE_GAP;
+            let top = *view.layout.tops.last().unwrap_or(&0.0);
+            view.layout.heights.push(h);
+            view.layout.tops.push(top + h);
+            view.layout.galleys.push(galley);
+        }
+        total_h = view.layout.total_height(n_lines, line_h);
+        view.scroll_y = view.scroll_y.clamp(0.0, (total_h - view_h).max(0.0));
+    }
+
+    // ---- collect visible lines ----
+    let mut visible: Vec<VisibleLine> = Vec::new();
+    if !wrap {
+        let first = ((view.scroll_y / line_h).floor() as usize).min(n_lines.saturating_sub(1));
+        let count = (view_h / line_h).ceil() as usize + 2;
+        let last = (first + count).min(n_lines.saturating_sub(1));
+        for line in first..=last {
+            let galley = build_galley(ui, doc, &mut view.highlights, mgr, env, line, f32::INFINITY);
+            let slot_y = rect.top() + line as f32 * line_h - view.scroll_y;
+            let slot_h = line_h;
+            let text_y = slot_y + LINE_GAP * 0.5;
+            visible.push(VisibleLine {
+                line,
+                slot_y,
+                slot_h,
+                text_y,
+                galley,
+            });
+        }
+    } else {
+        let layouts = &view.layout.galleys;
+        if !layouts.is_empty() {
+            let mut idx = view.layout.line_at_y(view.scroll_y);
+            // Guard against an empty cache.
+            idx = idx.min(layouts.len().saturating_sub(1));
+            loop {
+                if idx >= layouts.len() {
+                    break;
+                }
+                let top = view.layout.tops[idx];
+                let h = view.layout.heights[idx];
+                let slot_y = rect.top() + top - view.scroll_y;
+                if slot_y > rect.bottom() {
+                    break;
+                }
+                let galley = layouts[idx].clone();
+                visible.push(VisibleLine {
+                    line: idx,
+                    slot_y,
+                    slot_h: h,
+                    text_y: slot_y + LINE_GAP * 0.5,
+                    galley,
+                });
+                idx += 1;
+                if idx >= n_lines {
+                    break;
+                }
+            }
+        }
+    }
+    view.last_visible_lines = visible.len();
+
+    // ---- reveal caret if requested ----
+    if view.scroll_to_cursor {
+        let (cur_line, cur_col) = doc.line_col(doc.cursor);
+        let (top, bottom) = if !wrap {
+            (cur_line as f32 * line_h, (cur_line + 1) as f32 * line_h)
+        } else if cur_line < view.layout.heights.len() {
+            (view.layout.tops[cur_line], view.layout.tops[cur_line + 1])
+        } else {
+            (total_h - line_h, total_h)
+        };
+        if top < view.scroll_y {
+            view.scroll_y = top;
+        } else if bottom > view.scroll_y + view_h {
+            view.scroll_y = bottom - view_h;
+        }
+        view.scroll_y = view.scroll_y.clamp(0.0, (total_h - view_h).max(0.0));
+        // Horizontal reveal for unwrapped mode (needs the caret's x position).
+        if !wrap {
+            if let Some(vl) = visible.iter().find(|v| v.line == cur_line) {
+                let x = text_x0_base + caret_geom(&vl.galley, cur_col, row_h).x;
+                let left_limit = text_x0_base;
+                let right_limit = text_area_right - 24.0;
+                if x - view.scroll_x < left_limit + 8.0 {
+                    view.scroll_x = (x - left_limit - 8.0).max(0.0);
+                } else if x - view.scroll_x > right_limit - 8.0 {
+                    view.scroll_x = (x - right_limit + 8.0).max(0.0);
+                }
+            }
+        }
+        view.scroll_to_cursor = false;
+    }
+    if wrap {
+        view.scroll_x = 0.0;
+    } else {
+        view.scroll_x = view.scroll_x.max(0.0);
+    }
+    let text_x0 = text_x0_base - view.scroll_x;
+    for vl in &mut visible {
+        // (text_x0 is applied when painting)
+        let _ = vl;
+    }
+
+    // ---- mouse interaction (needs visible lines + text_x0) ----
+    if hovered || response.is_pointer_button_down_on() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let hit = |pos: Pos2| -> usize { hit_test(&visible, text_x0, pos, row_h, doc) };
+            let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+            if primary_pressed && rect.contains(pos) {
+                // Clicking the canvas gives it keyboard focus (taking it from any text field).
+                ui.memory_mut(|m| m.request_focus(canvas_id));
+                let shift = ui.input(|i| i.modifiers.shift);
+                let mut count: u8 = 1;
+                if let Some((t0, p0, c0)) = view.last_click {
+                    if time - t0 < 0.42 && p0.distance(pos) < 6.0 {
+                        count = (c0 + 1).min(3);
+                    }
+                }
+                view.last_click = Some((time, pos, count));
+                let pos_idx = hit(pos);
+                match count {
+                    1 => {
+                        let pos_idx = pos_idx.min(n_chars);
+                        doc.move_cursor_to(pos_idx, shift);
+                        if view.drag_anchor.is_none() || !shift {
+                            view.drag_anchor = Some(if shift {
+                                doc.anchor.unwrap_or(pos_idx)
+                            } else {
+                                pos_idx
+                            });
+                        }
+                    }
+                    2 => {
+                        let (a, b) = word_bounds_at(doc, pos_idx);
+                        doc.anchor = Some(a);
+                        doc.cursor = b;
+                        view.drag_anchor = None;
+                    }
+                    _ => {
+                        let line = doc.line_col(pos_idx).0;
+                        doc.anchor = Some(doc.line_start(line));
+                        doc.cursor = doc.line_end_with_newline(line).min(n_chars);
+                        view.drag_anchor = None;
+                    }
+                }
+                doc.goal_col = None;
+                doc.break_coalescing();
+                view.touch_blink(time);
+                view.scroll_to_cursor = false;
+                ui.ctx().request_repaint();
+            } else if ui.input(|i| i.pointer.primary_down()) && view.drag_anchor.is_some() {
+                // Dragging: extend selection from the drag anchor.
+                let mut idx = hit(pos).min(n_chars);
+                if pos.y < rect.top() {
+                    idx = 0;
+                } else if pos.y > rect.bottom() {
+                    idx = n_chars;
+                }
+                if doc.anchor != Some(view.drag_anchor.unwrap_or(doc.cursor)) || doc.cursor != idx {
+                    doc.anchor = view.drag_anchor;
+                    doc.cursor = idx;
+                    doc.goal_col = None;
+                    view.touch_blink(time);
+                    // Auto-scroll when dragging near the edges.
+                    if pos.y < rect.top() + 18.0 {
+                        view.scroll_y = (view.scroll_y - line_h).max(0.0);
+                    } else if pos.y > rect.bottom() - 18.0 {
+                        view.scroll_y = (view.scroll_y + line_h).min((total_h - view_h).max(0.0));
+                    }
+                    ui.ctx().request_repaint();
+                }
+            }
+        }
+    }
+    if ui.input(|i| i.pointer.primary_released()) && view.drag_anchor.is_some() {
+        view.drag_anchor = None;
+    }
+
+    // ---- minimap interaction ----
+    let minimap_rect = if minimap_w > 0.0 {
+        Rect::from_min_max(
+            pos2(text_area_right + scrollbar_w, rect.top()),
+            pos2(rect.right(), rect.bottom()),
+        )
+    } else {
+        Rect::NOTHING
+    };
+    // Note: the scrollbar sits between text and minimap.
+    let scrollbar_rect = Rect::from_min_max(
+        pos2(text_area_right, rect.top()),
+        pos2(text_area_right + scrollbar_w, rect.bottom()),
+    );
+    if minimap_w > 0.0 {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            let pressed = ui.input(|i| i.pointer.primary_pressed());
+            let down = ui.input(|i| i.pointer.primary_down());
+            if minimap_rect.contains(pos) && (down || pressed) {
+                view.minimap_drag = true;
+            }
+        }
+        if view.minimap_drag {
+            let down = ui.input(|i| i.pointer.primary_down());
+            if down {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    let inner = minimap_rect.shrink2(vec2(8.0, 8.0));
+                    let frac = ((pos.y - inner.top()) / inner.height().max(1.0)).clamp(0.0, 1.0);
+                    let target = frac * total_h - view_h * 0.5;
+                    view.scroll_y = target.clamp(0.0, (total_h - view_h).max(0.0));
+                    // Force a relayout on the next frame using the new scroll position.
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                view.minimap_drag = false;
+            }
+        }
+    }
+
+    // ---- vertical scrollbar interaction ----
+    {
+        let pressed = ui.input(|i| i.pointer.primary_pressed());
+        let down = ui.input(|i| i.pointer.primary_down());
+        if pressed {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                if scrollbar_rect.contains(pos) {
+                    view.scrollbar_drag = true;
+                }
+            }
+        }
+        if view.scrollbar_drag {
+            if down {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    let frac = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                    view.scroll_y =
+                        (frac * total_h - view_h * 0.5).clamp(0.0, (total_h - view_h).max(0.0));
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                view.scrollbar_drag = false;
+            }
+        }
+    }
+
+    // ---- painting ----
+    painter.rect_filled(rect, 0.0, palette.editor_bg);
+
+    // Gutter background.
+    let gutter_rect = Rect::from_min_max(rect.min, pos2(rect.left() + gutter_w, rect.bottom()));
+    painter.rect_filled(gutter_rect, 0.0, palette.gutter_bg);
+    painter.rect_filled(
+        Rect::from_min_max(
+            pos2(gutter_rect.right() - 1.0, rect.top()),
+            pos2(gutter_rect.right(), rect.bottom()),
+        ),
+        0.0,
+        palette.gutter_border,
+    );
+
+    let selection = doc.selection();
+    let sel_color = if keyboard_active {
+        palette.selection
+    } else {
+        palette.selection_inactive
+    };
+    let caret_line = doc.line_col(doc.cursor).0;
+
+    // Text clip region: exclude gutter, minimap and scrollbar.
+    let text_clip = Rect::from_min_max(
+        pos2(text_area_left + 1.0, rect.top()),
+        pos2(text_area_right, rect.bottom()),
+    );
+    let text_painter = ui.painter_at(text_clip);
+
+    // Current line highlight.
+    if env.highlight_current_line {
+        for vl in &visible {
+            if vl.line == caret_line {
+                let r = Rect::from_min_max(
+                    pos2(text_area_left + 1.0, vl.slot_y),
+                    pos2(text_area_right, vl.slot_y + vl.slot_h),
+                );
+                if selection.is_none() || true {
+                    text_painter.rect_filled(r, 0.0, palette.current_line);
+                }
+            }
+        }
+    }
+
+    // Selection + find highlights.
+    for vl in &visible {
+        let ls = doc.line_start(vl.line);
+        let line_chars = doc.line_chars(vl.line);
+        let origin = pos2(text_x0, vl.text_y);
+        if let Some((s, e)) = selection {
+            let le_with_nl = doc.line_end_with_newline(vl.line);
+            if e > ls && s < le_with_nl {
+                let local_s = s.saturating_sub(ls).min(line_chars);
+                let local_e_raw = e.saturating_sub(ls);
+                let extends_nl = local_e_raw > line_chars;
+                let local_e = local_e_raw.min(line_chars);
+                // For wrapped rows the fill can use the galley's right edge; for unwrapped
+                // mode it may extend to the edge of the text area.
+                paint_selection_range(
+                    &text_painter,
+                    origin,
+                    &vl.galley,
+                    local_s,
+                    local_e,
+                    extends_nl,
+                    line_chars,
+                    right_edge_x,
+                    sel_color,
+                    row_h,
+                );
+            }
+        }
+        if let Some(find) = &env.find {
+            let le = doc.line_end(vl.line);
+            // First match with end > ls.
+            let start_idx = find.matches.partition_point(|m| m.end <= ls);
+            let mut i = start_idx;
+            while i < find.matches.len() {
+                let m = &find.matches[i];
+                if m.start >= le {
+                    break;
+                }
+                if m.start >= ls && m.end <= le {
+                    let a = m.start - ls;
+                    let b = m.end - ls;
+                    let color = if find.current == Some(i) {
+                        palette.find_current
+                    } else {
+                        palette.find_match
+                    };
+                    paint_char_range(&text_painter, origin, &vl.galley, a, b, color, 2.0);
+                }
+                i += 1;
+            }
+        }
+    }
+
+    // Text, end-of-line marks and line numbers.
+    for vl in &visible {
+        let origin = pos2(text_x0, vl.text_y);
+        text_painter.galley(origin, vl.galley.clone(), palette.text);
+        if env.show_whitespace {
+            let x = origin.x + vl.galley.size().x + 3.0;
+            if x < text_area_right - 6.0 {
+                let y = vl.text_y + row_h * 0.5;
+                text_painter.text(
+                    pos2(x, y),
+                    Align2::LEFT_CENTER,
+                    "¶",
+                    FontId::new(env.font_size * 0.95, egui::FontFamily::Monospace),
+                    palette.whitespace,
+                );
+            }
+        }
+        // Line number.
+        let is_active = vl.line == caret_line;
+        // Bookmark marker: a small accent ribbon in the left gutter padding.
+        if env.bookmarks.binary_search(&vl.line).is_ok() {
+            let mark_h = (row_h * 0.86).min(line_h - 4.0).max(6.0);
+            let mark = Rect::from_min_size(
+                pos2(rect.left() + 5.0, vl.slot_y + (line_h - mark_h) * 0.5),
+                vec2(4.5, mark_h),
+            );
+            painter.rect_filled(mark, 2.0, palette.accent);
+        }
+        let color = if is_active {
+            palette.gutter_fg_active
+        } else {
+            palette.gutter_fg
+        };
+        let y = vl.slot_y + line_h * 0.5;
+        painter.text(
+            pos2(gutter_rect.right() - GUTTER_PAD_RIGHT, y),
+            Align2::RIGHT_CENTER,
+            (vl.line + 1).to_string(),
+            FontId::new(env.font_size * 0.86, egui::FontFamily::Monospace),
+            color,
+        );
+    }
+
+    // Caret.
+    let caret_visible_line = visible.iter().find(|v| v.line == caret_line);
+    if let Some(vl) = caret_visible_line {
+        let local_col = doc.cursor.saturating_sub(doc.line_start(vl.line));
+        let geom = caret_geom(&vl.galley, local_col, row_h);
+        let phase = ((time - view.blink_epoch).rem_euclid(BLINK_PERIOD)).max(0.0);
+        let on = phase < BLINK_ON || selection.is_some();
+        let x = text_x0 + geom.x;
+        let y0 = vl.text_y + geom.y;
+        if on && x >= text_area_left && x <= text_area_right + 2.0 {
+            let h = geom.height.max(row_h * 0.92);
+            text_painter.rect_filled(
+                Rect::from_min_max(pos2(x - 1.0, y0 + 1.0), pos2(x + 1.0, y0 + h)),
+                1.0,
+                palette.cursor,
+            );
+        }
+        if keyboard_active {
+            let delay = if phase < BLINK_ON {
+                BLINK_ON - phase
+            } else {
+                BLINK_PERIOD - phase
+            };
+            ui.ctx()
+                .request_repaint_after(Duration::from_secs_f64(delay.clamp(0.02, 1.1)));
+        }
+    }
+
+    // Minimap.
+    if minimap_w > 0.0 {
+        paint_minimap(
+            ui,
+            minimap_rect,
+            doc,
+            view,
+            palette,
+            total_h,
+            view_h,
+            caret_line,
+        );
+    }
+
+    // Vertical scrollbar.
+    paint_scrollbar(ui, &painter, scrollbar_rect, view, total_h, view_h, palette);
+
+    // Reset the highlight dirty marker now that both caches have consumed it.
+    if doc.highlight_dirty_from != usize::MAX {
+        doc.highlight_dirty_from = usize::MAX;
+    }
+}
+
+fn hit_test(visible: &[VisibleLine], text_x0: f32, pos: Pos2, row_h: f32, doc: &Document) -> usize {
+    if visible.is_empty() {
+        return 0;
+    }
+    let mut chosen = visible.last().unwrap();
+    for vl in visible {
+        if pos.y < vl.slot_y + vl.slot_h {
+            if pos.y >= vl.slot_y {
+                chosen = vl;
+            }
+            break;
+        }
+    }
+    if pos.y < visible[0].slot_y {
+        chosen = &visible[0];
+    }
+    let local = vec2(pos.x - text_x0, (pos.y - chosen.text_y).max(0.0));
+    let idx = index_from_local_pos(&chosen.galley, local, row_h);
+    let line_start = doc.line_start(chosen.line);
+    (line_start + idx.min(doc.line_chars(chosen.line))).min(doc.len_chars())
+}
+
+/// Word / whitespace bounds around a char index (used for double-click selection).
+fn word_bounds_at(doc: &Document, pos: usize) -> (usize, usize) {
+    let line = doc.line_col(pos).0;
+    let ls = doc.line_start(line);
+    let le = doc.line_end(line);
+    let line_str = doc.line_text(line);
+    let chars: Vec<char> = line_str.chars().collect();
+    if chars.is_empty() {
+        return (ls, ls);
+    }
+    let local = pos.saturating_sub(ls).min(chars.len().saturating_sub(1));
+    let class = |c: char| -> u8 {
+        if crate::core::document::is_word_char(c) {
+            1
+        } else if c.is_whitespace() {
+            0
+        } else {
+            2
+        }
+    };
+    let cl = class(chars[local]);
+    let mut a = local;
+    while a > 0 && class(chars[a - 1]) == cl {
+        a -= 1;
+    }
+    let mut b = local + 1;
+    while b < chars.len() && class(chars[b]) == cl {
+        b += 1;
+    }
+    ((ls + a).min(le), (ls + b).min(le))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_minimap(
+    ui: &Ui,
+    rect: Rect,
+    doc: &Document,
+    view: &mut EditorView,
+    palette: &Palette,
+    total_h: f32,
+    view_h: f32,
+    caret_line: usize,
+) {
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 0.0, palette.minimap_bg);
+    painter.rect_filled(
+        Rect::from_min_max(rect.min, pos2(rect.left() + 1.0, rect.bottom())),
+        0.0,
+        palette.gutter_border,
+    );
+    let inner = rect.shrink2(vec2(8.0, 8.0));
+    let n_lines = doc.len_lines();
+    let rows = (inner.height() / 2.6).floor().max(1.0) as usize;
+    let step = (n_lines as f32 / rows as f32).max(1.0);
+    for k in 0..rows {
+        let line = ((k as f32 * step) as usize).min(n_lines.saturating_sub(1));
+        let len = doc.line_chars(line).min(160);
+        if len == 0 {
+            continue;
+        }
+        let bw = (len as f32 / 90.0 * inner.width()).clamp(2.0, inner.width());
+        let y = inner.top() + k as f32 * 2.6;
+        let alpha = if line == caret_line { 0.62 } else { 0.38 };
+        let color = palette.minimap_line.gamma_multiply(alpha);
+        painter.rect_filled(
+            Rect::from_min_size(pos2(inner.left(), y), vec2(bw, 1.6)),
+            0.7,
+            color,
+        );
+    }
+    if total_h > 0.0 {
+        let frac0 = (view.scroll_y / total_h).clamp(0.0, 1.0);
+        let frac1 = ((view.scroll_y + view_h) / total_h).clamp(0.0, 1.0);
+        let y0 = inner.top() + frac0 * inner.height();
+        let h = ((frac1 - frac0) * inner.height())
+            .max(10.0)
+            .min(inner.height());
+        let vp = Rect::from_min_size(pos2(inner.left() - 3.0, y0), vec2(inner.width() + 6.0, h));
+        painter.rect_filled(vp, 3.0, palette.minimap_viewport);
+        painter.rect_stroke(
+            vp,
+            3.0,
+            Stroke::new(1.0, palette.accent.gamma_multiply(0.25)),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let _ = (view.scroll_y, view.scroll_x);
+}
+
+fn paint_scrollbar(
+    ui: &Ui,
+    _painter: &Painter,
+    rect: Rect,
+    view: &EditorView,
+    total_h: f32,
+    view_h: f32,
+    palette: &Palette,
+) {
+    if total_h <= view_h + 1.0 {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    let track = rect.shrink2(vec2(1.5, 2.0));
+    let frac = (view_h / total_h).clamp(0.03, 1.0);
+    let thumb_h = (track.height() * frac).max(24.0);
+    let max_scroll = (total_h - view_h).max(1.0);
+    let t = (view.scroll_y / max_scroll).clamp(0.0, 1.0);
+    let y = track.top() + t * (track.height() - thumb_h);
+    let hovered = ui.rect_contains_pointer(rect);
+    let color = if hovered || view.scrollbar_drag {
+        palette.scrollbar_hover
+    } else {
+        palette.scrollbar
+    };
+    painter.rect_filled(
+        Rect::from_min_size(pos2(track.left(), y), vec2(track.width(), thumb_h)),
+        track.width() * 0.5,
+        color,
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Keyboard handling
+// ---------------------------------------------------------------------------
+
+fn clamp_pos(doc: &mut Document, pos: usize) -> usize {
+    pos.min(doc.len_chars())
+}
+
+fn vertical_move(doc: &mut Document, delta: isize, extend: bool) {
+    let (line, col) = doc.line_col(doc.cursor);
+    let goal = doc.goal_col.unwrap_or(col);
+    let target = (line as isize + delta).clamp(0, doc.len_lines() as isize - 1) as usize;
+    let pos = doc.clamp_to_line(target, goal);
+    doc.move_cursor_to(pos, extend);
+    doc.goal_col = Some(goal);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_keyboard(
+    ui: &Ui,
+    doc: &mut Document,
+    view: &mut EditorView,
+    env: &EditorEnv<'_>,
+    _mono: &FontId,
+    rect: Rect,
+    line_h: f32,
+) {
+    let time = ui.input(|i| i.time);
+    let mut changed = false;
+    let mut moved = false;
+    let page_lines = ((rect.height() / line_h).floor() as isize - 2).max(1);
+
+    let consume =
+        |mods: Modifiers, key: Key| -> bool { ui.input_mut(|i| i.consume_key(mods, key)) };
+
+    // ---- clipboard events ----
+    let events = ui.input(|i| i.events.clone());
+    for ev in events {
+        match ev {
+            Event::Copy => {
+                let text = doc.selected_text();
+                if !text.is_empty() {
+                    ui.ctx().copy_text(text);
+                }
+            }
+            Event::Cut => {
+                if let Some((s, e)) = doc.selection() {
+                    let text = doc.rope.slice(s..e).to_string();
+                    ui.ctx().copy_text(text);
+                    doc.apply_edit(s, e, "", EditKind::Other);
+                    changed = true;
+                }
+            }
+            Event::Paste(text) => {
+                if !text.is_empty() {
+                    let normalized = crate::core::document::normalize_newlines(&text);
+                    doc.insert_at_cursor(&normalized, EditKind::Other);
+                    changed = true;
+                }
+            }
+            Event::Text(text) => {
+                let filtered: String = text
+                    .chars()
+                    .filter(|c| !c.is_control() || *c == '\t')
+                    .collect();
+                if !filtered.is_empty() {
+                    doc.insert_at_cursor(&filtered, EditKind::Typing);
+                    changed = true;
+                }
+            }
+            Event::Ime(egui::ImeEvent::Commit(text)) if !text.is_empty() => {
+                let normalized = crate::core::document::normalize_newlines(&text);
+                doc.insert_at_cursor(&normalized, EditKind::Typing);
+                changed = true;
+            }
+            _ => {}
+        }
+    }
+
+    let shift = Modifiers::SHIFT;
+    let cmd = Modifiers::COMMAND;
+    let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+
+    // ---- caret movement ----
+    // Specific modifier combinations are checked first because egui's `consume_key`
+    // ignores extra Shift/Alt/Ctrl modifiers when matching logically.
+    if consume(cmd_shift, Key::ArrowLeft) {
+        let p = word_left(&doc.rope, doc.cursor);
+        doc.move_cursor_to(p, true);
+        moved = true;
+    } else if consume(cmd, Key::ArrowLeft) {
+        let p = word_left(&doc.rope, doc.cursor);
+        doc.move_cursor_to(p, false);
+        moved = true;
+    }
+    if consume(shift, Key::ArrowLeft) {
+        let p = clamp_pos(doc, doc.cursor.saturating_sub(1));
+        doc.move_cursor_to(p, true);
+        moved = true;
+    } else if consume(Modifiers::NONE, Key::ArrowLeft) {
+        let p = clamp_pos(doc, doc.cursor.saturating_sub(1));
+        doc.move_cursor_to(p, false);
+        moved = true;
+    }
+
+    if consume(cmd_shift, Key::ArrowRight) {
+        let p = word_right(&doc.rope, doc.cursor);
+        doc.move_cursor_to(p, true);
+        moved = true;
+    } else if consume(cmd, Key::ArrowRight) {
+        let p = word_right(&doc.rope, doc.cursor);
+        doc.move_cursor_to(p, false);
+        moved = true;
+    }
+    if consume(shift, Key::ArrowRight) {
+        let p = clamp_pos(doc, doc.cursor + 1);
+        doc.move_cursor_to(p, true);
+        moved = true;
+    } else if consume(Modifiers::NONE, Key::ArrowRight) {
+        let p = clamp_pos(doc, doc.cursor + 1);
+        doc.move_cursor_to(p, false);
+        moved = true;
+    }
+
+    if consume(shift, Key::ArrowUp) {
+        vertical_move(doc, -1, true);
+        moved = true;
+    } else if consume(Modifiers::NONE, Key::ArrowUp) {
+        vertical_move(doc, -1, false);
+        moved = true;
+    }
+    if consume(shift, Key::ArrowDown) {
+        vertical_move(doc, 1, true);
+        moved = true;
+    } else if consume(Modifiers::NONE, Key::ArrowDown) {
+        vertical_move(doc, 1, false);
+        moved = true;
+    }
+    if consume(shift, Key::PageUp) {
+        vertical_move(doc, -page_lines, true);
+        moved = true;
+    } else if consume(Modifiers::NONE, Key::PageUp) {
+        vertical_move(doc, -page_lines, false);
+        moved = true;
+    }
+    if consume(shift, Key::PageDown) {
+        vertical_move(doc, page_lines, true);
+        moved = true;
+    } else if consume(Modifiers::NONE, Key::PageDown) {
+        vertical_move(doc, page_lines, false);
+        moved = true;
+    }
+
+    // ---- Home / End (most specific modifiers first) ----
+    for (mods, extend) in [
+        (cmd_shift, true),
+        (cmd, false),
+        (shift, true),
+        (Modifiers::NONE, false),
+    ] {
+        if consume(mods, Key::Home) {
+            let target = if mods.command {
+                0
+            } else {
+                let (line, _) = doc.line_col(doc.cursor);
+                let ls = doc.line_start(line);
+                let text = doc.line_text(line);
+                let indent = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                let first_non_ws = (ls + indent).min(doc.line_end(line));
+                // Home toggles between the first non-whitespace character and column 0.
+                if indent > 0 && doc.cursor == first_non_ws {
+                    ls
+                } else {
+                    first_non_ws
+                }
+            };
+            doc.move_cursor_to(target, extend);
+            moved = true;
+        }
+        if consume(mods, Key::End) {
+            let target = if mods.command {
+                doc.len_chars()
+            } else {
+                let (line, _) = doc.line_col(doc.cursor);
+                doc.line_end(line)
+            };
+            doc.move_cursor_to(target, extend);
+            moved = true;
+        }
+    }
+
+    // ---- editing keys ----
+    if consume(Modifiers::NONE, Key::Enter) || consume(shift, Key::Enter) {
+        if env.auto_indent {
+            doc.insert_newline_autoindent();
+        } else {
+            doc.insert_at_cursor("\n", EditKind::Other);
+        }
+        changed = true;
+    } else if consume(Modifiers::NONE, Key::Backspace) {
+        if doc.backspace() {
+            changed = true;
+        }
+    } else if consume(Modifiers::NONE, Key::Delete) {
+        if doc.delete_forward() {
+            changed = true;
+        }
+    } else if consume(shift, Key::Tab) {
+        // Shift+Tab outdents the selected lines (or the current line).
+        doc.indent_lines(true, env.tab_width, false);
+        changed = true;
+    } else if consume(Modifiers::NONE, Key::Tab) {
+        if doc.has_selection() {
+            doc.indent_lines(false, env.tab_width, !env.insert_spaces);
+        } else {
+            let text = if env.insert_spaces {
+                " ".repeat(env.tab_width.max(1))
+            } else {
+                "\t".to_string()
+            };
+            doc.insert_at_cursor(&text, EditKind::Other);
+        }
+        changed = true;
+    } else if consume(Modifiers::NONE, Key::Escape) {
+        doc.clear_selection();
+        moved = true;
+    }
+
+    if changed {
+        // Do NOT break undo coalescing here: `Document::apply_edit` groups consecutive
+        // typing / backspaces into a single undo step using the edit kind.
+        view.touch_blink(time);
+        view.reveal_cursor();
+        // If wrapping is on, line heights may have changed, so recompute scroll.
+        view.scroll_to_cursor = true;
+        ui.ctx().request_repaint();
+    } else if moved {
+        // Cursor movement ends the current typing burst.
+        doc.break_coalescing();
+        view.touch_blink(time);
+        view.reveal_cursor();
+        ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::theme::Palette;
+
+    #[test]
+    fn caret_geometry_matches_wrapped_rows() {
+        // Build a galley via an egui frame in a headless context.
+        let ctx = egui::Context::default();
+        crate::core::fonts::install(&ctx);
+        let mut galley_out: Option<Arc<Galley>> = None;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0))),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let mut job = LayoutJob::default();
+            job.wrap.max_width = 100.0;
+            job.text = "abcdefghij klmnop".to_string();
+            job.sections.push(LayoutSection {
+                leading_space: 0.0,
+                byte_range: ByteIndex(0)..ByteIndex(job.text.len()),
+                format: TextFormat {
+                    font_id: FontId::new(14.0, egui::FontFamily::Monospace),
+                    color: Color32::WHITE,
+                    ..Default::default()
+                },
+            });
+            galley_out = Some(ui.painter().layout_job(job));
+        });
+        out.textures_delta.clear();
+        let galley = galley_out.unwrap();
+        assert!(
+            galley.rows.len() >= 2,
+            "expected wrapped rows, got {}",
+            galley.rows.len()
+        );
+        let g0 = caret_geom(&galley, 0, 16.0);
+        let g1 = caret_geom(&galley, 1, 16.0);
+        assert!(g1.x > g0.x);
+        // First char of the second row should be at x == row origin.
+        let second_row_start = galley.rows[0].row.glyphs.len();
+        let g2 = caret_geom(&galley, second_row_start, 16.0);
+        assert!((g2.y - galley.rows[1].pos.y).abs() < 0.01);
+        // Hit testing round trip on the first row.
+        let idx = index_from_local_pos(&galley, vec2(g1.x - 0.5, g1.y + 2.0), 16.0);
+        assert_eq!(idx, 1);
+    }
+
+    #[test]
+    fn word_bounds_selection() {
+        let doc = Document::from_text("t", "hello big_world  foo.bar");
+        let (a, b) = word_bounds_at(&doc, 8);
+        assert_eq!((a, b), (6, 15));
+        let (a, b) = word_bounds_at(&doc, 20);
+        assert_eq!((a, b), (20, 21));
+    }
+
+    #[test]
+    fn editor_view_defaults() {
+        let view = EditorView::new();
+        assert_eq!(view.scroll_y, 0.0);
+        let _ = Palette::midnight();
+        let _ = RendererKind::Cpu;
+    }
+}

@@ -1,0 +1,10 @@
+{
+  "name": "rseditor",
+  "version": "0.1.0",
+  "features": ["tabs", "syntax", "find", "replace", "minimap", "gpu", "cpu"],
+  "renderers": {
+    "gpu": { "backend": "wgpu", "apis": ["Vulkan", "Metal", "DirectX 12"] },
+    "cpu": { "backend": "softbuffer", "rasterizer": "custom" }
+  },
+  "limits": { "max_file_mb": 64, "undo_levels": 4000 }
+}

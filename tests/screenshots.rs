@@ -1,0 +1,269 @@
+//! Renders real application frames headlessly through the CPU rasterizer and writes
+//! PNG screenshots into `target/screenshots/`. Also doubles as an end-to-end UI smoke test.
+
+use rseditor::app::Cmd;
+use rseditor::core::theme::Palette;
+use rseditor::headless::Headless;
+use std::path::{Path, PathBuf};
+use std::sync::Once;
+
+fn init_env() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let dir = std::env::temp_dir().join(format!("rseditor_shot_cfg_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        std::env::set_var("RSEDITOR_CONFIG_DIR", &dir);
+    });
+}
+
+fn new_headless(palette: Palette, w: u32, h: u32) -> Headless {
+    init_env();
+    Headless::new(palette, w, h)
+}
+
+fn manifest_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+}
+
+fn samples_dir() -> PathBuf {
+    manifest_dir().join("samples")
+}
+
+fn out_dir() -> PathBuf {
+    let d = manifest_dir().join("target").join("screenshots");
+    let _ = std::fs::create_dir_all(&d);
+    d
+}
+
+fn char_index_of(text: &str, needle: &str) -> usize {
+    let byte = text.find(needle).expect("needle not found");
+    text[..byte].chars().count()
+}
+
+#[test]
+fn screenshot_welcome_midnight() {
+    let mut h = new_headless(Palette::midnight(), 1440, 900);
+    h.frames(4);
+    let path = out_dir().join("01_welcome_midnight.png");
+    h.save_png(&path).unwrap();
+    assert!(path.exists());
+    println!("wrote {}", path.display());
+}
+
+#[test]
+fn screenshot_editor_with_find_sidebar() {
+    let mut h = new_headless(Palette::midnight(), 1440, 900);
+    let ctx = h.ctx.clone();
+    h.app.open_path(&samples_dir().join("rust_demo.rs"));
+    h.app.execute(Cmd::OpenFolder(samples_dir()), &ctx);
+    h.app.open_find(true);
+    h.app.find.query = "config".to_string();
+    h.app.find.replacement = "settings".to_string();
+    h.app.find.cache_key = None;
+    {
+        let tab = h.app.active_tab_mut().unwrap();
+        let text = tab.doc.text();
+        let start = char_index_of(&text, "pub struct Config");
+        tab.doc.anchor = Some(start + 11);
+        tab.doc.cursor = start + 17;
+        tab.view.reveal_cursor();
+    }
+    // Dismiss the initial find focus so the caret/selection renders active.
+    h.app.find.focus = None;
+    h.frames(4);
+    let path = out_dir().join("02_editor_find_sidebar.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+}
+
+#[test]
+fn screenshot_editor_daylight_python() {
+    let mut h = new_headless(Palette::daylight(), 1440, 900);
+    h.app.open_path(&samples_dir().join("python_demo.py"));
+    {
+        let tab = h.app.active_tab_mut().unwrap();
+        let text = tab.doc.text();
+        let start = char_index_of(&text, "def run_tasks");
+        let end = char_index_of(&text, "    done: list[str] = []")
+            + "    done: list[str] = []".chars().count();
+        tab.doc.cursor = end;
+        tab.doc.anchor = Some(start);
+        tab.view.reveal_cursor();
+    }
+    h.frames(4);
+    let path = out_dir().join("03_editor_daylight_python.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+}
+
+#[test]
+fn screenshot_command_palette() {
+    let mut h = new_headless(Palette::midnight(), 1440, 900);
+    let ctx = h.ctx.clone();
+    h.app.open_path(&samples_dir().join("notes.md"));
+    h.frames(2);
+    h.app.execute(Cmd::CommandPalette, &ctx);
+    if let Some(p) = h.app.palette_ui.as_mut() {
+        p.query = "theme".to_string();
+    }
+    h.frames(14);
+    let path = out_dir().join("04_command_palette.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+}
+
+#[test]
+fn screenshot_settings_window() {
+    let mut h = new_headless(Palette::eighties(), 1440, 900);
+    let ctx = h.ctx.clone();
+    h.app.open_path(&samples_dir().join("data.json"));
+    h.frames(2);
+    h.app.execute(Cmd::OpenSettings, &ctx);
+    h.frames(14);
+    let path = out_dir().join("05_settings_eighties.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+}
+
+#[test]
+fn screenshot_word_wrap_whitespace() {
+    let mut h = new_headless(Palette::solarized_dark(), 1280, 800);
+    let ctx = h.ctx.clone();
+    let doc_path = out_dir().join("wrap_demo.txt");
+    std::fs::write(
+        &doc_path,
+        "Word wrap demo\n\
+         ==============\n\
+         This is a deliberately long line of text that should wrap across several rows inside the editor canvas when word wrap is enabled, so that the wrapped-row layout, selection painting and caret placement can all be verified in a single screenshot.\n\
+         \n\
+         \tIndented line with a tab character and trailing spaces   \n\
+         const answer = 42; // a little syntax at the bottom\n",
+    )
+    .unwrap();
+    h.app.open_path(&doc_path);
+    h.app.execute(Cmd::ToggleWordWrap, &ctx);
+    h.app.execute(Cmd::ToggleWhitespace, &ctx);
+    h.app.execute(Cmd::ToggleSidebar, &ctx);
+    h.frames(4);
+    let path = out_dir().join("06_wrap_whitespace_solarized.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+    let _ = std::fs::remove_file(&doc_path);
+}
+
+#[test]
+fn screenshot_confirm_dialog_and_shortcuts() {
+    let mut h = new_headless(Palette::midnight(), 1200, 800);
+    let ctx = h.ctx.clone();
+    h.app.open_path(&samples_dir().join("style.css"));
+    // Make the document dirty by typing into it.
+    if let Some(tab) = h.app.active_tab_mut() {
+        tab.doc
+            .insert_at_cursor("/* edited */\n", rseditor::core::document::EditKind::Other);
+    }
+    h.app.execute(Cmd::Quit, &ctx);
+    h.frames(12);
+    let path = out_dir().join("07_quit_confirm.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+    assert!(h.app.close_confirm.is_some());
+    // Cancel the dialog again.
+    h.app.close_confirm = None;
+    h.app.execute(Cmd::OpenShortcuts, &ctx);
+    h.frames(12);
+    let path2 = out_dir().join("08_shortcuts.png");
+    h.save_png(&path2).unwrap();
+    println!("wrote {}", path2.display());
+}
+
+#[test]
+fn headless_writes_non_trivial_pixels() {
+    let mut h = new_headless(Palette::midnight(), 640, 400);
+    h.frames(3);
+    let fb = h.framebuffer();
+    let mut distinct = std::collections::HashSet::new();
+    for px in fb.chunks_exact(4).step_by(17) {
+        distinct.insert([px[0], px[1], px[2]]);
+    }
+    assert!(
+        distinct.len() > 20,
+        "expected a rich UI, only {} colours",
+        distinct.len()
+    );
+    assert!(h.renderer.last_triangles > 0);
+}
+
+#[test]
+fn screenshot_hex_mode_and_find_in_files() {
+    // Hex mode on a binary sample (opened directly in hex mode).
+    let mut h = new_headless(Palette::midnight(), 1440, 900);
+    let _ctx = h.ctx.clone();
+    let bin = out_dir().join("hex_demo.bin");
+    let mut bytes: Vec<u8> = Vec::new();
+    bytes.extend_from_slice(b"RS Editor hex view demo\n");
+    for i in 0..48u8 {
+        bytes.push(i.wrapping_mul(7));
+    }
+    bytes.extend_from_slice(&[0xFF, 0xFE, 0x00, 0x7F, 0x80, 0x1B, 0x5B, 0x30, 0x6D]);
+    std::fs::write(&bin, &bytes).unwrap();
+    h.app.open_path(&bin);
+    if let Some(hex) = h.app.active_tab_mut().unwrap().hex.as_mut() {
+        hex.set_cursor(0x22);
+        hex.high_nibble = false;
+    }
+    h.frames(6);
+    let shot = out_dir().join("11_hex_mode.png");
+    h.save_png(&shot).unwrap();
+    println!("wrote {}", shot.display());
+    let _ = std::fs::remove_file(&bin);
+
+    // Find in Files dialog with results over the samples folder.
+    let mut h = new_headless(Palette::daylight(), 1440, 900);
+    let ctx = h.ctx.clone();
+    h.app.open_path(&samples_dir().join("rust_demo.rs"));
+    h.frames(2);
+    h.app.execute(Cmd::FindInFiles, &ctx);
+    h.frames(2);
+    h.app.find_files.query = "config".into();
+    h.app.find_files.folder = samples_dir().to_string_lossy().to_string();
+    h.app.execute(Cmd::RunFindFiles, &ctx);
+    for _ in 0..300 {
+        h.frames(1);
+        if !h.app.find_files.scanning {
+            break;
+        }
+    }
+    assert!(!h.app.find_files.results.is_empty());
+    // Unfocus the query field so the results list is clean in the screenshot.
+    h.app.find_files.focus_query = false;
+    h.app.focus_stop(&ctx);
+    h.frames(8);
+    let shot2 = out_dir().join("12_find_in_files.png");
+    h.save_png(&shot2).unwrap();
+    println!("wrote {}", shot2.display());
+}
+
+#[test]
+fn screenshot_bookmarks_and_titlebar_daylight() {
+    let mut h = new_headless(Palette::daylight(), 1440, 900);
+    let ctx = h.ctx.clone();
+    h.app.open_path(&samples_dir().join("python_demo.py"));
+    h.frames(2);
+    {
+        let tab = h.app.active_tab_mut().unwrap();
+        tab.bookmarks = vec![8, 20, 28];
+        let p = tab.doc.line_start(20);
+        tab.doc.move_cursor_to(p, false);
+        tab.view.reveal_cursor();
+    }
+    h.app.find.query = "task".into();
+    h.app.find.cache_key = None;
+    h.frames(4);
+    let shot = out_dir().join("13_bookmarks_daylight.png");
+    h.save_png(&shot).unwrap();
+    println!("wrote {}", shot.display());
+    let _ = ctx;
+}
+
+#[allow(dead_code)]
+fn _unused(_: &Path) {}

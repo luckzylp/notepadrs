@@ -1,0 +1,394 @@
+//! Rendering backends and the native window event loop.
+//!
+//! * [`software`] — a pure-CPU rasterizer for egui triangles (no GPU involved).
+//! * [`cpu`] — winit + softbuffer presentation of the software framebuffer.
+//! * [`gpu`] — winit + wgpu hardware accelerated presentation through `egui-wgpu`.
+//!
+//! Both backends share the exact same application UI (`EditorApp::ui`); only the final
+//! presentation step differs.
+
+pub mod cpu;
+pub mod gpu;
+pub mod software;
+
+use crate::app::EditorApp;
+use crate::core::settings::RendererKind;
+use egui::epaint::ClippedPrimitive;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowId};
+
+pub struct RunConfig {
+    pub window_size: (f32, f32),
+    /// When set, exit after rendering this many frames (used by `--smoke-test`).
+    pub smoke_frames: Option<usize>,
+    /// Draw rounded window corners.
+    pub rounded_corners: bool,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum Backend {
+    Cpu(cpu::CpuBackend),
+    Gpu(gpu::GpuBackend),
+}
+
+impl Backend {
+    fn resize(&mut self, size: winit::dpi::PhysicalSize<u32>) {
+        match self {
+            Backend::Cpu(b) => b.resize(size),
+            Backend::Gpu(b) => b.resize(size),
+        }
+    }
+}
+
+struct Runner {
+    ctx: egui::Context,
+    app: EditorApp,
+    mode: RendererKind,
+    egui_winit: Option<egui_winit::State>,
+    window: Option<Arc<Window>>,
+    backend: Option<Backend>,
+    repaint_at: Option<Instant>,
+    smoke_frames: Option<usize>,
+    frames_rendered: usize,
+    last_title: String,
+    occluded: bool,
+    last_window_logical: Option<(f32, f32)>,
+}
+
+impl Runner {
+    fn create_window(&mut self, event_loop: &ActiveEventLoop) -> Result<(), String> {
+        let [w, h] = self.app.settings.window_size;
+        let theme = if self.app.palette.dark {
+            winit::window::Theme::Dark
+        } else {
+            winit::window::Theme::Light
+        };
+        // The title bar is drawn by the application (frameless window). On GPU backends
+        // outside Windows the window surface is transparent so the rounded corners are
+        // composited by the desktop; Windows uses native DWM rounding instead, and the
+        // CPU (softbuffer) path stays opaque on every platform.
+        let rounded = self.app.settings.rounded_corners;
+        let transparent =
+            cfg!(not(target_os = "windows")) && matches!(self.mode, RendererKind::Gpu) && rounded;
+        let mut attrs = Window::default_attributes()
+            .with_title(self.app.window_title())
+            .with_inner_size(LogicalSize::new(w as f64, h as f64))
+            .with_min_inner_size(LogicalSize::new(720.0, 480.0))
+            .with_decorations(false)
+            .with_transparent(transparent)
+            .with_theme(Some(theme));
+        if let Some(icon) = make_icon(&self.app.palette) {
+            attrs = attrs.with_window_icon(Some(icon));
+        }
+        let window = Arc::new(
+            event_loop
+                .create_window(attrs)
+                .map_err(|e| format!("cannot create window: {e}"))?,
+        );
+        crate::core::window_chrome::apply_native_chrome(&window, rounded);
+        self.app.transparent_chrome = transparent;
+        let egui_winit = egui_winit::State::new(
+            self.ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            Some(theme),
+            None,
+        );
+
+        // Create the requested rendering backend (with graceful GPU → CPU fallback).
+        let (backend, actual_mode, info) = match self.mode {
+            RendererKind::Gpu => match gpu::GpuBackend::new(&self.ctx, &window) {
+                Ok(gpu) => {
+                    let info = gpu.info();
+                    (Backend::Gpu(gpu), RendererKind::Gpu, info)
+                }
+                Err(err) => {
+                    log::error!("GPU backend unavailable: {err}");
+                    let cpu = cpu::CpuBackend::new(&window)?;
+                    let info = cpu.info();
+                    self.app.toast(
+                        format!("GPU init failed ({err}) — falling back to CPU renderer"),
+                        crate::app::ToastKind::Warning,
+                    );
+                    (Backend::Cpu(cpu), RendererKind::Cpu, info)
+                }
+            },
+            RendererKind::Cpu => {
+                let cpu = cpu::CpuBackend::new(&window)?;
+                let info = cpu.info();
+                (Backend::Cpu(cpu), RendererKind::Cpu, info)
+            }
+        };
+        self.app.renderer = actual_mode;
+        self.app.renderer_info = info;
+        // A GPU init failure falls back to the opaque CPU presentation.
+        if !matches!(self.backend, Some(Backend::Gpu(_))) {
+            self.app.transparent_chrome = false;
+        }
+        self.last_title = self.app.window_title();
+        self.egui_winit = Some(egui_winit);
+        self.window = Some(window.clone());
+        self.backend = Some(backend);
+        window.request_redraw();
+        self.repaint_at = Some(Instant::now());
+        Ok(())
+    }
+
+    fn redraw(&mut self, event_loop: &ActiveEventLoop, window: &Arc<Window>) {
+        if self.occluded {
+            return;
+        }
+        let size = window.inner_size();
+        if size.width == 0 || size.height == 0 {
+            return;
+        }
+        let (Some(driver), Some(backend)) = (self.egui_winit.as_mut(), self.backend.as_mut())
+        else {
+            return;
+        };
+        let raw_input = driver.take_egui_input(window);
+        let ctx = self.ctx.clone();
+        let app = &mut self.app;
+        let mut full_output = ctx.run_ui(raw_input, |ui| app.ui(ui));
+
+        driver.handle_platform_output(window, full_output.platform_output.clone());
+        let ppp = full_output.pixels_per_point;
+        let primitives: Vec<ClippedPrimitive> =
+            ctx.tessellate(std::mem::take(&mut full_output.shapes), ppp);
+        // With a transparent window the corner pixels outside the rounded app shape
+        // must stay alpha = 0 so the desktop shows through.
+        let transparent = app.transparent_chrome;
+        let clear = if transparent {
+            egui::Color32::TRANSPARENT
+        } else {
+            app.palette.window_bg
+        };
+        let clear_f = [
+            clear.r() as f32 / 255.0,
+            clear.g() as f32 / 255.0,
+            clear.b() as f32 / 255.0,
+            if transparent { 0.0 } else { 1.0 },
+        ];
+
+        let result = match backend {
+            Backend::Cpu(b) => b.paint(&primitives, &mut full_output.textures_delta, ppp, clear),
+            Backend::Gpu(b) => b.paint(
+                window,
+                &primitives,
+                &mut full_output.textures_delta,
+                ppp,
+                clear_f,
+            ),
+        };
+        if let Err(err) = result {
+            log::error!("present failed: {err}");
+        }
+
+        let title = app.window_title();
+        if title != self.last_title {
+            window.set_title(&title);
+            self.last_title = title;
+        }
+
+        // Schedule the next repaint based on what the UI requested.
+        let delay = full_output
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.repaint_delay)
+            .unwrap_or(Duration::MAX);
+        if delay.is_zero() {
+            self.repaint_at = Some(Instant::now());
+            window.request_redraw();
+        } else if delay < Duration::from_secs(3600) {
+            self.repaint_at = Some(Instant::now() + delay);
+        } else {
+            self.repaint_at = None;
+        }
+
+        self.frames_rendered += 1;
+        if let Some(max) = self.smoke_frames {
+            if self.frames_rendered >= max {
+                println!(
+                    "smoke-test OK: rendered {} frames with {} ({})",
+                    self.frames_rendered,
+                    self.app.renderer.label(),
+                    self.app.renderer_info
+                );
+                event_loop.exit();
+                return;
+            }
+        }
+        if self.app.exit_requested {
+            event_loop.exit();
+        }
+    }
+}
+
+impl ApplicationHandler for Runner {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.window.is_some() {
+            return;
+        }
+        if let Err(err) = self.create_window(event_loop) {
+            eprintln!("rseditor: {err}");
+            event_loop.exit();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(window) = self.window.clone() else {
+            return;
+        };
+        match event {
+            WindowEvent::CloseRequested => {
+                if self.app.handle_close_request() {
+                    event_loop.exit();
+                } else {
+                    window.request_redraw();
+                }
+            }
+            WindowEvent::Resized(size) => {
+                if size.width > 0 && size.height > 0 {
+                    if let Some(b) = self.backend.as_mut() {
+                        b.resize(size);
+                    }
+                    let scale = window.scale_factor() as f32;
+                    self.last_window_logical =
+                        Some((size.width as f32 / scale, size.height as f32 / scale));
+                }
+                window.request_redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                self.redraw(event_loop, &window);
+            }
+            WindowEvent::Occluded(occluded) => {
+                self.occluded = occluded;
+                if !occluded {
+                    window.request_redraw();
+                }
+            }
+            other => {
+                if let Some(driver) = self.egui_winit.as_mut() {
+                    let response = driver.on_window_event(&window, &other);
+                    if response.repaint {
+                        window.request_redraw();
+                    }
+                }
+            }
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.app.exit_requested {
+            event_loop.exit();
+            return;
+        }
+        if self.window.is_none() {
+            return;
+        }
+        match self.repaint_at {
+            Some(deadline) if Instant::now() >= deadline => {
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                self.repaint_at = None;
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+            Some(deadline) => {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
+            }
+            None => {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
+        }
+    }
+}
+
+/// Run the native GUI event loop with the requested rendering backend.
+pub fn run(
+    ctx: egui::Context,
+    app: EditorApp,
+    mode: RendererKind,
+    config: RunConfig,
+) -> Result<(), String> {
+    let event_loop = EventLoop::new().map_err(|e| format!("cannot create event loop: {e}"))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut runner = Runner {
+        ctx,
+        app,
+        mode,
+        egui_winit: None,
+        window: None,
+        backend: None,
+        repaint_at: None,
+        smoke_frames: config.smoke_frames,
+        frames_rendered: 0,
+        last_title: String::new(),
+        occluded: false,
+        last_window_logical: Some(config.window_size),
+    };
+    let result = event_loop
+        .run_app(&mut runner)
+        .map_err(|e| format!("event loop error: {e}"));
+    // Persist window size and settings on exit.
+    if let Some((w, h)) = runner.last_window_logical {
+        if w >= 400.0 && h >= 300.0 {
+            runner.app.settings.window_size = [w, h];
+        }
+    }
+    runner.app.persist();
+    result
+}
+
+/// Procedurally generate a small rounded-square application icon.
+fn make_icon(palette: &crate::core::theme::Palette) -> Option<winit::window::Icon> {
+    const S: usize = 64;
+    let mut rgba = vec![0u8; S * S * 4];
+    let accent = palette.accent;
+    let fg = palette.accent_text;
+    let r = 14.0f32;
+    for y in 0..S {
+        for x in 0..S {
+            let fx = x as f32 + 0.5;
+            let fy = y as f32 + 0.5;
+            // Signed distance to a rounded square.
+            let dx = (fx - 32.0).abs() - (32.0 - r);
+            let dy = (fy - 32.0).abs() - (32.0 - r);
+            let d = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt() + dx.max(dy).min(0.0) - r;
+            let alpha = (0.5 - d).clamp(0.0, 1.0);
+            if alpha <= 0.0 {
+                continue;
+            }
+            let mut c = accent;
+            let in_page = (18.0..=39.0).contains(&fx) && (12.0..=50.0).contains(&fy);
+            let in_line = in_page
+                && ((22.0..=25.0).contains(&fy) && (22.0..=35.0).contains(&fx)
+                    || (30.0..=33.0).contains(&fy) && (22.0..=35.0).contains(&fx));
+            let in_plus_v = (44.0..=50.0).contains(&fx) && (34.0..=56.0).contains(&fy);
+            let in_plus_h = (38.0..=56.0).contains(&fx) && (42.0..=48.0).contains(&fy);
+            if (in_page && !in_line) || in_plus_v || in_plus_h {
+                c = fg;
+            }
+            let i = (y * S + x) * 4;
+            rgba[i] = c.r();
+            rgba[i + 1] = c.g();
+            rgba[i + 2] = c.b();
+            rgba[i + 3] = (alpha * 255.0).round() as u8;
+        }
+    }
+    winit::window::Icon::from_rgba(rgba, S as u32, S as u32).ok()
+}

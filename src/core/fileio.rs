@@ -1,0 +1,838 @@
+//! Streaming file I/O for documents of any size.
+//!
+//! Files are decoded and encoded incrementally in fixed-size chunks (never loading the
+//! whole file into a single `String` / `Vec<u8>`), so memory usage stays proportional to
+//! the rope plus a few chunk buffers even for multi-hundred-megabyte files.
+//!
+//! Supported encodings: UTF-8, UTF-8 with BOM, UTF-8 (lossy fallback for invalid bytes),
+//! UTF-16 LE and UTF-16 BE. Line endings (LF, CRLF, CR) are detected while decoding and
+//! normalized to LF in memory; saving converts back to the document's EOL style.
+
+use crate::core::document::{Encoding, Eol};
+use ropey::Rope;
+use std::fs::File;
+use std::io::{BufReader, BufWriter, Read, Write};
+use std::path::Path;
+
+/// Chunk size used for streaming reads and writes.
+pub const IO_CHUNK: usize = 64 * 1024;
+/// Files larger than this many characters are treated as "large files": syntax
+/// highlighting and word wrap are disabled to keep the UI responsive.
+pub const LARGE_FILE_CHARS: usize = 2_000_000;
+/// Number of decoded bytes inspected for NUL bytes when rejecting binaries.
+const BINARY_PROBE_LIMIT: usize = 8192;
+
+#[derive(Debug)]
+pub struct LoadedFile {
+    pub rope: Rope,
+    pub eol: Eol,
+    pub encoding: Encoding,
+    /// Size of the file on disk in bytes.
+    pub disk_bytes: u64,
+}
+
+/// Human readable byte size ("1.2 MB").
+pub fn human_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else if v >= 100.0 {
+        format!("{v:.0} {}", UNITS[unit])
+    } else {
+        format!("{v:.1} {}", UNITS[unit])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental decoders
+// ---------------------------------------------------------------------------
+
+/// Incrementally decodes UTF-8 bytes from arbitrary chunk boundaries. Invalid sequences
+/// are replaced with U+FFFD (lossy) and flagged via `had_error`.
+#[derive(Default)]
+pub struct Utf8Chunker {
+    carry: Vec<u8>,
+    pub had_error: bool,
+}
+
+impl Utf8Chunker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, chunk: &[u8], out: &mut String) {
+        if chunk.is_empty() {
+            return;
+        }
+        if self.carry.is_empty() {
+            decode_utf8_piece(chunk, out, &mut self.carry, &mut self.had_error);
+        } else {
+            let mut combined = std::mem::take(&mut self.carry);
+            combined.extend_from_slice(chunk);
+            decode_utf8_piece(&combined, out, &mut self.carry, &mut self.had_error);
+        }
+    }
+
+    /// Flush any trailing incomplete sequence as a replacement character.
+    pub fn finish(&mut self, out: &mut String) {
+        if !self.carry.is_empty() {
+            self.carry.clear();
+            self.had_error = true;
+            out.push('\u{FFFD}');
+        }
+    }
+}
+
+fn decode_utf8_piece(
+    mut bytes: &[u8],
+    out: &mut String,
+    carry: &mut Vec<u8>,
+    had_error: &mut bool,
+) {
+    loop {
+        if bytes.is_empty() {
+            return;
+        }
+        match std::str::from_utf8(bytes) {
+            Ok(s) => {
+                out.push_str(s);
+                return;
+            }
+            Err(err) => {
+                let valid = err.valid_up_to();
+                if valid > 0 {
+                    // SAFETY: `valid_up_to` guarantees this prefix is valid UTF-8.
+                    let s = unsafe { std::str::from_utf8_unchecked(&bytes[..valid]) };
+                    out.push_str(s);
+                }
+                match err.error_len() {
+                    Some(bad) => {
+                        out.push('\u{FFFD}');
+                        *had_error = true;
+                        bytes = &bytes[valid + bad..];
+                    }
+                    None => {
+                        // Incomplete code point at the end: carry it to the next chunk.
+                        carry.extend_from_slice(&bytes[valid..]);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Incrementally decodes UTF-16 (LE or BE) bytes across arbitrary chunk boundaries.
+pub struct Utf16Chunker {
+    little_endian: bool,
+    pending_byte: Option<u8>,
+    pending_unit: Option<u16>,
+    pub had_error: bool,
+}
+
+impl Utf16Chunker {
+    pub fn new(little_endian: bool) -> Self {
+        Self {
+            little_endian,
+            pending_byte: None,
+            pending_unit: None,
+            had_error: false,
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8], out: &mut String) {
+        let mut i = 0usize;
+        let mut units: Vec<u16> = Vec::with_capacity(chunk.len() / 2 + 2);
+        if let Some(b) = self.pending_byte.take() {
+            if chunk.is_empty() {
+                self.pending_byte = Some(b);
+                return;
+            }
+            units.push(decode_unit(b, chunk[0], self.little_endian));
+            i = 1;
+        }
+        while i + 1 < chunk.len() {
+            units.push(decode_unit(chunk[i], chunk[i + 1], self.little_endian));
+            i += 2;
+        }
+        if i < chunk.len() {
+            self.pending_byte = Some(chunk[i]);
+        }
+        if let Some(high) = self.pending_unit.take() {
+            if !units.is_empty() {
+                // Pair the carried high surrogate with the first new unit.
+                let mut combined = Vec::with_capacity(units.len() + 1);
+                combined.push(high);
+                combined.extend_from_slice(&units);
+                units = combined;
+            } else {
+                self.pending_unit = Some(high);
+                return;
+            }
+        }
+        if let Some(&last) = units.last() {
+            if (0xD800..=0xDBFF).contains(&last) {
+                self.pending_unit = Some(last);
+                units.pop();
+            }
+        }
+        for item in char::decode_utf16(units) {
+            match item {
+                Ok(ch) => out.push(ch),
+                Err(_) => {
+                    out.push('\u{FFFD}');
+                    self.had_error = true;
+                }
+            }
+        }
+    }
+
+    pub fn finish(&mut self, out: &mut String) {
+        if self.pending_unit.take().is_some() || self.pending_byte.take().is_some() {
+            self.had_error = true;
+            out.push('\u{FFFD}');
+        }
+    }
+}
+
+#[inline]
+fn decode_unit(first: u8, second: u8, little_endian: bool) -> u16 {
+    if little_endian {
+        u16::from_le_bytes([first, second])
+    } else {
+        u16::from_be_bytes([first, second])
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Line ending scanning + normalization
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct EolScanner {
+    pending_cr: bool,
+    crlf: usize,
+    lf: usize,
+    cr: usize,
+}
+
+impl EolScanner {
+    /// Append `text` to `out` with CRLF / CR normalized to LF, counting line endings.
+    fn feed(&mut self, text: &str, out: &mut String) {
+        out.reserve(text.len());
+        for ch in text.chars() {
+            if self.pending_cr {
+                self.pending_cr = false;
+                if ch == '\n' {
+                    self.crlf += 1;
+                    out.push('\n');
+                    continue;
+                }
+                self.cr += 1;
+                out.push('\n');
+            }
+            match ch {
+                '\r' => self.pending_cr = true,
+                '\n' => {
+                    self.lf += 1;
+                    out.push('\n');
+                }
+                other => out.push(other),
+            }
+        }
+    }
+
+    fn finish(&mut self, out: &mut String) {
+        if self.pending_cr {
+            self.pending_cr = false;
+            self.cr += 1;
+            out.push('\n');
+        }
+    }
+
+    fn eol(&self) -> Eol {
+        if self.crlf >= self.lf && self.crlf >= self.cr && self.crlf > 0 {
+            Eol::Crlf
+        } else if self.cr > self.lf && self.cr > 0 {
+            Eol::Cr
+        } else {
+            Eol::Lf
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming load
+// ---------------------------------------------------------------------------
+
+fn ingest(
+    raw: &str,
+    scanner: &mut EolScanner,
+    probe_left: &mut usize,
+    rope: &mut Rope,
+    normalized: &mut String,
+) -> Result<(), String> {
+    if raw.is_empty() {
+        return Ok(());
+    }
+    if *probe_left > 0 {
+        for ch in raw.chars() {
+            if *probe_left == 0 {
+                break;
+            }
+            if ch == '\0' {
+                return Err("Binary file detected (contains NUL bytes)".into());
+            }
+            *probe_left -= 1;
+        }
+    }
+    normalized.clear();
+    scanner.feed(raw, normalized);
+    if !normalized.is_empty() {
+        rope.insert(rope.len_chars(), normalized);
+    }
+    Ok(())
+}
+
+fn read_chunk(reader: &mut impl Read, buf: &mut [u8], path: &Path) -> Result<usize, String> {
+    loop {
+        match reader.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(format!("Cannot read {}: {e}", path.display())),
+        }
+    }
+}
+
+/// Load a text file using streaming decoding. Memory usage is O(rope + chunk buffers).
+pub fn load_file(path: &Path) -> Result<LoadedFile, String> {
+    let file = File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let disk_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = BufReader::with_capacity(IO_CHUNK, file);
+
+    // Peek the first bytes to detect a BOM.
+    let mut head = [0u8; 4];
+    let mut filled = 0usize;
+    while filled < head.len() {
+        let n = read_chunk(&mut reader, &mut head[filled..], path)?;
+        if n == 0 {
+            break;
+        }
+        filled += n;
+    }
+    let head = &head[..filled];
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Utf8 { strict: bool, bom: bool },
+        Utf16 { little: bool },
+    }
+    let (mode, skip) = if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (
+            Mode::Utf8 {
+                strict: true,
+                bom: true,
+            },
+            3,
+        )
+    } else if head.starts_with(&[0xFF, 0xFE]) {
+        (Mode::Utf16 { little: true }, 2)
+    } else if head.starts_with(&[0xFE, 0xFF]) {
+        (Mode::Utf16 { little: false }, 2)
+    } else {
+        (
+            Mode::Utf8 {
+                strict: false,
+                bom: false,
+            },
+            0,
+        )
+    };
+
+    let mut stream = std::io::Cursor::new(head[skip..].to_vec()).chain(reader);
+    let mut buf = vec![0u8; IO_CHUNK];
+    let mut rope = Rope::new();
+    let mut scanner = EolScanner::default();
+    let mut probe_left = BINARY_PROBE_LIMIT;
+    let mut raw = String::new();
+    let mut normalized = String::new();
+
+    let had_error = match mode {
+        Mode::Utf8 { strict: _, bom: _ } => {
+            let mut decoder = Utf8Chunker::new();
+            loop {
+                let n = read_chunk(&mut stream, &mut buf, path)?;
+                if n == 0 {
+                    break;
+                }
+                raw.clear();
+                decoder.push(&buf[..n], &mut raw);
+                ingest(
+                    &raw,
+                    &mut scanner,
+                    &mut probe_left,
+                    &mut rope,
+                    &mut normalized,
+                )?;
+            }
+            raw.clear();
+            decoder.finish(&mut raw);
+            ingest(
+                &raw,
+                &mut scanner,
+                &mut probe_left,
+                &mut rope,
+                &mut normalized,
+            )?;
+            decoder.had_error
+        }
+        Mode::Utf16 { little } => {
+            let mut decoder = Utf16Chunker::new(little);
+            loop {
+                let n = read_chunk(&mut stream, &mut buf, path)?;
+                if n == 0 {
+                    break;
+                }
+                raw.clear();
+                decoder.push(&buf[..n], &mut raw);
+                ingest(
+                    &raw,
+                    &mut scanner,
+                    &mut probe_left,
+                    &mut rope,
+                    &mut normalized,
+                )?;
+            }
+            raw.clear();
+            decoder.finish(&mut raw);
+            ingest(
+                &raw,
+                &mut scanner,
+                &mut probe_left,
+                &mut rope,
+                &mut normalized,
+            )?;
+            decoder.had_error
+        }
+    };
+
+    // Flush a trailing CR that sat at the very end of the file.
+    normalized.clear();
+    scanner.finish(&mut normalized);
+    if !normalized.is_empty() {
+        rope.insert(rope.len_chars(), &normalized);
+    }
+
+    let encoding = match mode {
+        Mode::Utf8 {
+            strict: true,
+            bom: true,
+        } => {
+            if had_error {
+                return Err("File has a UTF-8 BOM but contains invalid UTF-8".into());
+            }
+            Encoding::Utf8Bom
+        }
+        Mode::Utf8 { .. } => {
+            if had_error {
+                Encoding::Utf8Lossy
+            } else {
+                Encoding::Utf8
+            }
+        }
+        Mode::Utf16 { little: true } => Encoding::Utf16Le,
+        Mode::Utf16 { little: false } => Encoding::Utf16Be,
+    };
+
+    Ok(LoadedFile {
+        rope,
+        eol: scanner.eol(),
+        encoding,
+        disk_bytes,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// In-memory decode / encode helpers (hex mode, find in files)
+// ---------------------------------------------------------------------------
+
+/// Decode a complete byte buffer with the same encoding rules as [`load_file`], but
+/// leniently: binary data is never rejected and invalid bytes become U+FFFD
+/// (`Encoding::Utf8Lossy`). Used by hex mode to turn raw bytes back into text.
+pub fn decode_bytes(bytes: &[u8]) -> (Rope, Eol, Encoding) {
+    let (utf16, little, skip, mut encoding) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        (false, false, 3, Encoding::Utf8Bom)
+    } else if bytes.starts_with(&[0xFF, 0xFE]) {
+        (true, true, 2, Encoding::Utf16Le)
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        (true, false, 2, Encoding::Utf16Be)
+    } else {
+        (false, false, 0, Encoding::Utf8)
+    };
+    let body = &bytes[skip.min(bytes.len())..];
+    let mut rope = Rope::new();
+    let mut scanner = EolScanner::default();
+    let mut raw = String::new();
+    let mut normalized = String::new();
+
+    let had_error = if utf16 {
+        let mut decoder = Utf16Chunker::new(little);
+        for chunk in body.chunks(IO_CHUNK) {
+            raw.clear();
+            decoder.push(chunk, &mut raw);
+            normalized.clear();
+            scanner.feed(&raw, &mut normalized);
+            if !normalized.is_empty() {
+                rope.insert(rope.len_chars(), &normalized);
+            }
+        }
+        raw.clear();
+        decoder.finish(&mut raw);
+        normalized.clear();
+        scanner.feed(&raw, &mut normalized);
+        if !normalized.is_empty() {
+            rope.insert(rope.len_chars(), &normalized);
+        }
+        decoder.had_error
+    } else {
+        let mut decoder = Utf8Chunker::new();
+        for chunk in body.chunks(IO_CHUNK) {
+            raw.clear();
+            decoder.push(chunk, &mut raw);
+            normalized.clear();
+            scanner.feed(&raw, &mut normalized);
+            if !normalized.is_empty() {
+                rope.insert(rope.len_chars(), &normalized);
+            }
+        }
+        raw.clear();
+        decoder.finish(&mut raw);
+        normalized.clear();
+        scanner.feed(&raw, &mut normalized);
+        if !normalized.is_empty() {
+            rope.insert(rope.len_chars(), &normalized);
+        }
+        decoder.had_error
+    };
+    normalized.clear();
+    scanner.finish(&mut normalized);
+    if !normalized.is_empty() {
+        rope.insert(rope.len_chars(), &normalized);
+    }
+    if encoding == Encoding::Utf8 && had_error {
+        encoding = Encoding::Utf8Lossy;
+    }
+    (rope, scanner.eol(), encoding)
+}
+
+/// Encode a rope into a byte vector using the document's EOL and encoding.
+/// Fails when the result would exceed `max_bytes` (checked before allocating and after).
+pub fn encode_rope(
+    rope: &Rope,
+    eol: Eol,
+    encoding: Encoding,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    // UTF-8 is the densest supported encoding for ASCII text and a safe lower bound.
+    if rope.len_bytes() > max_bytes {
+        return Err(format!(
+            "Document is too large for this operation (limit {})",
+            human_bytes(max_bytes as u64)
+        ));
+    }
+    let mut out: Vec<u8> = Vec::with_capacity((rope.len_bytes() + 16).min(max_bytes + 16));
+    write_stream(&mut out, rope, eol, encoding).map_err(|e| format!("Encode failed: {e}"))?;
+    if out.len() > max_bytes {
+        return Err(format!(
+            "Encoded size exceeds the limit of {}",
+            human_bytes(max_bytes as u64)
+        ));
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// Streaming save
+// ---------------------------------------------------------------------------
+
+/// Write a rope to disk using streaming encoding. No full-file temporary buffer is made.
+pub fn write_file(path: &Path, rope: &Rope, eol: Eol, encoding: Encoding) -> Result<(), String> {
+    let file = File::create(path).map_err(|e| format!("Cannot write {}: {e}", path.display()))?;
+    let mut writer = BufWriter::with_capacity(IO_CHUNK, file);
+    let res = write_stream(&mut writer, rope, eol, encoding).and_then(|()| writer.flush());
+    res.map_err(|e| format!("Cannot write {}: {e}", path.display()))
+}
+
+fn write_stream<W: Write>(
+    w: &mut W,
+    rope: &Rope,
+    eol: Eol,
+    encoding: Encoding,
+) -> std::io::Result<()> {
+    match encoding {
+        Encoding::Utf8Bom => w.write_all(&[0xEF, 0xBB, 0xBF])?,
+        Encoding::Utf16Le => w.write_all(&[0xFF, 0xFE])?,
+        Encoding::Utf16Be => w.write_all(&[0xFE, 0xFF])?,
+        Encoding::Utf8 | Encoding::Utf8Lossy => {}
+    }
+    let sep = eol.as_str();
+    let utf16 = matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+    let little = encoding == Encoding::Utf16Le;
+    let mut scratch: Vec<u8> = Vec::with_capacity(IO_CHUNK * 2);
+    let mut buf: Vec<u8> = Vec::with_capacity(IO_CHUNK * 2 + 8);
+
+    for chunk in rope.chunks() {
+        buf.clear();
+        if eol == Eol::Lf {
+            buf.extend_from_slice(chunk.as_bytes());
+        } else {
+            for piece in chunk.split_inclusive('\n') {
+                if let Some(stripped) = piece.strip_suffix('\n') {
+                    buf.extend_from_slice(stripped.as_bytes());
+                    buf.extend_from_slice(sep.as_bytes());
+                } else {
+                    buf.extend_from_slice(piece.as_bytes());
+                }
+            }
+        }
+        if utf16 {
+            scratch.clear();
+            scratch.reserve(buf.len() * 2);
+            for u in String::from_utf8_lossy(&buf).encode_utf16() {
+                if little {
+                    scratch.extend_from_slice(&u.to_le_bytes());
+                } else {
+                    scratch.extend_from_slice(&u.to_be_bytes());
+                }
+            }
+            w.write_all(&scratch)?;
+        } else {
+            w.write_all(&buf)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("rseditor_fileio_tests");
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(name)
+    }
+
+    #[test]
+    fn utf8_chunker_handles_arbitrary_splits() {
+        let text = "héllo 世界 🦀 naïve — end";
+        let bytes = text.as_bytes();
+        for split in 0..=bytes.len() {
+            let mut dec = Utf8Chunker::new();
+            let mut out = String::new();
+            dec.push(&bytes[..split], &mut out);
+            dec.push(&bytes[split..], &mut out);
+            dec.finish(&mut out);
+            assert_eq!(out, text, "split at {split}");
+            assert!(!dec.had_error);
+        }
+        // Byte-by-byte feeding.
+        let mut dec = Utf8Chunker::new();
+        let mut out = String::new();
+        for b in bytes {
+            dec.push(std::slice::from_ref(b), &mut out);
+        }
+        dec.finish(&mut out);
+        assert_eq!(out, text);
+        assert!(!dec.had_error);
+    }
+
+    #[test]
+    fn utf8_chunker_is_lossy_for_invalid_bytes() {
+        let mut dec = Utf8Chunker::new();
+        let mut out = String::new();
+        dec.push(b"a\xFFb\xE2\x82", &mut out); // invalid byte + truncated euro sign
+        dec.finish(&mut out);
+        assert_eq!(out, "a\u{FFFD}b\u{FFFD}");
+        assert!(dec.had_error);
+    }
+
+    #[test]
+    fn utf16_chunker_handles_surrogate_pairs_across_chunks() {
+        let text = "Hi 𠀀 世界 😀!";
+        for little in [true, false] {
+            let mut bytes = Vec::new();
+            for u in text.encode_utf16() {
+                if little {
+                    bytes.extend_from_slice(&u.to_le_bytes());
+                } else {
+                    bytes.extend_from_slice(&u.to_be_bytes());
+                }
+            }
+            // Feed one byte at a time: surrogate pairs and code units get split.
+            let mut dec = Utf16Chunker::new(little);
+            let mut out = String::new();
+            for b in &bytes {
+                dec.push(std::slice::from_ref(b), &mut out);
+            }
+            dec.finish(&mut out);
+            assert_eq!(out, text);
+            assert!(!dec.had_error);
+        }
+    }
+
+    #[test]
+    fn eol_scanner_handles_crlf_across_chunks() {
+        let mut sc = EolScanner::default();
+        let mut out = String::new();
+        sc.feed("a\r", &mut out);
+        sc.feed("\nb\rc\r\n", &mut out);
+        sc.finish(&mut out);
+        assert_eq!(out, "a\nb\nc\n");
+        assert_eq!(sc.eol(), Eol::Crlf);
+        assert_eq!((sc.crlf, sc.lf, sc.cr), (2, 0, 1));
+    }
+
+    #[test]
+    fn eol_scanner_detects_lone_cr() {
+        let mut sc = EolScanner::default();
+        let mut out = String::new();
+        sc.feed("a\rb\rc", &mut out);
+        sc.finish(&mut out);
+        assert_eq!(out, "a\nb\nc");
+        assert_eq!(sc.eol(), Eol::Cr);
+    }
+
+    #[test]
+    fn streaming_load_handles_chunk_boundary_cases() {
+        // Build a file slightly larger than IO_CHUNK where a multibyte char and a CRLF
+        // straddle the 64 KiB boundary.
+        let mut content = String::new();
+        while content.len() < IO_CHUNK - 2 {
+            content.push('x');
+        }
+        content.push('世'); // starts at IO_CHUNK-2: splits across the first chunk boundary
+        content.push_str("\r\nnext line\r\n");
+        let path = temp_path("boundary_utf8.txt");
+        std::fs::write(&path, content.as_bytes()).unwrap();
+        let loaded = load_file(&path).unwrap();
+        let expected = format!("{}世\nnext line\n", "x".repeat(IO_CHUNK - 2));
+        assert_eq!(loaded.rope.to_string(), expected);
+        assert_eq!(loaded.eol, Eol::Crlf);
+        assert_eq!(loaded.encoding, Encoding::Utf8);
+        assert_eq!(loaded.disk_bytes, content.len() as u64);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn streaming_save_and_load_roundtrip_all_encodings() {
+        let base = "line one\nline two\nemoji 😀 中文\n";
+        for (enc, eol) in [
+            (Encoding::Utf8, Eol::Lf),
+            (Encoding::Utf8Bom, Eol::Crlf),
+            (Encoding::Utf16Le, Eol::Crlf),
+            (Encoding::Utf16Be, Eol::Cr),
+        ] {
+            let mut rope = Rope::new();
+            for _ in 0..2000 {
+                rope.insert(rope.len_chars(), base);
+            }
+            let path = temp_path(&format!(
+                "rt_{}_{:?}.txt",
+                enc.label().replace(' ', "_"),
+                eol
+            ));
+            write_file(&path, &rope, eol, enc).unwrap();
+            let loaded = load_file(&path).unwrap();
+            assert_eq!(loaded.rope.len_chars(), rope.len_chars(), "{enc:?} {eol:?}");
+            assert_eq!(loaded.rope.to_string(), rope.to_string(), "{enc:?} {eol:?}");
+            let expected_eol = eol;
+            assert_eq!(loaded.eol, expected_eol, "{enc:?}");
+            let expected_enc = if enc == Encoding::Utf16Le {
+                Encoding::Utf16Le
+            } else if enc == Encoding::Utf16Be {
+                Encoding::Utf16Be
+            } else if enc == Encoding::Utf8Bom {
+                Encoding::Utf8Bom
+            } else {
+                Encoding::Utf8
+            };
+            assert_eq!(loaded.encoding, expected_enc, "{enc:?}");
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn crlf_save_does_not_split_across_rope_chunks() {
+        // Rope chunks are ~1 KiB, so newlines frequently fall at the end of a chunk.
+        let mut rope = Rope::new();
+        for i in 0..5000 {
+            rope.insert(rope.len_chars(), &format!("line number {i}\n"));
+        }
+        let path = temp_path("crlf_chunks.txt");
+        write_file(&path, &rope, Eol::Crlf, Encoding::Utf8).unwrap();
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(raw.ends_with("line number 4999\r\n"));
+        let lf = raw.matches('\n').count();
+        let crlf = raw.matches("\r\n").count();
+        assert_eq!(lf, 5000);
+        assert_eq!(crlf, 5000);
+        let loaded = load_file(&path).unwrap();
+        assert_eq!(loaded.rope.len_lines(), 5001);
+        assert_eq!(loaded.eol, Eol::Crlf);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn binary_and_bad_bom_are_rejected() {
+        let p = temp_path("binary.bin");
+        std::fs::write(&p, [0x41, 0x00, 0x42, 0x00]).unwrap();
+        assert!(load_file(&p).is_err());
+        let _ = std::fs::remove_file(&p);
+
+        let p2 = temp_path("bad_bom.txt");
+        std::fs::write(&p2, [0xEF, 0xBB, 0xBF, 0xFF, 0xFE]).unwrap();
+        let err = load_file(&p2).unwrap_err();
+        assert!(err.contains("BOM"), "{err}");
+        let _ = std::fs::remove_file(&p2);
+    }
+
+    #[test]
+    fn lossy_utf8_is_flagged() {
+        let p = temp_path("lossy.txt");
+        std::fs::write(&p, b"ok \xC3\x28 end").unwrap();
+        let loaded = load_file(&p).unwrap();
+        assert_eq!(loaded.encoding, Encoding::Utf8Lossy);
+        assert_eq!(loaded.rope.to_string(), "ok \u{FFFD}( end");
+        let _ = std::fs::remove_file(&p);
+    }
+
+    #[test]
+    fn human_bytes_formatting() {
+        assert_eq!(human_bytes(512), "512 B");
+        assert_eq!(human_bytes(2048), "2.0 KB");
+        assert_eq!(human_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert!(human_bytes(3 * 1024 * 1024 * 1024).ends_with("GB"));
+    }
+
+    #[test]
+    fn eof_only_cr_is_normalized() {
+        let p = temp_path("eof_cr.txt");
+        std::fs::write(&p, b"a\r").unwrap();
+        let loaded = load_file(&p).unwrap();
+        assert_eq!(loaded.rope.to_string(), "a\n");
+        assert_eq!(loaded.eol, Eol::Cr);
+        let _ = std::fs::remove_file(&p);
+        // tiny reader sanity
+        let mut c = Cursor::new(b"x".to_vec());
+        let mut b = [0u8; 1];
+        assert_eq!(c.read(&mut b).unwrap(), 1);
+    }
+}
