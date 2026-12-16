@@ -19,6 +19,8 @@ pub enum Icon {
     Wrap,
     Minimap,
     Whitespace,
+    Preview,
+    List,
     Palette,
     Theme,
     Settings,
@@ -157,6 +159,27 @@ pub fn draw_icon(painter: &egui::Painter, center: Pos2, size: f32, icon: Icon, c
                 FontId::new(15.0 * s, FontFamily::Monospace),
                 color,
             );
+        }
+        Icon::List => {
+            // Bulleted list (all matches).
+            for dy in [-4.6f32, 0.0, 4.6] {
+                painter.circle_filled(p(-5.6, dy), 1.1 * s, color);
+                painter.line_segment([p(-2.6, dy), p(7.4, dy)], thin);
+            }
+        }
+        Icon::Preview => {
+            // Eye: two curved lids around a pupil (Markdown preview).
+            for flip in [1.0f32, -1.0] {
+                let mut pts = Vec::new();
+                for i in 0..=8 {
+                    let t = i as f32 / 8.0;
+                    let x = -7.5 + 15.0 * t;
+                    let y = flip * 5.2 * (std::f32::consts::PI * t).sin();
+                    pts.push(p(x, y));
+                }
+                painter.add(Shape::line(pts, stroke));
+            }
+            painter.circle_filled(center, 2.6 * s, color);
         }
         Icon::Palette => {
             // 2x2 command grid.

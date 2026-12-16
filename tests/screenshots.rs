@@ -301,3 +301,49 @@ fn screenshot_print_preview_and_folds() {
 
 #[allow(dead_code)]
 fn _unused(_: &Path) {}
+
+#[test]
+fn screenshot_markdown_preview() {
+    let mut h = new_headless(Palette::daylight(), 1440, 900);
+    h.open_path(&samples_dir().join("notes.md"));
+    h.frames(2);
+    h.press_key(Key::V, Modifiers::COMMAND | Modifiers::SHIFT, None);
+    h.frames(10);
+    let path = out_dir().join("16_markdown_preview.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+}
+
+#[test]
+fn screenshot_search_results_window() {
+    let mut h = new_headless(Palette::midnight(), 1440, 900);
+    h.open_path(&samples_dir().join("rust_demo.rs"));
+    h.frames(2);
+    set_find(&h, "fn ", "", SearchOptions::default());
+    h.frames(2);
+    h.local.find_results_open = true;
+    h.frames(10);
+    let path = out_dir().join("17_search_results.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+}
+
+#[test]
+fn screenshot_traffic_light_window_buttons() {
+    use rseditor::core::window_chrome::{ButtonLayout, WindowButtonStyle};
+    for (palette, name) in [
+        (Palette::midnight(), "18_traffic_lights_midnight.png"),
+        (Palette::daylight(), "19_traffic_lights_daylight.png"),
+    ] {
+        let mut h = new_headless(palette, 1100, 600);
+        h.local.button_style = WindowButtonStyle::TrafficLights;
+        h.local.chrome = ButtonLayout::parse("close,minimize,maximize:");
+        let key = h.state().settings.button_layout.clone();
+        h.local.chrome_key = key;
+        h.open_path(&samples_dir().join("notes.md"));
+        h.frames(10);
+        let path = out_dir().join(name);
+        h.save_png(&path).unwrap();
+        println!("wrote {}", path.display());
+    }
+}

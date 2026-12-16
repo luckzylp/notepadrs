@@ -31,6 +31,80 @@ impl WindowButton {
     }
 }
 
+/// Visual style of the window control buttons.
+///
+/// * `Standard` — rectangular title-bar buttons with a line glyph (Windows / KDE / XFCE).
+/// * `TrafficLights` — three coloured circles (red close, yellow minimize, green
+///   maximize/restore) used automatically on GNOME sessions, matching the macOS-style
+///   "traffic light" controls GNOME users expect from the system's rounded header bars.
+///
+/// Placement is still controlled by [`ButtonLayout`] (so GNOME's left/right button
+/// setting keeps working); `RSEDITOR_BUTTON_STYLE=traffic|standard` overrides detection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowButtonStyle {
+    Standard,
+    TrafficLights,
+}
+
+impl Default for WindowButtonStyle {
+    fn default() -> Self {
+        Self::current()
+    }
+}
+
+impl WindowButtonStyle {
+    /// Width of one button slot in the title bar.
+    pub fn slot_width(self) -> f32 {
+        match self {
+            WindowButtonStyle::Standard => 46.0,
+            WindowButtonStyle::TrafficLights => 26.0,
+        }
+    }
+
+    /// Pure precedence helper: explicit environment override, else traffic lights when
+    /// running on GNOME, else the standard rectangle style.
+    pub fn resolve(env_override: Option<&str>, gnome: bool) -> Self {
+        if let Some(v) = env_override {
+            let v = v.trim().to_ascii_lowercase();
+            if matches!(
+                v.as_str(),
+                "traffic" | "traffic-lights" | "traffic_lights" | "mac"
+            ) {
+                return WindowButtonStyle::TrafficLights;
+            }
+            if matches!(v.as_str(), "standard" | "default" | "windows") {
+                return WindowButtonStyle::Standard;
+            }
+        }
+        if gnome {
+            WindowButtonStyle::TrafficLights
+        } else {
+            WindowButtonStyle::Standard
+        }
+    }
+
+    /// Resolve the style for this process (honours `RSEDITOR_BUTTON_STYLE`).
+    pub fn current() -> Self {
+        Self::resolve(
+            std::env::var("RSEDITOR_BUTTON_STYLE").ok().as_deref(),
+            on_gnome_session(),
+        )
+    }
+}
+
+/// True when the session is GNOME (or a GNOME-derived shell such as Ubuntu, Pop!,
+/// Budgie or Pantheon) whose window controls use the traffic-light style here.
+pub fn on_gnome_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        on_gnome()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
 /// Which window buttons sit on the left and right side of the title bar, in order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ButtonLayout {
@@ -370,6 +444,23 @@ mod tests {
         // Both auto → None (detect).
         assert!(ButtonLayout::choose("auto", Some("")).is_none());
         assert!(ButtonLayout::choose("  ", None).is_none());
+    }
+
+    #[test]
+    fn button_style_prefers_env_override_then_gnome() {
+        use WindowButtonStyle::*;
+        assert_eq!(WindowButtonStyle::resolve(None, true), TrafficLights);
+        assert_eq!(WindowButtonStyle::resolve(None, false), Standard);
+        assert_eq!(WindowButtonStyle::resolve(Some("standard"), true), Standard);
+        assert_eq!(
+            WindowButtonStyle::resolve(Some("traffic"), false),
+            TrafficLights
+        );
+        assert_eq!(
+            WindowButtonStyle::resolve(Some("bogus"), true),
+            TrafficLights
+        );
+        assert!(TrafficLights.slot_width() < Standard.slot_width());
     }
 
     #[test]

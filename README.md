@@ -29,13 +29,14 @@ CPU in *Settings → Rendering* (restart applies the change) or `--renderer auto
 | **Print** | Paginated print preview window (line numbers, header, wrapped long lines, multi-page) and OS printing (`notepad /p` on Windows, `lp`/`lpr` on Linux/macOS) |
 | **Hex mode** | Byte-level hex editor with offset/hex/ASCII panes, nibble editing, keyboard navigation; `Ctrl+S` writes raw bytes and re-syncs the text model; binary files open directly in hex mode (16 MiB cap) |
 | **Bookmarks** | `Ctrl+F2` toggle, `F2`/`Shift+F2` next/previous (wrap-around), clear all, accent ribbon markers in the gutter |
-| **Search** | Find/replace bar with `Aa`, `W`, `.*` toggles, capture-group replacement (`$1`, `${name}`), live counter, wrap-around navigation (`Enter`/`F3`/`Shift+F3`); Replace All is one undo step |
+| **Search** | Find/replace bar with `Aa`, `W`, `.*` toggles, capture-group replacement (`$1`, `${name}`), live counter, wrap-around navigation (`Enter`/`F3`/`Shift+F3`); Replace All is one undo step. **Search Results window** (`Ctrl+Shift+L` or the list icon in the Find bar / Search menu) lists every matching line with line number and highlighted match; clicking a row jumps to and selects that match |
+| **Markdown preview** | Side-by-side live preview for `.md` / `.markdown` files (`Ctrl+Shift+V`, eye icon in the toolbar, or View → Markdown Preview): headings, paragraphs, emphasis/strong/strikethrough, inline code, fenced code blocks, block quotes, nested ordered/unordered/task lists, tables, horizontal rules and links, rendered with the active theme and re-parsed only when the document changes |
 | **Find in Files** | `Ctrl+Shift+F` dialog: folder + extension filter, background worker scan, `file:line:col` + preview results, click to open with the match selected |
 | **Syntax highlighting** | tree-sitter (incremental re-parse on edits) for Rust, Python, JavaScript, TypeScript, JSON, C, C++, Go, Java, Bash, CSS, HTML, Ruby, PHP, C#, YAML, TOML, Lua, Zig; syntect fallback for other languages |
 | **Encodings** | Auto-detection: BOM → UTF-16 NUL sniffing → strict streaming UTF-8 → `chardetng` legacy detection; convert/reload with a comprehensive encoding set: ANSI, UTF-8 / UTF-8-BOM / UTF-16 LE/BE (with or without BOM) / UCS-2, GBK, GB18030, Big5, Shift-JIS, EUC-JP, ISO-2022-JP, EUC-KR, Windows-1250…1258 & 874, ISO-8859-2…16, KOI8-R/U, IBM866, Macintosh, X-Mac-Cyrillic (Encoding menu or status-bar picker) |
 | **Fonts** | `fontdb` enumerates installed families; Settings → Fonts picks any UI font and any editor monospace font (applied live, persisted) with a CJK fallback |
 | **UI** | Self-drawn frameless title bar on every platform, conventional menu bar (File / Edit / Search / View / Encoding / Tools / Help; Settings lives under Tools), Find in Files dialog, print preview, font-aware Settings, welcome screen, command palette, shortcuts reference, explorer sidebar, minimap, status bar, toasts, procedural vector icons |
-| **Window chrome** | Title bar drag (`StartDrag`), double-click maximise, minimise / maximise-restore / close, 8-way border resize grips (`BeginResize`) via egui viewport commands; GNOME `button-layout` aware window buttons (Wayland & X11); rounded corners (Windows 11 DWM, transparent composited GPU surfaces elsewhere); **no console window** in Windows release builds |
+| **Window chrome** | Title bar drag (`StartDrag`), double-click maximise, minimise / maximise-restore / close, 8-way border resize grips (`BeginResize`) via egui viewport commands; GNOME `button-layout` aware window buttons (Wayland & X11) drawn as **traffic-light circles** on GNOME sessions (standard rectangles elsewhere, `RSEDITOR_BUTTON_STYLE=traffic` or `standard` overrides); rounded corners (Windows 11 DWM, transparent composited GPU surfaces elsewhere); **no console window** in Windows release builds |
 | **Themes** | Midnight, Eighties, Solarized Dark, Daylight, Solarized Light — each pairing a syntect colour scheme with matching chrome |
 | **Large files** | 64 KiB chunked streaming read/write, chunked literal and regex search over the rope, large-file mode (no syntax highlight or wrap) above 2,000,000 characters |
 | **Rendering** | Auto (GPU first, CPU fallback) / GPU (`wgpu`) / CPU (optimized software rasterizer) selectable in Settings → Rendering or `--renderer auto|gpu|cpu` |
@@ -91,13 +92,18 @@ Engine worker thread — src/engine.rs + src/app/mod.rs
   double-click sends `Maximized(!maximized)`; border grips send `BeginResize(dir)`; every
   egui viewport command is translated to the matching winit call in the render loop
   (`drag_window`, `drag_resize_window`, `set_minimized`, `set_maximized`, …).
-- **GNOME Wayland button layout**: on Linux the app runs
+- **GNOME Wayland button layout & traffic lights**: on Linux the app runs
   `gsettings get org.gnome.desktop.wm.preferences button-layout` under GNOME/Ubuntu/
   Unity/Pantheon/Budgie and parses tokens (`appmenu`, `icon`, `menu`, `spacer` ignored):
   `appmenu:minimize,maximize,close` (right), `appmenu:close`, `close,minimize,maximize:`
   (left), etc. Fallbacks: GNOME default `appmenu:close`, right-side buttons otherwise;
   macOS left `close,minimize,maximize`. `RSEDITOR_BUTTON_LAYOUT` or Settings → Window
-  ("Title bar buttons") override detection.
+  ("Title bar buttons") override detection. On GNOME sessions (`XDG_CURRENT_DESKTOP` /
+  `XDG_SESSION_DESKTOP` / `DESKTOP_SESSION` contain gnome/ubuntu/unity/pantheon/budgie/
+  pop) the three window buttons are drawn in the **system traffic-light style** — red
+  close, yellow minimize, green maximize/restore circles that reveal their glyph on
+  hover and mute when the window is unfocused; placement still follows the GNOME layout.
+  `RSEDITOR_BUTTON_STYLE=traffic|standard` forces either style.
 - **Rounded corners** (`Settings::rounded_corners`): Windows 11 uses DWM
   (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`, border colour cleared) for both
   backends; Linux (Wayland/X11) and macOS with the GPU backend use a transparent window,
@@ -223,6 +229,8 @@ cargo build --release
 | `Ctrl+Z` `Ctrl+Y` `Ctrl+Shift+Z` | Undo / redo |
 | `Ctrl+X` `Ctrl+C` `Ctrl+V` `Ctrl+A` | Cut / copy / paste / select all |
 | `Ctrl+F` `Ctrl+H` `Ctrl+Shift+F` | Find / replace / Find in Files |
+| `Ctrl+Shift+L` | Show all matching lines window |
+| `Ctrl+Shift+V` | Toggle Markdown preview |
 | `F3` `Shift+F3` | Find next / previous |
 | `Ctrl+G` `Ctrl+P` | Go to line / print preview |
 | `Ctrl+D` `Ctrl+Shift+K` `Alt+↑/↓` | Duplicate / delete / move line |
@@ -254,7 +262,7 @@ cargo run --release --bin rseditor-bench -- --only render   # startup|io|highlig
 ## Testing
 
 ```bash
-cargo test                                   # 99 unit + 13 interaction + 13 feature + large-file + 11 screenshot tests
+cargo test                                   # 105 unit + 16 interaction + 14 feature + large-file + 14 screenshot tests
 cargo test --test screenshots                # writes PNGs to target/screenshots/
 cargo test --test features                # block/multi-caret/fold/print/encoding/fonts/hex/Find in Files
 ```

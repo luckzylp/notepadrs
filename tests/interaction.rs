@@ -327,13 +327,13 @@ fn toolbar_and_menu_local_commands_open_overlays() {
     let mut h = boot_with_text("local_cmds.txt", "hello");
     assert!(h.local.palette_ui.is_none());
     // Real click on the toolbar palette icon (last icon in the toolbar row).
-    h.click(436.0, 56.0);
+    h.click(468.0, 56.0);
     h.frames(2);
     assert!(
         h.local.palette_ui.is_some(),
         "clicking the toolbar palette icon must open the palette"
     );
-    h.click(436.0, 56.0);
+    h.click(468.0, 56.0);
     h.frames(2);
     assert!(
         h.local.palette_ui.is_none(),
@@ -360,6 +360,91 @@ fn toolbar_and_menu_local_commands_open_overlays() {
     h.press_key(Key::Escape, Modifiers::NONE, None);
     h.frames(2);
     assert!(matches!(h.local.modal, rseditor::app::Modal::None));
+}
+
+#[test]
+fn markdown_preview_toggles_and_parses_active_document() {
+    init_env();
+    let mut h = Headless::new(Palette::daylight(), 1280, 800);
+    h.frames(2);
+    let md = "# Title\n\nSome **bold** text\n\n- item one\n- item two\n";
+    h.add_text_document("preview.md", md, None);
+    h.frames(3);
+    assert!(is_markdown_preview_available(&h));
+    h.local
+        .pending
+        .push(Action::Cmd(Cmd::ToggleMarkdownPreview));
+    h.frames(2);
+    assert!(h.local.markdown_preview, "preview pane should be enabled");
+    assert!(
+        h.local.md_cache.is_loaded(),
+        "preview should parse the document"
+    );
+    let blocks = &h.local.md_cache.blocks;
+    assert!(matches!(
+        blocks.first(),
+        Some(rseditor::ui::markdown::Block::Heading { level: 1, .. })
+    ));
+    assert!(blocks.iter().any(
+        |b| matches!(b, rseditor::ui::markdown::Block::List { items, .. } if items.len() == 2)
+    ));
+    // Toggling again turns the pane off and the editor goes back to full width.
+    h.local
+        .pending
+        .push(Action::Cmd(Cmd::ToggleMarkdownPreview));
+    h.frames(2);
+    assert!(!h.local.markdown_preview);
+
+    // Non-Markdown documents keep the preview pane closed even if the flag is on.
+    h.add_text_document("code.rs", "fn main() {}\n", None);
+    h.frames(3);
+    h.local.markdown_preview = true;
+    h.frames(2);
+    assert!(h.local.md_cache.is_loaded());
+    let before = h.local.md_cache.blocks.len();
+    h.add_text_document("other.txt", "plain", None);
+    h.frames(2);
+    // Cache is not recomputed for non-markdown tabs.
+    assert_eq!(h.local.md_cache.blocks.len(), before);
+}
+
+fn is_markdown_preview_available(h: &Headless) -> bool {
+    h.state()
+        .active_tab()
+        .is_some_and(|t| t.language.eq_ignore_ascii_case("markdown"))
+}
+
+#[test]
+fn search_results_window_lists_matches_and_click_jumps() {
+    let mut h = boot_with_text("search.txt", "alpha\nbeta alpha\ngamma\nalpha end\n");
+    set_find(
+        &h,
+        "alpha",
+        "",
+        rseditor::core::search::SearchOptions::default(),
+    );
+    h.frames(2);
+    assert_eq!(h.state().find.matches.len(), 3);
+    h.local.find_results_open = true;
+    h.frames(2);
+    assert!(h.local.find_results_open, "results window stays open");
+    // Selecting the third match (as a row click queues `SelectFindMatch`) jumps there.
+    h.local.pending.push(Action::Cmd(Cmd::SelectFindMatch(2)));
+    h.frames(2);
+    let text = active_text(&h);
+    let (s, e) = selection(&h).expect("match should be selected");
+    assert_eq!(&text[s..e], "alpha");
+    assert_eq!(cursor(&h), e);
+    assert_eq!(h.state().find.current, Some(2));
+    assert!(h.state().find.open);
+
+    // Selecting the middle match on line 2 moves the caret to that line.
+    h.local.pending.push(Action::Cmd(Cmd::SelectFindMatch(1)));
+    h.frames(2);
+    let (s, e) = selection(&h).unwrap();
+    assert_eq!(&text[s..e], "alpha");
+    assert_eq!(h.state().find.current, Some(1));
+    assert!(s >= 6, "second match must be on the second line");
 }
 
 #[test]

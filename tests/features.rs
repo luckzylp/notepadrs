@@ -628,6 +628,60 @@ fn title_bar_close_button_follows_button_layout() {
 }
 
 #[test]
+fn gnome_traffic_light_window_buttons_are_compact_and_clickable() {
+    use egui::ViewportCommand as V;
+    use rseditor::core::window_chrome::WindowButtonStyle;
+    init_env();
+    let mut h = Headless::new(Palette::midnight(), 1280, 820);
+    h.frames(2);
+    h.local.button_style = WindowButtonStyle::TrafficLights;
+    h.frames(2);
+    let slot = WindowButtonStyle::TrafficLights.slot_width();
+    let y = 19.0f32;
+    assert!(slot < WindowButtonStyle::Standard.slot_width());
+    // Default right layout: [minimize, maximize, close] with a 6px corner inset.
+    if let Some(pos) = h
+        .local
+        .chrome
+        .right
+        .iter()
+        .position(|b| *b == rseditor::core::window_chrome::WindowButton::Maximize)
+    {
+        let n = h.local.chrome.right.len() as f32;
+        let x = 1280.0 - 6.0 - n * slot + slot * (pos as f32 + 0.5);
+        h.click(x, y);
+        h.frames(2);
+        assert!(
+            h.viewport_log
+                .iter()
+                .any(|c| matches!(c, V::Maximized(true))),
+            "traffic-light maximize circle should emit Maximized(true), log={:?}",
+            h.viewport_log
+        );
+    }
+    let mut h2 = Headless::new(Palette::midnight(), 1280, 820);
+    h2.frames(2);
+    h2.local.button_style = WindowButtonStyle::TrafficLights;
+    h2.frames(2);
+    if let Some(pos) = h2
+        .local
+        .chrome
+        .right
+        .iter()
+        .position(|b| *b == rseditor::core::window_chrome::WindowButton::Close)
+    {
+        let n = h2.local.chrome.right.len() as f32;
+        let x = 1280.0 - 6.0 - n * slot + slot * (pos as f32 + 0.5);
+        h2.click(x, y);
+        h2.frames(2);
+        assert!(
+            h2.state().exit_requested,
+            "traffic-light close circle should request quit"
+        );
+    }
+}
+
+#[test]
 fn title_bar_drag_and_maximize_emit_viewport_commands() {
     use egui::ViewportCommand as V;
     use egui::{Event, PointerButton, Pos2};

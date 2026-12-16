@@ -11,7 +11,7 @@ use crate::core::ops::EditorOp;
 use crate::core::search::SearchOptions;
 use crate::core::settings::{RendererKind, Settings};
 use crate::core::theme::Palette;
-use crate::core::window_chrome::{ButtonLayout, WindowButton};
+use crate::core::window_chrome::{ButtonLayout, WindowButton, WindowButtonStyle};
 use crate::editor::hex;
 use crate::editor::{self, EditorEnv, EditorView, FindPaint};
 use crate::icons::{self, Icon};
@@ -22,6 +22,8 @@ use egui::{
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::path::PathBuf;
+
+pub mod markdown;
 
 /// Per-tab view cache owned by the UI thread.
 pub struct ViewSlot {
@@ -120,11 +122,19 @@ pub struct UiLocal {
     pub palette_ui: Option<PaletteState>,
     pub modal: Modal,
     pub now: f64,
+    /// Render the Markdown preview pane next to the editor.
+    pub markdown_preview: bool,
+    /// Parse cache for the Markdown preview (UI-thread only).
+    pub md_cache: markdown::MarkdownCache,
+    /// Independent window listing every match of the current search.
+    pub find_results_open: bool,
     pub views: HashMap<u64, ViewSlot>,
     pub hex_scroll: HashMap<u64, usize>,
     pub applied_style: Option<(String, f32)>,
     pub chrome: ButtonLayout,
     pub chrome_key: String,
+    /// Window button visual style (traffic lights on GNOME, classic rectangles elsewhere).
+    pub button_style: WindowButtonStyle,
     pub text_focus_at_frame_start: bool,
     pub overlay_at_frame_start: bool,
     pub find_query: String,
@@ -149,11 +159,15 @@ impl Default for UiLocal {
             palette_ui: None,
             modal: Modal::None,
             now: 0.0,
+            markdown_preview: false,
+            md_cache: markdown::MarkdownCache::default(),
+            find_results_open: false,
             views: HashMap::new(),
             hex_scroll: HashMap::new(),
             applied_style: None,
             chrome: ButtonLayout::default_for_platform(),
             chrome_key: String::new(),
+            button_style: WindowButtonStyle::current(),
             text_focus_at_frame_start: false,
             overlay_at_frame_start: false,
             find_query: String::new(),
@@ -327,6 +341,8 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+/", "Toggle line comment"),
     ("Tab / Shift+Tab", "Indent / outdent selection"),
     ("Ctrl+Shift+P", "Command palette"),
+    ("Ctrl+Shift+V", "Toggle Markdown preview"),
+    ("Ctrl+Shift+L", "Show all search matches"),
     ("Ctrl+B", "Toggle sidebar"),
     ("Ctrl++ / Ctrl+- / Ctrl+0", "Zoom in / out / reset"),
     ("Ctrl+,", "Settings"),
@@ -498,6 +514,12 @@ impl UiFrame<'_> {
         } else if consume(c, Key::P) {
             cmds.push(Cmd::PrintPreview);
         }
+        if consume(cs, Key::V) {
+            cmds.push(Cmd::ToggleMarkdownPreview);
+        }
+        if consume(cs, Key::L) {
+            cmds.push(Cmd::ShowFindResults);
+        }
         if consume(c, Key::B) {
             cmds.push(Cmd::ToggleSidebar);
         }
@@ -617,6 +639,12 @@ impl UiFrame<'_> {
                     fif.query = self.local.find_query.clone();
                 }
             }
+            Cmd::ToggleMarkdownPreview => {
+                self.local.markdown_preview = !self.local.markdown_preview;
+            }
+            Cmd::ShowFindResults => {
+                self.local.find_results_open = true;
+            }
             Cmd::CloseOverlay => stop_text_input(ctx),
             other => self.local.pending.push(Action::Cmd(other)),
         }
@@ -632,6 +660,8 @@ impl UiFrame<'_> {
                 | Cmd::CommandPalette
                 | Cmd::GoToLine
                 | Cmd::FindInFiles
+                | Cmd::ShowFindResults
+                | Cmd::ToggleMarkdownPreview
                 | Cmd::CloseOverlay
         )
     }
@@ -678,6 +708,8 @@ impl UiFrame<'_> {
         }
         let palette = st.palette.clone();
         let chrome = self.local.chrome.clone();
+        let button_style = self.local.button_style;
+        let slot_w = button_style.slot_width();
         let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
         let rounded = if st.settings.rounded_corners {
@@ -710,21 +742,36 @@ impl UiFrame<'_> {
                 );
 
                 // Left-side window buttons (macOS order, or GNOME layouts like
-                // "close,minimize,maximize:").
-                let mut x = rect.left();
+                // "close,minimize,maximize:"). Traffic-light circles get a small inset
+                // so the first circle is not glued to the rounded window corner.
+                let mut x = rect.left()
+                    + if button_style == WindowButtonStyle::TrafficLights && !chrome.left.is_empty()
+                    {
+                        6.0
+                    } else {
+                        0.0
+                    };
                 for (i, b) in chrome.left.iter().enumerate() {
-                    let r =
-                        Rect::from_min_size(pos2(x, rect.top()), vec2(WINDOW_BTN_W, rect.height()));
+                    let r = Rect::from_min_size(pos2(x, rect.top()), vec2(slot_w, rect.height()));
                     let outer_left = i == 0 && rounded > 0;
                     if paint_window_button(
-                        ui, r, *b, maximized, &palette, outer_left, false, rounded,
+                        ui,
+                        r,
+                        *b,
+                        maximized,
+                        focused,
+                        &palette,
+                        outer_left,
+                        false,
+                        rounded,
+                        button_style,
                     ) {
                         self.activate_window_button(ui.ctx(), *b, maximized);
                     }
-                    x += WINDOW_BTN_W;
+                    x += slot_w;
                 }
 
-                let right_btns_w = chrome.right.len() as f32 * WINDOW_BTN_W;
+                let right_btns_w = chrome.right.len() as f32 * slot_w;
                 let icons_w = 74.0;
                 let right_reserved = right_btns_w + icons_w;
                 let menu_rect = Rect::from_min_max(
@@ -791,26 +838,33 @@ impl UiFrame<'_> {
                 );
 
                 // Right-side window buttons.
-                let mut bx = rect.right() - right_btns_w;
+                let mut bx = rect.right()
+                    - right_btns_w
+                    - if button_style == WindowButtonStyle::TrafficLights
+                        && !chrome.right.is_empty()
+                    {
+                        6.0
+                    } else {
+                        0.0
+                    };
                 for (i, b) in chrome.right.iter().enumerate() {
-                    let r = Rect::from_min_size(
-                        pos2(bx, rect.top()),
-                        vec2(WINDOW_BTN_W, rect.height()),
-                    );
+                    let r = Rect::from_min_size(pos2(bx, rect.top()), vec2(slot_w, rect.height()));
                     let outer_right = i == chrome.right.len() - 1 && rounded > 0;
                     if paint_window_button(
                         ui,
                         r,
                         *b,
                         maximized,
+                        focused,
                         &palette,
                         false,
                         outer_right,
                         rounded,
+                        button_style,
                     ) {
                         self.activate_window_button(ui.ctx(), *b, maximized);
                     }
-                    bx += WINDOW_BTN_W;
+                    bx += slot_w;
                 }
 
                 // Draggable title region between the menus and the right-hand controls.
@@ -1213,6 +1267,10 @@ impl UiFrame<'_> {
                 ui.close();
             }
             ui.separator();
+            if menu_btn(ui, "Show All Matches", "Ctrl+Shift+L", text_ops) {
+                pending.push(Cmd::ShowFindResults);
+                ui.close();
+            }
             if menu_btn(ui, "Find Next", "F3", text_ops) {
                 pending.push(Cmd::FindNext);
                 ui.close();
@@ -1288,6 +1346,16 @@ impl UiFrame<'_> {
                 ui,
             );
             toggle("Minimap", s.show_minimap, Cmd::ToggleMinimap, pending, ui);
+            let md_tab = st.active_tab().is_some_and(is_markdown_tab);
+            ui.add_enabled_ui(md_tab, |ui| {
+                toggle(
+                    "Markdown Preview",
+                    self.local.markdown_preview,
+                    Cmd::ToggleMarkdownPreview,
+                    pending,
+                    ui,
+                );
+            });
             toggle(
                 "Highlight Current Line",
                 s.highlight_current_line,
@@ -1549,6 +1617,19 @@ impl UiFrame<'_> {
                     {
                         pending.push(Cmd::ToggleMinimap);
                     }
+                    let md_tab = st.active_tab().is_some_and(is_markdown_tab);
+                    if icons::icon_button(
+                        ui,
+                        Icon::Preview,
+                        "Markdown Preview (Ctrl+Shift+V)",
+                        md_tab,
+                        md_tab && self.local.markdown_preview,
+                        &palette,
+                    )
+                    .clicked()
+                    {
+                        pending.push(Cmd::ToggleMarkdownPreview);
+                    }
                     toolbar_sep(ui, &palette);
                     if icons::icon_button(
                         ui,
@@ -1715,6 +1796,19 @@ impl UiFrame<'_> {
                         egui::Label::new(RichText::new(label).size(12.0).color(color)).truncate(),
                     );
 
+                    let results_open = local.find_results_open;
+                    if icons::icon_button(
+                        ui,
+                        Icon::List,
+                        "Show all matching lines (Ctrl+Shift+L)",
+                        !find.matches.is_empty(),
+                        results_open,
+                        &palette,
+                    )
+                    .clicked()
+                    {
+                        local.find_results_open = !results_open;
+                    }
                     if icons::icon_button(
                         ui,
                         Icon::ChevronUp,
@@ -2165,6 +2259,8 @@ impl UiFrame<'_> {
                     views,
                     hex_scroll,
                     pending,
+                    md_cache,
+                    markdown_preview,
                     ..
                 } = local;
                 // Drop view caches of closed tabs.
@@ -2228,7 +2324,93 @@ impl UiFrame<'_> {
                         bookmarks: &tab.bookmarks,
                         folds: &tab.folds,
                     };
-                    editor::show(ui, &tab.doc, &mut slot.view, syntax, &env, &mut ops);
+                    let show_preview = *markdown_preview && is_markdown_tab(tab);
+                    if show_preview {
+                        // Side-by-side: editor on the left, rendered Markdown on the right.
+                        let full = ui.available_rect_before_wrap();
+                        let divider = 1.0f32;
+                        let preview_w = (full.width() * 0.46)
+                            .clamp(260.0, 820.0)
+                            .min((full.width() - 260.0).max(0.0));
+                        let editor_rect = Rect::from_min_max(
+                            full.min,
+                            pos2(full.right() - preview_w - divider, full.bottom()),
+                        );
+                        let preview_rect = Rect::from_min_max(
+                            pos2(full.right() - preview_w, full.top()),
+                            full.max,
+                        );
+                        md_cache.ensure(tab.id, tab.doc.version, tab.doc.len_chars(), || {
+                            tab.doc.rope.to_string()
+                        });
+                        let blocks = &md_cache.blocks;
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(editor_rect), |ui| {
+                            editor::show(ui, &tab.doc, &mut slot.view, syntax, &env, &mut ops);
+                        });
+                        let painter = ui.painter_at(full);
+                        painter.rect_filled(
+                            Rect::from_min_max(
+                                pos2(editor_rect.right(), full.top()),
+                                pos2(editor_rect.right() + divider, full.bottom()),
+                            ),
+                            0.0,
+                            palette.border,
+                        );
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(preview_rect), |ui| {
+                            egui::Frame::new()
+                                .fill(palette.editor_bg)
+                                .inner_margin(Margin::same(0))
+                                .show(ui, |ui| {
+                                    ui.set_min_size(preview_rect.size());
+                                    ui.horizontal(|ui| {
+                                        ui.add_space(14.0);
+                                        let (r, _) = ui
+                                            .allocate_exact_size(vec2(16.0, 24.0), Sense::hover());
+                                        icons::draw_icon(
+                                            &ui.painter_at(r),
+                                            r.center(),
+                                            14.0,
+                                            Icon::Preview,
+                                            palette.text_faint,
+                                        );
+                                        ui.label(
+                                            RichText::new("MARKDOWN PREVIEW")
+                                                .size(10.5)
+                                                .color(palette.text_faint),
+                                        );
+                                    });
+                                    ui.add_space(2.0);
+                                    let (line, _) = ui.allocate_exact_size(
+                                        vec2(preview_rect.width().max(1.0), 1.0),
+                                        Sense::hover(),
+                                    );
+                                    ui.painter().rect_filled(line, 0.0, palette.border);
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("md_preview_scroll")
+                                        .auto_shrink([false, false])
+                                        .show(ui, |ui| {
+                                            ui.add_space(12.0);
+                                            ui.horizontal(|ui| {
+                                                ui.add_space(16.0);
+                                                ui.vertical(|ui| {
+                                                    ui.set_max_width(
+                                                        (preview_rect.width() - 32.0).max(80.0),
+                                                    );
+                                                    markdown::show_blocks(
+                                                        ui,
+                                                        blocks,
+                                                        &palette,
+                                                        settings.font_size,
+                                                    );
+                                                    ui.add_space(28.0);
+                                                });
+                                            });
+                                        });
+                                });
+                        });
+                    } else {
+                        editor::show(ui, &tab.doc, &mut slot.view, syntax, &env, &mut ops);
+                    }
                 }
                 if !ops.is_empty() {
                     pending.push(Action::Ops(ops));
@@ -2240,8 +2422,201 @@ impl UiFrame<'_> {
     // Overlays: goto, palette, toasts, dialogs
     // ------------------------------------------------------------------
 
+    /// Independent window listing every match of the current search. Clicking a row
+    /// selects that match in the editor (and scrolls it into view).
+    fn show_find_results(&mut self, ctx: &egui::Context) {
+        if !self.local.find_results_open {
+            return;
+        }
+        let st = self.state;
+        let palette = st.palette.clone();
+        let find = &st.find;
+        let tab = st.active_tab();
+        let mut open = true;
+        let row_h = 22.0f32;
+        egui::Window::new(RichText::new("Search Results").strong())
+            .id(egui::Id::new("find_results_window"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(true)
+            .default_size(vec2(600.0, 420.0))
+            .min_size(vec2(360.0, 180.0))
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .frame(dialog_frame(&palette))
+            .show(ctx, |ui| {
+                let total = find.matches.len();
+                ui.horizontal(|ui| {
+                    if let Some(err) = &find.error {
+                        ui.label(
+                            RichText::new(format!("Invalid pattern: {err}"))
+                                .size(12.5)
+                                .color(palette.danger),
+                        );
+                    } else if find.query.is_empty() {
+                        ui.label(
+                            RichText::new("No search query")
+                                .size(12.5)
+                                .color(palette.text_dim),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(format!("{} matches", format_count(total)))
+                                .size(12.5)
+                                .strong()
+                                .color(palette.text),
+                        );
+                        ui.label(
+                            RichText::new(format!("for “{}”", find.query))
+                                .size(12.5)
+                                .color(palette.text_dim),
+                        );
+                    }
+                    if find.current.is_some() {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{}/{}", find.current.unwrap() + 1, total))
+                                    .size(12.0)
+                                    .color(palette.text_faint),
+                            );
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(2.0);
+                let Some(tab) = tab else {
+                    ui.label(
+                        RichText::new("No active document")
+                            .size(12.5)
+                            .color(palette.text_dim),
+                    );
+                    return;
+                };
+                if total == 0 || find.error.is_some() {
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(if find.error.is_some() {
+                            "Fix the pattern to see matches."
+                        } else if find.query.is_empty() {
+                            "Type a query in the Find bar (Ctrl+F) to list matches here."
+                        } else {
+                            "No matches found."
+                        })
+                        .size(12.5)
+                        .color(palette.text_dim),
+                    );
+                    return;
+                }
+                let doc = &tab.doc;
+                let mono = FontId::new(12.5, FontFamily::Monospace);
+                let current = find.current;
+                let pending = &mut self.local.pending;
+                let mut clicked: Option<usize> = None;
+                let avail_h = (ui.available_height() - 8.0).max(80.0);
+                egui::ScrollArea::vertical()
+                    .id_salt("find_results_scroll")
+                    .auto_shrink([false, false])
+                    .max_height(avail_h)
+                    .show_rows(ui, row_h, total, |ui, range| {
+                        for idx in range {
+                            let Some(m) = find.matches.get(idx) else {
+                                continue;
+                            };
+                            let (line, col) = doc.line_col(m.start);
+                            let line_start = doc.rope.line_to_char(line);
+                            let text =
+                                line_preview(doc, line, m.start - line_start, m.end - line_start);
+                            let (rect, resp) = ui.allocate_exact_size(
+                                vec2(ui.available_width().max(1.0), row_h),
+                                Sense::click(),
+                            );
+                            let painter = ui.painter_at(rect);
+                            let is_cur = current == Some(idx);
+                            if is_cur {
+                                painter.rect_filled(rect, 3.0, palette.accent_soft);
+                            } else if resp.hovered() {
+                                painter.rect_filled(rect, 3.0, palette.hover);
+                            }
+                            let num_color = if is_cur {
+                                palette.text
+                            } else {
+                                palette.text_faint
+                            };
+                            let num = format!("{}", line + 1);
+                            let ng = painter.layout_no_wrap(num, mono.clone(), num_color);
+                            painter.galley(
+                                pos2(
+                                    rect.left() + 44.0 - ng.size().x,
+                                    rect.center().y - ng.size().y * 0.5,
+                                ),
+                                ng,
+                                num_color,
+                            );
+                            let sep_x = rect.left() + 52.0;
+                            painter.line_segment(
+                                [
+                                    pos2(sep_x, rect.top() + 3.0),
+                                    pos2(sep_x, rect.bottom() - 3.0),
+                                ],
+                                Stroke::new(1.0, palette.border),
+                            );
+                            // Line text with the matched span highlighted.
+                            let text_x = sep_x + 8.0;
+                            let clip = painter.with_clip_rect(Rect::from_min_max(
+                                pos2(text_x, rect.top()),
+                                pos2(rect.right() - 6.0, rect.bottom()),
+                            ));
+                            let base_color = if is_cur {
+                                palette.text
+                            } else {
+                                palette.text_dim
+                            };
+                            let mut x = text_x;
+                            let mut draw_seg = |seg: &str, color: Color32, highlight: bool| {
+                                if seg.is_empty() {
+                                    return;
+                                }
+                                let g = clip.layout_no_wrap(seg.to_string(), mono.clone(), color);
+                                let w = g.size().x;
+                                if highlight {
+                                    clip.rect_filled(
+                                        Rect::from_min_size(
+                                            pos2(x - 1.0, rect.center().y - row_h * 0.5 + 2.0),
+                                            vec2(w + 2.0, row_h - 4.0),
+                                        ),
+                                        2.0,
+                                        palette.find_match,
+                                    );
+                                }
+                                let y = rect.center().y - g.size().y * 0.5;
+                                clip.galley(pos2(x, y), g, color);
+                                x += w;
+                            };
+                            draw_seg(&text.before, base_color, false);
+                            draw_seg(&text.matched, palette.text, true);
+                            draw_seg(&text.after, base_color, false);
+                            let resp = resp.on_hover_text(format!(
+                                "Line {}, column {} — click to jump",
+                                line + 1,
+                                col + 1
+                            ));
+                            if resp.clicked() {
+                                clicked = Some(idx);
+                            }
+                        }
+                    });
+                if let Some(idx) = clicked {
+                    pending.push(Action::Cmd(Cmd::SelectFindMatch(idx)));
+                }
+            });
+        if !open {
+            self.local.find_results_open = false;
+        }
+    }
+
     fn show_overlays(&mut self, ctx: &egui::Context) -> Option<Cmd> {
         let _st = self.state;
+        self.show_find_results(ctx);
         self.show_toasts(ctx);
         let goto_cmd = self.show_goto(ctx);
         if let Some(cmd) = goto_cmd {
@@ -3461,7 +3836,6 @@ fn draw_logo(painter: egui::Painter, rect: Rect, palette: &Palette) {
 /// Height of the self-drawn title bar in logical points.
 const TITLEBAR_H: f32 = 38.0;
 /// Width of one window control button in the title bar.
-const WINDOW_BTN_W: f32 = 46.0;
 /// Corner radius of the window in logical points.
 const CORNER_RADIUS: f32 = 10.0;
 
@@ -3474,10 +3848,12 @@ fn paint_window_button(
     rect: Rect,
     kind: crate::core::window_chrome::WindowButton,
     maximized: bool,
+    focused: bool,
     palette: &Palette,
     round_left: bool,
     round_right: bool,
     radius: u8,
+    style: WindowButtonStyle,
 ) -> bool {
     use crate::core::window_chrome::WindowButton;
     let id = egui::Id::new((
@@ -3491,69 +3867,139 @@ fn paint_window_button(
     let resp = ui.interact(rect, id, Sense::click());
     let hovered = resp.hovered();
     let pressed = resp.is_pointer_button_down_on();
-    if hovered || pressed {
-        let bg = match kind {
-            WindowButton::Close => {
-                if pressed {
-                    Color32::from_rgb(0xC4, 0x1E, 0x2B)
-                } else {
-                    Color32::from_rgb(0xE8, 0x11, 0x23)
-                }
-            }
-            _ => {
-                if pressed {
-                    palette.pressed
-                } else {
-                    palette.hover
-                }
-            }
-        };
-        let cr = CornerRadius {
-            nw: if round_left { radius } else { 0 },
-            ne: if round_right { radius } else { 0 },
-            sw: 0,
-            se: 0,
-        };
-        ui.painter().rect_filled(rect, cr, bg);
-    }
-    let is_close_hover = kind == WindowButton::Close && (hovered || pressed);
-    let fg = if is_close_hover {
-        Color32::WHITE
-    } else {
-        palette.text_dim
-    };
     let paint = ui.painter_at(rect);
     let c = rect.center();
-    let stroke = Stroke::new(1.25, fg);
-    match kind {
-        WindowButton::Minimize => {
-            paint.line_segment(
-                [pos2(c.x - 5.0, c.y + 0.5), pos2(c.x + 5.0, c.y + 0.5)],
-                stroke,
-            );
-        }
-        WindowButton::Maximize => {
-            if maximized {
-                // Restore glyph: two overlapping windows.
-                let back = Rect::from_min_size(pos2(c.x - 4.0, c.y - 5.0), vec2(7.5, 7.0));
-                paint.rect_stroke(back, 1.0, stroke, StrokeKind::Middle);
-                let front = Rect::from_min_size(pos2(c.x - 1.5, c.y - 2.0), vec2(7.5, 7.0));
-                paint.rect_filled(front, 1.0, palette.panel_bg);
-                paint.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
+
+    if style == WindowButtonStyle::TrafficLights {
+        // GNOME / macOS style: three coloured circles, glyph revealed on hover.
+        let base = match kind {
+            WindowButton::Close => Color32::from_rgb(0xFF, 0x5F, 0x57),
+            WindowButton::Minimize => Color32::from_rgb(0xFE, 0xBC, 0x2E),
+            WindowButton::Maximize => Color32::from_rgb(0x28, 0xC8, 0x40),
+        };
+        let mix = |a: Color32, b: Color32, t: f32| -> Color32 {
+            let f = |x: u8, y: u8| -> u8 {
+                (x as f32 + (y as f32 - x as f32) * t)
+                    .round()
+                    .clamp(0.0, 255.0) as u8
+            };
+            Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+        };
+        let fill = if !focused {
+            // Inactive window: muted neutral circles (clicking still works).
+            if hovered || pressed {
+                palette.border_strong
             } else {
-                let r = Rect::from_min_size(pos2(c.x - 5.0, c.y - 5.0), vec2(10.0, 10.0));
-                paint.rect_stroke(r, 1.0, stroke, StrokeKind::Middle);
+                palette.border
+            }
+        } else if pressed {
+            mix(base, Color32::BLACK, 0.22)
+        } else if hovered {
+            mix(base, Color32::WHITE, 0.12)
+        } else {
+            base
+        };
+        let r = 6.5;
+        paint.circle_filled(c, r, fill);
+        paint.circle_stroke(c, r, Stroke::new(0.5, Color32::from_black_alpha(26)));
+        if hovered || pressed {
+            let fg = if focused {
+                Color32::from_black_alpha(155)
+            } else {
+                Color32::from_black_alpha(90)
+            };
+            let stroke = Stroke::new(1.4, fg);
+            match kind {
+                WindowButton::Minimize => {
+                    paint.line_segment([pos2(c.x - 3.2, c.y), pos2(c.x + 3.2, c.y)], stroke);
+                }
+                WindowButton::Maximize => {
+                    if maximized {
+                        let back = Rect::from_min_size(pos2(c.x - 3.0, c.y - 3.2), vec2(4.6, 4.4));
+                        paint.rect_stroke(back, 0.8, stroke, StrokeKind::Middle);
+                        let front = Rect::from_min_size(pos2(c.x - 1.2, c.y - 0.8), vec2(4.6, 4.4));
+                        paint.rect_filled(front, 0.8, fill);
+                        paint.rect_stroke(front, 0.8, stroke, StrokeKind::Middle);
+                    } else {
+                        paint.line_segment([pos2(c.x - 3.0, c.y), pos2(c.x + 3.0, c.y)], stroke);
+                        paint.line_segment([pos2(c.x, c.y - 3.0), pos2(c.x, c.y + 3.0)], stroke);
+                    }
+                }
+                WindowButton::Close => {
+                    paint.line_segment(
+                        [pos2(c.x - 2.9, c.y - 2.9), pos2(c.x + 2.9, c.y + 2.9)],
+                        stroke,
+                    );
+                    paint.line_segment(
+                        [pos2(c.x + 2.9, c.y - 2.9), pos2(c.x - 2.9, c.y + 2.9)],
+                        stroke,
+                    );
+                }
             }
         }
-        WindowButton::Close => {
-            paint.line_segment(
-                [pos2(c.x - 4.5, c.y - 4.5), pos2(c.x + 4.5, c.y + 4.5)],
-                stroke,
-            );
-            paint.line_segment(
-                [pos2(c.x + 4.5, c.y - 4.5), pos2(c.x - 4.5, c.y + 4.5)],
-                stroke,
-            );
+    } else {
+        if hovered || pressed {
+            let bg = match kind {
+                WindowButton::Close => {
+                    if pressed {
+                        Color32::from_rgb(0xC4, 0x1E, 0x2B)
+                    } else {
+                        Color32::from_rgb(0xE8, 0x11, 0x23)
+                    }
+                }
+                _ => {
+                    if pressed {
+                        palette.pressed
+                    } else {
+                        palette.hover
+                    }
+                }
+            };
+            let cr = CornerRadius {
+                nw: if round_left { radius } else { 0 },
+                ne: if round_right { radius } else { 0 },
+                sw: 0,
+                se: 0,
+            };
+            paint.rect_filled(rect, cr, bg);
+        }
+        let is_close_hover = kind == WindowButton::Close && (hovered || pressed);
+        let fg = if is_close_hover {
+            Color32::WHITE
+        } else {
+            palette.text_dim
+        };
+        let stroke = Stroke::new(1.25, fg);
+        match kind {
+            WindowButton::Minimize => {
+                paint.line_segment(
+                    [pos2(c.x - 5.0, c.y + 0.5), pos2(c.x + 5.0, c.y + 0.5)],
+                    stroke,
+                );
+            }
+            WindowButton::Maximize => {
+                if maximized {
+                    // Restore glyph: two overlapping windows.
+                    let back = Rect::from_min_size(pos2(c.x - 4.0, c.y - 5.0), vec2(7.5, 7.0));
+                    paint.rect_stroke(back, 1.0, stroke, StrokeKind::Middle);
+                    let front = Rect::from_min_size(pos2(c.x - 1.5, c.y - 2.0), vec2(7.5, 7.0));
+                    paint.rect_filled(front, 1.0, palette.panel_bg);
+                    paint.rect_stroke(front, 1.0, stroke, StrokeKind::Middle);
+                } else {
+                    let r = Rect::from_min_size(pos2(c.x - 5.0, c.y - 5.0), vec2(10.0, 10.0));
+                    paint.rect_stroke(r, 1.0, stroke, StrokeKind::Middle);
+                }
+            }
+            WindowButton::Close => {
+                paint.line_segment(
+                    [pos2(c.x - 4.5, c.y - 4.5), pos2(c.x + 4.5, c.y + 4.5)],
+                    stroke,
+                );
+                paint.line_segment(
+                    [pos2(c.x + 4.5, c.y - 4.5), pos2(c.x - 4.5, c.y + 4.5)],
+                    stroke,
+                );
+            }
         }
     }
     let tip = match kind {
@@ -3570,6 +4016,80 @@ fn paint_window_button(
     let resp = resp.on_hover_text(tip);
     let _ = resp;
     resp.clicked()
+}
+
+/// True when the tab holds a Markdown document (by language name or file extension).
+fn is_markdown_tab(tab: &Tab) -> bool {
+    if tab.language.eq_ignore_ascii_case("markdown") || tab.language.eq_ignore_ascii_case("md") {
+        return true;
+    }
+    tab.doc
+        .path
+        .as_ref()
+        .and_then(|p| p.extension())
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdown" | "mkd" | "mkdn" | "mdwn"
+            )
+        })
+}
+
+/// A single matching line split around the matched span for highlighted rendering.
+struct LinePreview {
+    before: String,
+    matched: String,
+    after: String,
+}
+
+/// Extract the visible portion of `line` around the match at char offsets
+/// `[rel_start, rel_end)` relative to the line start, trimming leading indentation
+/// and capping very long lines around the match.
+fn line_preview(
+    doc: &crate::core::document::Document,
+    line: usize,
+    rel_start: usize,
+    rel_end: usize,
+) -> LinePreview {
+    let raw = doc.line_text(line);
+    let chars: Vec<char> = raw.chars().collect();
+    let abs_s = rel_start.min(chars.len());
+    let abs_e = rel_end.clamp(abs_s, chars.len());
+    // Leading indentation is hidden unless the match itself starts inside it.
+    let mut ws = chars
+        .iter()
+        .take_while(|c| c.is_whitespace())
+        .count()
+        .min(abs_s);
+    let mut we = chars.len();
+    const MAX_CHARS: usize = 320;
+    if we - ws > MAX_CHARS {
+        let lead = 60.min(abs_s - ws);
+        ws = abs_s - lead;
+        we = (ws + MAX_CHARS).min(chars.len());
+    }
+    let bs = abs_s.max(ws);
+    let be = abs_e.min(we).max(bs);
+    LinePreview {
+        before: chars[ws..bs].iter().collect(),
+        matched: chars[bs..be].iter().collect(),
+        after: chars[be..we].iter().collect(),
+    }
+}
+
+/// Group thousands with commas ("1,234").
+fn format_count(n: usize) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    let bytes = s.as_bytes();
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 && (bytes.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(*b as char);
+    }
+    out
 }
 
 fn popup_frame(palette: &Palette) -> egui::Frame {

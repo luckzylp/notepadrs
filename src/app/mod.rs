@@ -111,6 +111,10 @@ pub enum Cmd {
     Replace,
     FindNext,
     FindPrev,
+    /// Select the match with this index from the last search (results window click).
+    SelectFindMatch(usize),
+    /// Open the independent window listing every matching line.
+    ShowFindResults,
     ReplaceOne,
     ReplaceAll,
     CloseFind,
@@ -129,6 +133,7 @@ pub enum Cmd {
     ToggleWhitespace,
     ToggleMinimap,
     ToggleCurrentLine,
+    ToggleMarkdownPreview,
     ZoomIn,
     ZoomOut,
     ZoomReset,
@@ -1324,6 +1329,12 @@ impl EditorApp {
         push("Search", "Find Previous", "Shift+F3", Cmd::FindPrev);
         push("Search", "Find in Files…", "Ctrl+Shift+F", Cmd::FindInFiles);
         push("Search", "Go to Line…", "Ctrl+G", Cmd::GoToLine);
+        push(
+            "Search",
+            "Show All Matches",
+            "Ctrl+Shift+L",
+            Cmd::ShowFindResults,
+        );
 
         push(
             "View",
@@ -1370,6 +1381,12 @@ impl EditorApp {
                 "Off"
             },
             Cmd::ToggleCurrentLine,
+        );
+        push(
+            "View",
+            "Toggle Markdown Preview",
+            "Ctrl+Shift+V",
+            Cmd::ToggleMarkdownPreview,
         );
         push("View", "Zoom In", "Ctrl++", Cmd::ZoomIn);
         push("View", "Zoom Out", "Ctrl+-", Cmd::ZoomOut);
@@ -1623,10 +1640,20 @@ impl EditorApp {
                     self.find_step(false);
                 }
             }
+            Cmd::SelectFindMatch(idx) => {
+                if self.has_tab() {
+                    self.refresh_find();
+                    if idx < self.find.matches.len() {
+                        self.select_match(idx);
+                        self.find.open = true;
+                    }
+                }
+            }
             Cmd::ReplaceOne => self.replace_one(),
             Cmd::ReplaceAll => self.replace_all(),
             Cmd::CloseFind => self.close_find(ctx),
             Cmd::GoToLine
+            | Cmd::ToggleMarkdownPreview
             | Cmd::CommandPalette
             | Cmd::OpenSettings
             | Cmd::OpenShortcuts
@@ -1634,7 +1661,8 @@ impl EditorApp {
             | Cmd::CloseOverlay
             | Cmd::FindInFiles
             | Cmd::CloseFindFiles
-            | Cmd::RunFindFiles => {
+            | Cmd::RunFindFiles
+            | Cmd::ShowFindResults => {
                 // Dialog / overlay toggles are UI-local; the UI intercepts these.
             }
             Cmd::SelectTab(i) => self.select_tab(i),
