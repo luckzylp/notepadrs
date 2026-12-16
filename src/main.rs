@@ -106,10 +106,9 @@ fn parse_args() -> Result<Cli, String> {
         match key.as_str() {
             "--renderer" | "-r" => {
                 let v = take_value("--renderer")?;
-                cli.renderer = Some(
-                    RendererKind::parse(&v)
-                        .ok_or_else(|| format!("unknown renderer '{v}' (expected auto, gpu or cpu)"))?,
-                );
+                cli.renderer = Some(RendererKind::parse(&v).ok_or_else(|| {
+                    format!("unknown renderer '{v}' (expected auto, gpu or cpu)")
+                })?);
             }
             "--theme" | "-t" => {
                 let v = take_value("--theme")?;

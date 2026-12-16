@@ -1405,7 +1405,12 @@ impl EditorApp {
             "",
             Cmd::SetRenderer(RendererKind::Cpu),
         );
-        push("Tools", "Command Palette…", "Ctrl+Shift+P", Cmd::CommandPalette);
+        push(
+            "Tools",
+            "Command Palette…",
+            "Ctrl+Shift+P",
+            Cmd::CommandPalette,
+        );
         push("Tools", "Settings…", "Ctrl+,", Cmd::OpenSettings);
         push("Help", "Keyboard Shortcuts", "F1", Cmd::OpenShortcuts);
         push("Help", "About RS Editor", "", Cmd::OpenAbout);

@@ -117,26 +117,28 @@ impl Runner {
         // Create the requested rendering backend. `Auto` prefers the GPU and falls back
         // to the CPU rasterizer when no usable adapter is available.
         let (backend, actual_mode, info) = match self.mode {
-            RendererKind::Auto | RendererKind::Gpu => match gpu::GpuBackend::new(&self.ctx, &window) {
-                Ok(gpu) => {
-                    let info = gpu.info();
-                    (Backend::Gpu(gpu), RendererKind::Gpu, info)
+            RendererKind::Auto | RendererKind::Gpu => {
+                match gpu::GpuBackend::new(&self.ctx, &window) {
+                    Ok(gpu) => {
+                        let info = gpu.info();
+                        (Backend::Gpu(gpu), RendererKind::Gpu, info)
+                    }
+                    Err(err) => {
+                        log::error!("GPU backend unavailable: {err}");
+                        let cpu = cpu::CpuBackend::new(&window)?;
+                        let info = cpu.info();
+                        let msg = if self.mode == RendererKind::Auto {
+                            format!("No usable GPU ({err}) — using the CPU renderer")
+                        } else {
+                            format!("GPU init failed ({err}) — falling back to CPU renderer")
+                        };
+                        self.engine
+                            .state()
+                            .toast(msg, crate::app::ToastKind::Warning);
+                        (Backend::Cpu(cpu), RendererKind::Cpu, info)
+                    }
                 }
-                Err(err) => {
-                    log::error!("GPU backend unavailable: {err}");
-                    let cpu = cpu::CpuBackend::new(&window)?;
-                    let info = cpu.info();
-                    let msg = if self.mode == RendererKind::Auto {
-                        format!("No usable GPU ({err}) — using the CPU renderer")
-                    } else {
-                        format!("GPU init failed ({err}) — falling back to CPU renderer")
-                    };
-                    self.engine
-                        .state()
-                        .toast(msg, crate::app::ToastKind::Warning);
-                    (Backend::Cpu(cpu), RendererKind::Cpu, info)
-                }
-            },
+            }
             RendererKind::Cpu => {
                 let cpu = cpu::CpuBackend::new(&window)?;
                 let info = cpu.info();

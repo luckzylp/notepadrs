@@ -8,10 +8,13 @@ and sends actions, while a dedicated engine worker thread owns all state and exe
 every piece of logic (file I/O, search, encoding, folding, printing, …). It ships with
 **two renderers sharing the exact same UI**:
 
-- **GPU renderer** — hardware accelerated through `wgpu` (Vulkan / Metal / DirectX 12);
-  used by default whenever a GPU adapter is available
+- **GPU renderer** — hardware accelerated through `wgpu` (Vulkan / Metal / DirectX 12)
 - **CPU renderer** — a pure software rasterizer built into this crate, presented with
-  `softbuffer`; it needs no GPU or graphics driver and is the automatic fallback
+  `softbuffer`; it needs no GPU or graphics driver
+
+The default rendering mode is **Auto**: it tries the GPU backend first and falls back to
+the CPU rasterizer (with a toast) when no usable adapter is available. Set Auto / GPU /
+CPU in *Settings → Rendering* (restart applies the change) or `--renderer auto|gpu|cpu`.
 
 ![RS Editor: self-drawn title bar, find/replace, folding gutter markers and explorer sidebar](docs/screenshots/editor-find-sidebar.png)
 
@@ -28,13 +31,14 @@ every piece of logic (file I/O, search, encoding, folding, printing, …). It sh
 | **Bookmarks** | `Ctrl+F2` toggle, `F2`/`Shift+F2` next/previous (wrap-around), clear all, accent ribbon markers in the gutter |
 | **Search** | Find/replace bar with `Aa`, `W`, `.*` toggles, capture-group replacement (`$1`, `${name}`), live counter, wrap-around navigation (`Enter`/`F3`/`Shift+F3`); Replace All is one undo step |
 | **Find in Files** | `Ctrl+Shift+F` dialog: folder + extension filter, background worker scan, `file:line:col` + preview results, click to open with the match selected |
-| **Encodings** | Auto-detection: BOM → UTF-16 NUL sniffing → strict streaming UTF-8 → `chardetng` legacy detection (GBK, GB18030, Big5, Shift-JIS, EUC-JP/KR, Windows-125x); manual Convert to Encoding / Reload with Encoding from the status bar and File menu |
+| **Syntax highlighting** | tree-sitter (incremental re-parse on edits) for Rust, Python, JavaScript, TypeScript, JSON, C, C++, Go, Java, Bash, CSS, HTML, Ruby, PHP, C#, YAML, TOML, Lua, Zig; syntect fallback for other languages |
+| **Encodings** | Auto-detection: BOM → UTF-16 NUL sniffing → strict streaming UTF-8 → `chardetng` legacy detection; convert/reload with a comprehensive encoding set: ANSI, UTF-8 / UTF-8-BOM / UTF-16 LE/BE (with or without BOM) / UCS-2, GBK, GB18030, Big5, Shift-JIS, EUC-JP, ISO-2022-JP, EUC-KR, Windows-1250…1258 & 874, ISO-8859-2…16, KOI8-R/U, IBM866, Macintosh, X-Mac-Cyrillic (Encoding menu or status-bar picker) |
 | **Fonts** | `fontdb` enumerates installed families; Settings → Fonts picks any UI font and any editor monospace font (applied live, persisted) with a CJK fallback |
-| **UI** | Self-drawn frameless title bar on every platform, Find in Files dialog, print preview, font-aware Settings, welcome screen, command palette, shortcuts reference, explorer sidebar, minimap, status bar, toasts, procedural vector icons |
+| **UI** | Self-drawn frameless title bar on every platform, conventional menu bar (File / Edit / Search / View / Encoding / Tools / Help; Settings lives under Tools), Find in Files dialog, print preview, font-aware Settings, welcome screen, command palette, shortcuts reference, explorer sidebar, minimap, status bar, toasts, procedural vector icons |
 | **Window chrome** | Title bar drag (`StartDrag`), double-click maximise, minimise / maximise-restore / close, 8-way border resize grips (`BeginResize`) via egui viewport commands; GNOME `button-layout` aware window buttons (Wayland & X11); rounded corners (Windows 11 DWM, transparent composited GPU surfaces elsewhere); **no console window** in Windows release builds |
 | **Themes** | Midnight, Eighties, Solarized Dark, Daylight, Solarized Light — each pairing a syntect colour scheme with matching chrome |
 | **Large files** | 64 KiB chunked streaming read/write, chunked literal and regex search over the rope, large-file mode (no syntax highlight or wrap) above 2,000,000 characters |
-| **Rendering** | GPU (`wgpu`) and CPU (software rasterizer) backends, automatic fallback to CPU, switchable from Settings / menu / `--renderer` |
+| **Rendering** | Auto (GPU first, CPU fallback) / GPU (`wgpu`) / CPU (optimized software rasterizer) selectable in Settings → Rendering or `--renderer auto|gpu|cpu` |
 
 | Welcome | Command palette | Hex mode |
 |---|---|---|
@@ -155,9 +159,12 @@ src/render/
                 command translation, repaint scheduling, GPU → CPU fallback
 ```
 
-GPU is the default; if initialisation fails the app logs, toasts and falls back to the
-CPU rasterizer for that session. The status bar shows the active backend. The software
-rasterizer is also used by `--screenshot` and every test.
+The default mode is **Auto**: the app tries the GPU backend, and if initialisation fails
+it logs, toasts and falls back to the CPU rasterizer for that session. Settings → Rendering
+(Auto / GPU / CPU) persists the choice and asks for a restart; `--renderer auto|gpu|cpu`
+overrides it for one run. The status bar shows `Auto · <backend>` or the forced backend.
+The software rasterizer is also used by `--screenshot` and every test; it parallelizes
+scanline bands across cores and fast-paths solid-colour triangles.
 
 ## Build & run
 
@@ -175,7 +182,7 @@ cargo run --release -- --renderer cpu --theme Daylight samples/notes.md
 ./target/release/rseditor --screenshot shot.png samples/rust_demo.rs   # headless PNG
 ```
 
-CLI options: `--renderer gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `--smoke-test`,
+CLI options: `--renderer auto|gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `--smoke-test`,
 `--frames <N>`, `--screenshot <FILE>`, `--headless`, `--width`, `--height`, `-h`, `-V`.
 
 ### Configuration
@@ -230,10 +237,24 @@ Mouse: click/drag/word/line selection, `Alt+drag` block selection, `Ctrl+click` 
 gutter triangle click folds/unfolds, Shift+wheel horizontal scroll, minimap/scrollbar drag,
 window border drag to resize.
 
+## Benchmarks
+
+`src/bin/rseditor-bench.rs` (also `cargo bench --bench performance`) measures startup,
+file open/save (UTF-8, UTF-16, GBK), allocation peaks, editing latency, tree-sitter vs
+syntect highlighting, search and CPU-renderer frame cost. Output uses `check.*` lines
+(deterministic checksums) and `measure.*` lines (timings). See
+[`docs/benchmarks.md`](docs/benchmarks.md) for results, bottleneck analysis and the
+fast-anything before/after comparison.
+
+```bash
+cargo run --release --bin rseditor-bench
+cargo run --release --bin rseditor-bench -- --only render   # startup|io|highlight|search|render
+```
+
 ## Testing
 
 ```bash
-cargo test                                   # 94 unit + 13 interaction + 13 feature + large-file + 11 screenshot tests
+cargo test                                   # 99 unit + 13 interaction + 13 feature + large-file + 11 screenshot tests
 cargo test --test screenshots                # writes PNGs to target/screenshots/
 cargo test --test features                # block/multi-caret/fold/print/encoding/fonts/hex/Find in Files
 ```
@@ -248,8 +269,8 @@ viewport-command tests, Linux and macOS target `cargo check`.
 - No macros/scripts, file templates, column ruler, FTP/SFTP, file compare, Replace in
   Files. Code folding is indentation-based and suspended while word wrap is active
   (analyses up to 250 000 lines).
-- Legacy code pages (GBK/Big5/…) are converted through a full decoded buffer via
-  `encoding_rs`; UTF-8/UTF-16 always use streaming I/O.
+- Legacy code pages stream through `encoding_rs::Decoder`/`Encoder` in 64 KiB chunks, so
+  memory stays proportional to the rope; the first 512 KiB are sampled for detection.
 - Print spooling writes a temporary text file with form-feed page breaks and calls the OS
   print command; paper size/margins are fixed in the preview.
 - Hex mode is capped at 16 MiB with no undo stack of its own (leaving hex mode applies

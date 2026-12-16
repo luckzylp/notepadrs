@@ -146,50 +146,52 @@ impl Utf16Chunker {
         }
     }
 
-    pub fn push(&mut self, chunk: &[u8], out: &mut String) {
-        let mut i = 0usize;
-        let mut units: Vec<u16> = Vec::with_capacity(chunk.len() / 2 + 2);
-        if let Some(b) = self.pending_byte.take() {
-            if chunk.is_empty() {
-                self.pending_byte = Some(b);
-                return;
+    #[inline]
+    fn push_unit(&mut self, u: u16, out: &mut String) {
+        if let Some(high) = self.pending_unit.take() {
+            if (0xDC00..=0xDFFF).contains(&u) {
+                let cp = 0x10000 + (((high as u32 - 0xD800) << 10) | (u as u32 - 0xDC00));
+                if let Some(ch) = char::from_u32(cp) {
+                    out.push(ch);
+                    return;
+                }
             }
-            units.push(decode_unit(b, chunk[0], self.little_endian));
+            out.push('\u{FFFD}');
+            self.had_error = true;
+        }
+        if (0xD800..=0xDBFF).contains(&u) {
+            self.pending_unit = Some(u);
+        } else if (0xDC00..=0xDFFF).contains(&u) {
+            out.push('\u{FFFD}');
+            self.had_error = true;
+        } else {
+            // SAFETY-free: non-surrogate u16 is always a valid scalar value.
+            out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+        }
+    }
+
+    pub fn push(&mut self, chunk: &[u8], out: &mut String) {
+        if chunk.is_empty() {
+            return;
+        }
+        out.reserve(chunk.len());
+        let le = self.little_endian;
+        let mut i = 0usize;
+        if let Some(b) = self.pending_byte.take() {
+            self.push_unit(decode_unit(b, chunk[0], le), out);
             i = 1;
         }
         while i + 1 < chunk.len() {
-            units.push(decode_unit(chunk[i], chunk[i + 1], self.little_endian));
+            let u = if le {
+                u16::from_le_bytes([chunk[i], chunk[i + 1]])
+            } else {
+                u16::from_be_bytes([chunk[i], chunk[i + 1]])
+            };
+            self.push_unit(u, out);
             i += 2;
         }
         if i < chunk.len() {
             self.pending_byte = Some(chunk[i]);
-        }
-        if let Some(high) = self.pending_unit.take() {
-            if !units.is_empty() {
-                // Pair the carried high surrogate with the first new unit.
-                let mut combined = Vec::with_capacity(units.len() + 1);
-                combined.push(high);
-                combined.extend_from_slice(&units);
-                units = combined;
-            } else {
-                self.pending_unit = Some(high);
-                return;
-            }
-        }
-        if let Some(&last) = units.last() {
-            if (0xD800..=0xDBFF).contains(&last) {
-                self.pending_unit = Some(last);
-                units.pop();
-            }
-        }
-        for item in char::decode_utf16(units) {
-            match item {
-                Ok(ch) => out.push(ch),
-                Err(_) => {
-                    out.push('\u{FFFD}');
-                    self.had_error = true;
-                }
-            }
         }
     }
 
@@ -225,6 +227,49 @@ struct EolScanner {
 impl EolScanner {
     /// Append `text` to `out` with CRLF / CR normalized to LF, counting line endings.
     fn feed(&mut self, text: &str, out: &mut String) {
+        if text.is_empty() {
+            return;
+        }
+        // Fast path: bulk-copy runs between line breaks and scan raw bytes, only
+        // touching line terminators (avoids per-character UTF-8 push overhead).
+        if !self.pending_cr {
+            out.reserve(text.len());
+            let bytes = text.as_bytes();
+            let mut start = 0usize;
+            let mut i = 0usize;
+            while i < bytes.len() {
+                match bytes[i] {
+                    b'\r' => {
+                        if i + 1 < bytes.len() {
+                            out.push_str(&text[start..i]);
+                            out.push('\n');
+                            if bytes[i + 1] == b'\n' {
+                                self.crlf += 1;
+                                i += 2;
+                            } else {
+                                self.cr += 1;
+                                i += 1;
+                            }
+                            start = i;
+                        } else {
+                            // Trailing CR: the next chunk decides between CR and CRLF.
+                            out.push_str(&text[start..i]);
+                            self.pending_cr = true;
+                            return;
+                        }
+                    }
+                    b'\n' => {
+                        self.lf += 1;
+                        i += 1;
+                    }
+                    _ => i += 1,
+                }
+            }
+            if start < text.len() {
+                out.push_str(&text[start..]);
+            }
+            return;
+        }
         out.reserve(text.len());
         for ch in text.chars() {
             if self.pending_cr {
@@ -345,13 +390,15 @@ fn sniff_utf16(head: &[u8]) -> Option<bool> {
 
 /// Detect a legacy code page for non-UTF-8 data using `chardetng`.
 fn detect_legacy_encoding(path: &Path, head: &[u8]) -> Encoding {
-    let mut sample = head.to_vec();
     let max = 512 * 1024;
-    if sample.len() < max {
-        if let Ok(bytes) = std::fs::read(path) {
-            let take = bytes.len().min(max);
-            sample = bytes[..take].to_vec();
-        }
+    let mut sample = Vec::new();
+    if let Ok(mut file) = File::open(path) {
+        let _ = std::io::Read::by_ref(&mut file)
+            .take(max as u64)
+            .read_to_end(&mut sample);
+    }
+    if sample.is_empty() {
+        sample.extend_from_slice(head);
     }
     if sample.is_empty() {
         return Encoding::Utf8;
@@ -362,33 +409,55 @@ fn detect_legacy_encoding(path: &Path, head: &[u8]) -> Encoding {
     Encoding::from_codec(guess)
 }
 
-/// Decode a file with a legacy encoding via `encoding_rs` (full-buffer conversion,
-/// used only for non-Unicode code pages).
+/// Decode a file with a legacy encoding via `encoding_rs`, streaming through a
+/// `Decoder` in fixed-size chunks so memory stays proportional to the rope instead of
+/// holding the raw bytes and the full decoded text at once.
 fn decode_legacy_file(path: &Path, enc: Encoding) -> Result<LoadedFile, String> {
     let Some(codec) = enc.codec() else {
         return Err(format!("{} is not a legacy encoding", enc.label()));
     };
-    let bytes = std::fs::read(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    let (decoded, _used, _had_errors) = codec.decode(&bytes);
+    let file = File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let disk_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let mut reader = BufReader::with_capacity(IO_CHUNK, file);
+    let mut decoder = codec.new_decoder_without_bom_handling();
     let mut rope = Rope::new();
     let mut scanner = EolScanner::default();
+    let mut buf = vec![0u8; IO_CHUNK];
+    let mut decoded = String::new();
     let mut normalized = String::new();
-    let mut rest: &str = &decoded;
-    while !rest.is_empty() {
-        let mut cut = rest.len().min(IO_CHUNK);
-        while cut < rest.len() && !rest.is_char_boundary(cut) {
-            cut -= 1;
+    loop {
+        let n = read_chunk(&mut reader, &mut buf, path)?;
+        let last = n == 0;
+        let mut src: &[u8] = &buf[..n];
+        loop {
+            decoded.clear();
+            // `decode_to_string` never grows the String, so reserve the worst case
+            // (up to 4 UTF-8 bytes per input byte) plus room for decoder state.
+            decoded.reserve(src.len() * 4 + 64);
+            let (res, read, _) = decoder.decode_to_string(src, &mut decoded, last);
+            if !decoded.is_empty() {
+                normalized.clear();
+                scanner.feed(&decoded, &mut normalized);
+                if !normalized.is_empty() {
+                    rope.insert(rope.len_chars(), &normalized);
+                }
+            }
+            src = &src[read..];
+            match res {
+                encoding_rs::CoderResult::InputEmpty => break,
+                encoding_rs::CoderResult::OutputFull => {
+                    if src.is_empty() || read == 0 {
+                        // No input progress; nothing more can be emitted safely.
+                        break;
+                    }
+                }
+            }
         }
-        if cut == 0 {
+        if last {
             break;
         }
-        scanner.feed(&rest[..cut], &mut normalized);
-        if !normalized.is_empty() {
-            rope.insert(rope.len_chars(), &normalized);
-            normalized.clear();
-        }
-        rest = &rest[cut..];
     }
+    normalized.clear();
     scanner.finish(&mut normalized);
     if !normalized.is_empty() {
         rope.insert(rope.len_chars(), &normalized);
@@ -397,7 +466,7 @@ fn decode_legacy_file(path: &Path, enc: Encoding) -> Result<LoadedFile, String> 
         rope,
         eol: scanner.eol(),
         encoding: enc,
-        disk_bytes: bytes.len() as u64,
+        disk_bytes,
     })
 }
 
@@ -771,37 +840,37 @@ fn write_stream<W: Write>(
     let utf16 = encoding.is_utf16();
     let little = encoding.is_little_endian();
     let ucs2 = encoding.is_ucs2();
-    let mut scratch: Vec<u8> = Vec::with_capacity(IO_CHUNK * 2);
+    let mut units: Vec<u16> = Vec::with_capacity(IO_CHUNK / 2 + 16);
     for chunk in rope.chunks() {
         text.clear();
         push_with_eol(chunk, eol, &mut text);
         if utf16 {
-            scratch.clear();
-            scratch.reserve(text.len() * 2);
+            units.clear();
             if ucs2 {
                 // UCS-2 can only represent the BMP; substitute U+FFFD for astral characters.
-                for ch in text.chars() {
-                    let u = if (ch as u32) <= 0xFFFF {
+                units.extend(text.chars().map(|ch| {
+                    if (ch as u32) <= 0xFFFF {
                         ch as u16
                     } else {
                         0xFFFD
-                    };
-                    if little {
-                        scratch.extend_from_slice(&u.to_le_bytes());
-                    } else {
-                        scratch.extend_from_slice(&u.to_be_bytes());
                     }
-                }
+                }));
             } else {
-                for u in text.encode_utf16() {
-                    if little {
-                        scratch.extend_from_slice(&u.to_le_bytes());
-                    } else {
-                        scratch.extend_from_slice(&u.to_be_bytes());
-                    }
+                units.extend(text.encode_utf16());
+            }
+            // Swap in place on the opposite endianness, then write the raw UTF-16 bytes
+            // in one bulk copy instead of encoding unit by unit.
+            let swap = (cfg!(target_endian = "little") && !little)
+                || (cfg!(target_endian = "big") && little);
+            if swap {
+                for u in &mut units {
+                    *u = u.swap_bytes();
                 }
             }
-            w.write_all(&scratch)?;
+            // SAFETY: `u16` has no padding and the slice length is `units.len() * 2` bytes.
+            let bytes =
+                unsafe { std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2) };
+            w.write_all(bytes)?;
         } else {
             w.write_all(text.as_bytes())?;
         }
@@ -947,11 +1016,8 @@ mod tests {
             assert_eq!(loaded.rope.to_string(), rope.to_string(), "{enc:?} {eol:?}");
             let expected_eol = eol;
             assert_eq!(loaded.eol, expected_eol, "{enc:?}");
-            let expected_enc = match enc {
-                Encoding::Utf8 => Encoding::Utf8,
-                // UTF-8 BOM, UTF-16 with or without BOM all round-trip to the same variant.
-                other => other,
-            };
+            // UTF-8 BOM, UTF-16 with or without BOM all round-trip to the same variant.
+            let expected_enc = enc;
             assert_eq!(loaded.encoding, expected_enc, "{enc:?}");
             let _ = std::fs::remove_file(&path);
         }

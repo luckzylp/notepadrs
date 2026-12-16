@@ -194,9 +194,11 @@ impl Headless {
             ..Default::default()
         };
         if let Some(max) = self.viewport_maximized {
-            let mut vp = egui::ViewportInfo::default();
-            vp.maximized = Some(max);
-            vp.focused = Some(true);
+            let vp = egui::ViewportInfo {
+                maximized: Some(max),
+                focused: Some(true),
+                ..Default::default()
+            };
             raw.viewports.insert(ViewportId::ROOT, vp);
         }
         let ctx = self.ctx.clone();

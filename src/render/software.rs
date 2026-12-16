@@ -44,7 +44,7 @@ impl Texture {
     }
 
     /// Bilinear sample with normalized UV coordinates, clamped to edge.
-    #[inline]
+    #[inline(always)]
     fn sample_bilinear(&self, u: f32, v: f32) -> [f32; 4] {
         if self.width == 0 || self.height == 0 {
             return [1.0, 1.0, 1.0, 1.0];
@@ -81,6 +81,8 @@ pub struct SoftwareRenderer {
     textures: HashMap<TextureId, Texture>,
     /// RGBA8 framebuffer (premultiplied).
     fb: Vec<u8>,
+    /// Reusable per-frame triangle list (pixel space + precomputed increments).
+    prepared: Vec<PreparedTri>,
     width: u32,
     height: u32,
     /// Last frame statistics.
@@ -99,6 +101,7 @@ impl SoftwareRenderer {
         Self {
             textures: HashMap::new(),
             fb: Vec::new(),
+            prepared: Vec::new(),
             width: 0,
             height: 0,
             last_triangles: 0,
@@ -174,27 +177,12 @@ impl SoftwareRenderer {
         }
     }
 
-    #[inline]
-    fn blend_pixel(fb: &mut [u8], fb_w: usize, x: usize, y: usize, src: [f32; 4]) {
-        let i = (y * fb_w + x) * 4;
-        let sa = src[3].clamp(0.0, 1.0);
-        if sa >= 0.9995 && src[0] >= 0.9995 && src[1] >= 0.9995 && src[2] >= 0.9995 {
-            fb[i] = 255;
-            fb[i + 1] = 255;
-            fb[i + 2] = 255;
-            fb[i + 3] = 255;
-            return;
-        }
-        let inv = 1.0 - sa;
-        for ch in 0..4 {
-            let s = src[ch].clamp(0.0, 1.0);
-            let d = fb[i + ch] as f32 / 255.0;
-            let out = (s + d * inv).clamp(0.0, 1.0);
-            fb[i + ch] = (out * 255.0 + 0.5) as u8;
-        }
-    }
-
     /// Rasterize all primitives into the framebuffer.
+    ///
+    /// Triangles are prepared once (pixel-space coordinates, flat-colour detection and
+    /// incremental interpolation steps), then the framebuffer is split into horizontal
+    /// bands that are rasterized in parallel while preserving primitive order inside each
+    /// band (so blending stays deterministic and identical to single-threaded output).
     pub fn paint(
         &mut self,
         primitives: &[ClippedPrimitive],
@@ -206,30 +194,39 @@ impl SoftwareRenderer {
         if w == 0 || h == 0 {
             return;
         }
-        let [cr, cg, cb, ca] = clear.to_array();
-        for px in self.fb.chunks_exact_mut(4) {
-            px[0] = cr;
-            px[1] = cg;
-            px[2] = cb;
-            px[3] = ca;
+        let SoftwareRenderer {
+            textures,
+            fb,
+            prepared,
+            ..
+        } = self;
+        let clear_px = clear.to_array();
+        for px in fb.chunks_exact_mut(4) {
+            px.copy_from_slice(&clear_px);
         }
-        self.last_triangles = 0;
-        self.last_pixels_written = 0;
-        let mut written = 0usize;
+        prepared.clear();
         let ppp = pixels_per_point.max(0.01);
+        let inv255 = 1.0 / 255.0;
+        let mut tex_refs: Vec<&Texture> = Vec::new();
+        let mut tri_count = 0usize;
+
         for prim in primitives {
             let Primitive::Mesh(mesh) = &prim.primitive else {
                 continue;
             };
             let clip = prim.clip_rect;
-            let clip_x0 = ((clip.min.x * ppp).floor() as i32).clamp(0, w as i32) as usize;
-            let clip_y0 = ((clip.min.y * ppp).floor() as i32).clamp(0, h as i32) as usize;
-            let clip_x1 = ((clip.max.x * ppp).ceil() as i32).clamp(0, w as i32) as usize;
-            let clip_y1 = ((clip.max.y * ppp).ceil() as i32).clamp(0, h as i32) as usize;
+            let clip_x0 = ((clip.min.x * ppp).floor() as i32).clamp(0, w as i32);
+            let clip_y0 = ((clip.min.y * ppp).floor() as i32).clamp(0, h as i32);
+            let clip_x1 = ((clip.max.x * ppp).ceil() as i32).clamp(0, w as i32);
+            let clip_y1 = ((clip.max.y * ppp).ceil() as i32).clamp(0, h as i32);
             if clip_x1 <= clip_x0 || clip_y1 <= clip_y0 {
                 continue;
             }
-            let tex = self.textures.get(&mesh.texture_id);
+            let tex = textures.get(&mesh.texture_id);
+            let tex_index = tex.map(|t| {
+                tex_refs.push(t);
+                (tex_refs.len() - 1) as u32
+            });
             let verts = &mesh.vertices;
             let indices = &mesh.indices;
             let mut tri = 0;
@@ -244,8 +241,6 @@ impl SoftwareRenderer {
                 let v0 = &verts[i0];
                 let v1 = &verts[i1];
                 let v2 = &verts[i2];
-
-                // Convert to pixel space.
                 let p0 = [v0.pos.x * ppp, v0.pos.y * ppp];
                 let mut p1 = [v1.pos.x * ppp, v1.pos.y * ppp];
                 let mut p2 = [v2.pos.x * ppp, v2.pos.y * ppp];
@@ -255,86 +250,343 @@ impl SoftwareRenderer {
                 let uv0 = [v0.uv.x, v0.uv.y];
                 let mut uv1 = [v1.uv.x, v1.uv.y];
                 let mut uv2 = [v2.uv.x, v2.uv.y];
-
                 let mut area = edge(p0, p1, p2);
                 if area.abs() < 1e-9 {
                     continue;
                 }
                 if area < 0.0 {
-                    // Swap v1 and v2 to get positive orientation.
                     std::mem::swap(&mut p1, &mut p2);
                     std::mem::swap(&mut c1, &mut c2);
                     std::mem::swap(&mut uv1, &mut uv2);
                     area = -area;
                 }
-                self.last_triangles += 1;
+                tri_count += 1;
 
-                let min_x = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).max(clip_x0 as i32);
-                let max_x = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).min(clip_x1 as i32);
-                let min_y = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).max(clip_y0 as i32);
-                let max_y = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).min(clip_y1 as i32);
+                let min_x = (p0[0].min(p1[0]).min(p2[0]).floor() as i32).max(clip_x0);
+                let max_x = (p0[0].max(p1[0]).max(p2[0]).ceil() as i32).min(clip_x1);
+                let min_y = (p0[1].min(p1[1]).min(p2[1]).floor() as i32).max(clip_y0);
+                let max_y = (p0[1].max(p1[1]).max(p2[1]).ceil() as i32).min(clip_y1);
                 if min_x >= max_x || min_y >= max_y {
                     continue;
                 }
+
+                // Flat triangles (uniform colour + uniform UV, i.e. every solid rect and
+                // most panel backgrounds) skip barycentric interpolation and per-pixel
+                // texture sampling entirely.
+                let flat = if c0 == c1 && c1 == c2 && uv0 == uv1 && uv1 == uv2 {
+                    let mut src = [
+                        c0[0] as f32 * inv255,
+                        c0[1] as f32 * inv255,
+                        c0[2] as f32 * inv255,
+                        c0[3] as f32 * inv255,
+                    ];
+                    if let Some(tex) = tex {
+                        let t = tex.sample_bilinear(uv0[0], uv0[1]);
+                        src = [src[0] * t[0], src[1] * t[1], src[2] * t[2], src[3] * t[3]];
+                    }
+                    let a = to_u8(src[3]);
+                    if a == 0 {
+                        continue;
+                    }
+                    Some(FlatFill {
+                        c: [to_u8(src[0]), to_u8(src[1]), to_u8(src[2]), a],
+                    })
+                } else {
+                    None
+                };
+
                 let inv_area = 1.0 / area;
-                let tl0 = is_top_left(p1, p2);
-                let tl1 = is_top_left(p2, p0);
-                let tl2 = is_top_left(p0, p1);
-                // Edge equation increments for stepping one pixel in x / y.
-                // e(a, b, p) = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x)
-                // de/dx = -(b.y - a.y), de/dy = (b.x - a.x)
                 let dx0 = -(p2[1] - p1[1]);
-                let dy0 = p2[0] - p1[0];
                 let dx1 = -(p0[1] - p2[1]);
-                let dy1 = p0[0] - p2[0];
                 let dx2 = -(p1[1] - p0[1]);
-                let dy2 = p1[0] - p0[0];
+                let base = [
+                    c0[0] as f32 * inv255,
+                    c0[1] as f32 * inv255,
+                    c0[2] as f32 * inv255,
+                    c0[3] as f32 * inv255,
+                ];
+                let d1 = [
+                    (c1[0] as f32 - c0[0] as f32) * inv255,
+                    (c1[1] as f32 - c0[1] as f32) * inv255,
+                    (c1[2] as f32 - c0[2] as f32) * inv255,
+                    (c1[3] as f32 - c0[3] as f32) * inv255,
+                ];
+                let d2 = [
+                    (c2[0] as f32 - c0[0] as f32) * inv255,
+                    (c2[1] as f32 - c0[1] as f32) * inv255,
+                    (c2[2] as f32 - c0[2] as f32) * inv255,
+                    (c2[3] as f32 - c0[3] as f32) * inv255,
+                ];
+                let duv1 = [uv1[0] - uv0[0], uv1[1] - uv0[1]];
+                let duv2 = [uv2[0] - uv0[0], uv2[1] - uv0[1]];
+                let db1dx = dx1 * inv_area;
+                let db2dx = dx2 * inv_area;
+                let dcol_x = [
+                    db1dx * d1[0] + db2dx * d2[0],
+                    db1dx * d1[1] + db2dx * d2[1],
+                    db1dx * d1[2] + db2dx * d2[2],
+                    db1dx * d1[3] + db2dx * d2[3],
+                ];
+                let duv_x = [
+                    db1dx * duv1[0] + db2dx * duv2[0],
+                    db1dx * duv1[1] + db2dx * duv2[1],
+                ];
+                prepared.push(PreparedTri {
+                    p: [p0, p1, p2],
+                    base,
+                    d1,
+                    d2,
+                    uv0,
+                    duv1,
+                    duv2,
+                    dcol_x,
+                    duv_x,
+                    min_x,
+                    max_x,
+                    min_y,
+                    max_y,
+                    inv_area,
+                    edge_dx: [dx0, dx1, dx2],
+                    tl: [
+                        is_top_left(p1, p2),
+                        is_top_left(p2, p0),
+                        is_top_left(p0, p1),
+                    ],
+                    flat,
+                    tex: if flat.is_none() { tex_index } else { None },
+                });
+            }
+        }
+        self.last_triangles = tri_count;
 
-                let ix0 = (c0[0] as f32, c0[1] as f32, c0[2] as f32, c0[3] as f32);
-                let ix1 = (c1[0] as f32, c1[1] as f32, c1[2] as f32, c1[3] as f32);
-                let ix2 = (c2[0] as f32, c2[1] as f32, c2[2] as f32, c2[3] as f32);
-                let inv255 = 1.0 / 255.0;
+        let threads = if h >= 96 && w >= 96 {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(16)
+                .min(h / 32)
+                .max(1)
+        } else {
+            1
+        };
+        let written = if threads <= 1 {
+            rasterize_band(fb, w, 0, h as i32, prepared, &tex_refs)
+        } else {
+            let band_h = h.div_ceil(threads);
+            let mut total = 0usize;
+            let fb_slice: &mut [u8] = fb.as_mut_slice();
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(threads);
+                let mut y0 = 0usize;
+                for chunk in fb_slice.chunks_mut(band_h * w * 4) {
+                    let rows = chunk.len() / (w * 4);
+                    let y_start = y0 as i32;
+                    let y_end = (y0 + rows) as i32;
+                    y0 += rows;
+                    let tris: &[PreparedTri] = prepared;
+                    let texs: &[&Texture] = &tex_refs;
+                    handles.push(
+                        scope.spawn(move || rasterize_band(chunk, w, y_start, y_end, tris, texs)),
+                    );
+                }
+                for handle in handles {
+                    total += handle.join().unwrap_or(0);
+                }
+            });
+            total
+        };
+        self.last_pixels_written = written;
+    }
+}
 
-                for py in min_y..max_y {
+/// Uniform fill colour (premultiplied 8-bit) for flat triangles.
+#[derive(Clone, Copy)]
+struct FlatFill {
+    c: [u8; 4],
+}
+
+/// A triangle flattened into pixel space with precomputed interpolation steps.
+#[derive(Clone, Copy)]
+struct PreparedTri {
+    p: [[f32; 2]; 3],
+    base: [f32; 4],
+    d1: [f32; 4],
+    d2: [f32; 4],
+    uv0: [f32; 2],
+    duv1: [f32; 2],
+    duv2: [f32; 2],
+    dcol_x: [f32; 4],
+    duv_x: [f32; 2],
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+    inv_area: f32,
+    edge_dx: [f32; 3],
+    tl: [bool; 3],
+    flat: Option<FlatFill>,
+    tex: Option<u32>,
+}
+
+#[inline(always)]
+fn to_u8(x: f32) -> u8 {
+    (x * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// Exact `x / 255` for `x < 65280`.
+#[inline(always)]
+fn div255(x: u32) -> u32 {
+    (x + 1 + (x >> 8)) >> 8
+}
+
+#[inline(always)]
+fn blend_u8(fb: &mut [u8], i: usize, s: [u32; 4]) {
+    let sa = s[3];
+    if sa == 255 {
+        fb[i] = s[0] as u8;
+        fb[i + 1] = s[1] as u8;
+        fb[i + 2] = s[2] as u8;
+        fb[i + 3] = 255;
+        return;
+    }
+    let inv = 255 - sa;
+    fb[i] = (s[0] + div255(fb[i] as u32 * inv)).min(255) as u8;
+    fb[i + 1] = (s[1] + div255(fb[i + 1] as u32 * inv)).min(255) as u8;
+    fb[i + 2] = (s[2] + div255(fb[i + 2] as u32 * inv)).min(255) as u8;
+    fb[i + 3] = (s[3] + div255(fb[i + 3] as u32 * inv)).min(255) as u8;
+}
+
+#[inline(always)]
+fn blend_f32(fb: &mut [u8], i: usize, src: [f32; 4]) {
+    let a = (src[3] * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+    if a == 0 {
+        return;
+    }
+    let s = [
+        (src[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u32,
+        (src[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u32,
+        (src[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u32,
+        a,
+    ];
+    blend_u8(fb, i, s);
+}
+
+/// Rasterize the triangles intersecting rows `[y0, y1)` into `fb` (which starts at row y0).
+fn rasterize_band(
+    fb: &mut [u8],
+    fb_w: usize,
+    y0: i32,
+    y1: i32,
+    tris: &[PreparedTri],
+    textures: &[&Texture],
+) -> usize {
+    let mut written = 0usize;
+    let row_stride = fb_w * 4;
+    for tri in tris {
+        let rmin_y = tri.min_y.max(y0);
+        let rmax_y = tri.max_y.min(y1);
+        if rmin_y >= rmax_y {
+            continue;
+        }
+        let [p0, p1, p2] = tri.p;
+        let [dx0, dx1, dx2] = tri.edge_dx;
+        let [tl0, tl1, tl2] = tri.tl;
+        if let Some(flat) = tri.flat {
+            let [fr, fg, fbl, fa] = flat.c;
+            if fa == 255 {
+                let packed = [fr, fg, fbl, 255u8];
+                for py in rmin_y..rmax_y {
                     let fy = py as f32 + 0.5;
-                    let fx_start = min_x as f32 + 0.5;
+                    let fx_start = tri.min_x as f32 + 0.5;
                     let mut e0 = edge_px(p1, p2, fx_start, fy);
                     let mut e1 = edge_px(p2, p0, fx_start, fy);
                     let mut e2 = edge_px(p0, p1, fx_start, fy);
-                    for px in min_x..max_x {
-                        let inside = (e0 > 0.0 || (e0 == 0.0 && tl0))
+                    let row = (py - y0) as usize * row_stride;
+                    for px in tri.min_x..tri.max_x {
+                        if (e0 > 0.0 || (e0 == 0.0 && tl0))
                             && (e1 > 0.0 || (e1 == 0.0 && tl1))
-                            && (e2 > 0.0 || (e2 == 0.0 && tl2));
-                        if inside {
-                            let b0 = e0 * inv_area;
-                            let b1 = e1 * inv_area;
-                            let b2 = e2 * inv_area;
-                            let mut src = [
-                                (b0 * ix0.0 + b1 * ix1.0 + b2 * ix2.0) * inv255,
-                                (b0 * ix0.1 + b1 * ix1.1 + b2 * ix2.1) * inv255,
-                                (b0 * ix0.2 + b1 * ix1.2 + b2 * ix2.2) * inv255,
-                                (b0 * ix0.3 + b1 * ix1.3 + b2 * ix2.3) * inv255,
-                            ];
-                            if let Some(tex) = tex {
-                                let u = b0 * uv0[0] + b1 * uv1[0] + b2 * uv2[0];
-                                let v = b0 * uv0[1] + b1 * uv1[1] + b2 * uv2[1];
-                                let t = tex.sample_bilinear(u, v);
-                                // Premultiplied source-over multiply (same as egui's shader).
-                                src = [src[0] * t[0], src[1] * t[1], src[2] * t[2], src[3] * t[3]];
-                            }
-                            Self::blend_pixel(&mut self.fb, w, px as usize, py as usize, src);
+                            && (e2 > 0.0 || (e2 == 0.0 && tl2))
+                        {
+                            let i = row + px as usize * 4;
+                            fb[i..i + 4].copy_from_slice(&packed);
                             written += 1;
                         }
                         e0 += dx0;
                         e1 += dx1;
                         e2 += dx2;
                     }
-                    let _ = (dy0, dy1, dy2);
+                }
+            } else {
+                let s = [fr as u32, fg as u32, fbl as u32, fa as u32];
+                for py in rmin_y..rmax_y {
+                    let fy = py as f32 + 0.5;
+                    let fx_start = tri.min_x as f32 + 0.5;
+                    let mut e0 = edge_px(p1, p2, fx_start, fy);
+                    let mut e1 = edge_px(p2, p0, fx_start, fy);
+                    let mut e2 = edge_px(p0, p1, fx_start, fy);
+                    let row = (py - y0) as usize * row_stride;
+                    for px in tri.min_x..tri.max_x {
+                        if (e0 > 0.0 || (e0 == 0.0 && tl0))
+                            && (e1 > 0.0 || (e1 == 0.0 && tl1))
+                            && (e2 > 0.0 || (e2 == 0.0 && tl2))
+                        {
+                            let i = row + px as usize * 4;
+                            blend_u8(fb, i, s);
+                            written += 1;
+                        }
+                        e0 += dx0;
+                        e1 += dx1;
+                        e2 += dx2;
+                    }
+                }
+            }
+        } else {
+            let tex = tri.tex.map(|i| textures[i as usize]);
+            for py in rmin_y..rmax_y {
+                let fy = py as f32 + 0.5;
+                let fx_start = tri.min_x as f32 + 0.5;
+                let mut e0 = edge_px(p1, p2, fx_start, fy);
+                let mut e1 = edge_px(p2, p0, fx_start, fy);
+                let mut e2 = edge_px(p0, p1, fx_start, fy);
+                let b1 = e1 * tri.inv_area;
+                let b2 = e2 * tri.inv_area;
+                let mut col = [
+                    tri.base[0] + b1 * tri.d1[0] + b2 * tri.d2[0],
+                    tri.base[1] + b1 * tri.d1[1] + b2 * tri.d2[1],
+                    tri.base[2] + b1 * tri.d1[2] + b2 * tri.d2[2],
+                    tri.base[3] + b1 * tri.d1[3] + b2 * tri.d2[3],
+                ];
+                let mut u = tri.uv0[0] + b1 * tri.duv1[0] + b2 * tri.duv2[0];
+                let mut v = tri.uv0[1] + b1 * tri.duv1[1] + b2 * tri.duv2[1];
+                let row = (py - y0) as usize * row_stride;
+                for px in tri.min_x..tri.max_x {
+                    if (e0 > 0.0 || (e0 == 0.0 && tl0))
+                        && (e1 > 0.0 || (e1 == 0.0 && tl1))
+                        && (e2 > 0.0 || (e2 == 0.0 && tl2))
+                    {
+                        let mut src = col;
+                        if let Some(tex) = tex {
+                            let t = tex.sample_bilinear(u, v);
+                            src = [src[0] * t[0], src[1] * t[1], src[2] * t[2], src[3] * t[3]];
+                        }
+                        let i = row + px as usize * 4;
+                        blend_f32(fb, i, src);
+                        written += 1;
+                    }
+                    e0 += dx0;
+                    e1 += dx1;
+                    e2 += dx2;
+                    col[0] += tri.dcol_x[0];
+                    col[1] += tri.dcol_x[1];
+                    col[2] += tri.dcol_x[2];
+                    col[3] += tri.dcol_x[3];
+                    u += tri.duv_x[0];
+                    v += tri.duv_x[1];
                 }
             }
         }
-        self.last_pixels_written = written;
     }
+    written
 }
 
 #[inline]

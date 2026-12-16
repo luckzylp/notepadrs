@@ -1,13 +1,13 @@
-//! Performance, memory and startup benchmark suite for RS Editor.
-//!
-//! Run with:
-//! ```sh
-//! cargo bench --bench performance
-//! ```
-//!
-//! Output is line oriented so it can be consumed by tools such as fast-anything:
-//! * `check.*` lines are deterministic workload checksums that must stay identical.
-//! * `measure.*` lines are timings / throughput / memory numbers (noisy by nature).
+// Performance, memory and startup benchmark suite for RS Editor.
+//
+// Run with:
+// ```sh
+// cargo bench --bench performance
+// ```
+//
+// Output is line oriented so it can be consumed by tools such as fast-anything:
+// * `check.*` lines are deterministic workload checksums that must stay identical.
+// * `measure.*` lines are timings / throughput / memory numbers (noisy by nature).
 
 use rseditor::core::document::{Document, EditKind, Encoding, Eol};
 use rseditor::core::search::{SearchEngine, SearchOptions, MATCH_LIMIT};
@@ -211,7 +211,11 @@ fn bench_startup() {
         steady.push(median_ms(fs));
         drop(h);
     }
-    measure("startup.headless_session_ms", median_ms(session_times), "ms");
+    measure(
+        "startup.headless_session_ms",
+        median_ms(session_times),
+        "ms",
+    );
     measure("startup.first_frame_ms", median_ms(first_frame), "ms");
     measure("startup.steady_frame_ms", median_ms(steady), "ms");
     measure("startup.frame_ui_ms", median_ms(ui), "ms");
@@ -237,7 +241,11 @@ fn bench_startup() {
             PathBuf::from("target").join("release").join(exe)
         });
     if !bin.exists() {
-        measure("startup.process_headless_ms", -1.0, "ms (release binary not built)");
+        measure(
+            "startup.process_headless_ms",
+            -1.0,
+            "ms (release binary not built)",
+        );
         return;
     }
     let mut proc_times = Vec::new();
@@ -259,7 +267,10 @@ fn bench_startup() {
         measure("startup.process_headless_ms", median_ms(proc_times), "ms");
     }
     // Real window smoke (GUI subsystem): CPU and automatic (GPU-preferred) renderer.
-    for (key, renderer) in [("process_gui_cpu_ms", "cpu"), ("process_gui_auto_ms", "auto")] {
+    for (key, renderer) in [
+        ("process_gui_cpu_ms", "cpu"),
+        ("process_gui_auto_ms", "auto"),
+    ] {
         let mut ts = Vec::new();
         for _ in 0..2 {
             let (ok, ms) = timed(|| {
@@ -329,7 +340,11 @@ fn bench_open_save(dir: &Path) {
         save8.push(ms);
     }
     measure("save.utf8_10mb_ms", median_ms(save8), "ms");
-    measure("mem.save_utf8_10mb_peak_mib", mib(peak_bytes().saturating_sub(base)), "MiB");
+    measure(
+        "mem.save_utf8_10mb_peak_mib",
+        mib(peak_bytes().saturating_sub(base)),
+        "MiB",
+    );
 
     let out16 = dir.join("bench_out_utf16.rs");
     doc.encoding = Encoding::Utf16LeBom;
@@ -343,7 +358,11 @@ fn bench_open_save(dir: &Path) {
         save16.push(ms);
     }
     measure("save.utf16le_bom_10mb_ms", median_ms(save16), "ms");
-    measure("mem.save_utf16_10mb_peak_mib", mib(peak_bytes().saturating_sub(base)), "MiB");
+    measure(
+        "mem.save_utf16_10mb_peak_mib",
+        mib(peak_bytes().saturating_sub(base)),
+        "MiB",
+    );
     check("save.utf16_bytes", std::fs::metadata(&out16).unwrap().len());
     doc.encoding = Encoding::Utf8;
 
@@ -359,7 +378,11 @@ fn bench_open_save(dir: &Path) {
     measure("open.50mb_ms", open50_ms, "ms");
     measure("open.50mb_mibs", 50.0 / (open50_ms / 1000.0), "MiB/s");
     measure("mem.open_50mb_peak_mib", mib(peak50), "MiB");
-    measure("mem.doc_50mb_mib", mib(doc50.rope.len_bytes()), "MiB (rope payload)");
+    measure(
+        "mem.doc_50mb_mib",
+        mib(doc50.rope.len_bytes()),
+        "MiB (rope payload)",
+    );
     check("open50.lines", doc50.len_lines());
     drop(doc50);
 
@@ -385,15 +408,25 @@ fn bench_open_save(dir: &Path) {
     let mut state: u64 = 0x9e3779b97f4a7c15;
     let mut edit_ns = Vec::with_capacity(500);
     for _ in 0..500 {
-        state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        state = state
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         let pos = (state >> 16) as usize % len_chars;
         let t = Instant::now();
         doc.apply_edit(pos, pos, "x", EditKind::Other);
         edit_ns.push(t.elapsed().as_nanos() as f64);
     }
     edit_ns.sort_by(|a, b| a.partial_cmp(b).unwrap());
-    measure("edit.10mb_insert_us", edit_ns[edit_ns.len() / 2] / 1000.0, "us (median)");
-    measure("edit.10mb_insert_p95_us", edit_ns[edit_ns.len() * 95 / 100] / 1000.0, "us");
+    measure(
+        "edit.10mb_insert_us",
+        edit_ns[edit_ns.len() / 2] / 1000.0,
+        "us (median)",
+    );
+    measure(
+        "edit.10mb_insert_p95_us",
+        edit_ns[edit_ns.len() * 95 / 100] / 1000.0,
+        "us",
+    );
     check("edit.10mb_chars_after", doc.len_chars());
     check("edit.10mb_hash", fnv1a(doc.rope.to_string().as_bytes()));
 
@@ -436,7 +469,11 @@ fn bench_highlight() {
             }
         }
     }
-    measure("highlight.ts_rust_cold_ms", median_ms(cold), "ms (2000 lines)");
+    measure(
+        "highlight.ts_rust_cold_ms",
+        median_ms(cold),
+        "ms (2000 lines)",
+    );
     measure("mem.highlight_ts_rust_peak_mib", mib(peak), "MiB");
     check("highlight.rust_spans", span_count);
     check("highlight.rust_color_hash", color_hash);
@@ -455,7 +492,11 @@ fn bench_highlight() {
         });
         edits.push(ms);
     }
-    measure("highlight.ts_rust_edit_ms", median_ms(edits), "ms (per edit)");
+    measure(
+        "highlight.ts_rust_edit_ms",
+        median_ms(edits),
+        "ms (per edit)",
+    );
 
     // ---- Larger TS file (Python 4000 lines) to see scaling ----
     let py_src: String = (0..4000)
@@ -482,7 +523,11 @@ fn bench_highlight() {
         sql_cold.push(ms);
         sql_cache = c;
     }
-    measure("highlight.syntect_sql_cold_ms", median_ms(sql_cold), "ms (2000 lines)");
+    measure(
+        "highlight.syntect_sql_cold_ms",
+        median_ms(sql_cold),
+        "ms (2000 lines)",
+    );
     let mut sql_doc2 = sql_doc.clone();
     let mut sql_edits = Vec::new();
     for i in 0..10 {
@@ -494,7 +539,11 @@ fn bench_highlight() {
         });
         sql_edits.push(ms);
     }
-    measure("highlight.syntect_sql_edit_ms", median_ms(sql_edits), "ms (per edit)");
+    measure(
+        "highlight.syntect_sql_edit_ms",
+        median_ms(sql_edits),
+        "ms (per edit)",
+    );
 }
 
 fn bench_search(dir: &Path) {
@@ -566,7 +615,11 @@ fn bench_render() {
         tess.push(h.last_tess_ms);
         paint.push(h.last_paint_ms);
     }
-    measure("render.cpu_frame_ms", median_ms(totals.clone()), "ms (median)");
+    measure(
+        "render.cpu_frame_ms",
+        median_ms(totals.clone()),
+        "ms (median)",
+    );
     measure(
         "render.cpu_frame_mean_ms",
         totals.iter().sum::<f64>() / totals.len() as f64,
@@ -577,8 +630,16 @@ fn bench_render() {
     measure("render.frame_paint_ms", median_ms(paint), "ms");
     check("render.triangles", h.renderer.last_triangles);
     check("render.pixels_written", h.renderer.last_pixels_written);
-    measure("mem.headless_session_peak_mib", mib(peak_bytes().saturating_sub(base)), "MiB");
-    measure("mem.headless_session_live_mib", mib(live_bytes().saturating_sub(base)), "MiB");
+    measure(
+        "mem.headless_session_peak_mib",
+        mib(peak_bytes().saturating_sub(base)),
+        "MiB",
+    );
+    measure(
+        "mem.headless_session_live_mib",
+        mib(live_bytes().saturating_sub(base)),
+        "MiB",
+    );
     drop(h);
 }
 

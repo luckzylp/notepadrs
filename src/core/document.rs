@@ -64,6 +64,21 @@ impl Eol {
     }
 }
 
+/// One edit in char coordinates (old text -> new text), used for incremental
+/// tree-sitter re-parsing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EditDelta {
+    pub start: usize,
+    pub old_end: usize,
+    pub new_end: usize,
+}
+
+fn next_edit_epoch() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// File encoding.
 ///
 /// Conversion targets: Unicode
@@ -181,7 +196,7 @@ pub fn ansi_codec_for_acp(acp: u32) -> &'static encoding_rs::Encoding {
 pub fn ansi_codec() -> &'static encoding_rs::Encoding {
     use std::sync::OnceLock;
     static ANSI: OnceLock<&'static encoding_rs::Encoding> = OnceLock::new();
-    *ANSI.get_or_init(|| {
+    ANSI.get_or_init(|| {
         #[cfg(windows)]
         let acp = unsafe { GetACP() };
         #[cfg(not(windows))]
@@ -276,21 +291,66 @@ impl Encoding {
         const VIETNAMESE: &[Encoding] = &[E::Windows1258];
         const OTHER_ISO: &[Encoding] = &[E::Iso8859_3, E::Iso8859_10, E::Iso8859_14, E::Iso8859_16];
         &[
-            EncodingGroup { name: "Unicode & ANSI", items: UNICODE },
-            EncodingGroup { name: "Chinese", items: CHINESE },
-            EncodingGroup { name: "Japanese", items: JAPANESE },
-            EncodingGroup { name: "Korean", items: KOREAN },
-            EncodingGroup { name: "Western European", items: WESTERN },
-            EncodingGroup { name: "Central European", items: CENTRAL },
-            EncodingGroup { name: "Baltic", items: BALTIC },
-            EncodingGroup { name: "Cyrillic", items: CYRILLIC },
-            EncodingGroup { name: "Greek", items: GREEK },
-            EncodingGroup { name: "Turkish", items: TURKISH },
-            EncodingGroup { name: "Hebrew", items: HEBREW },
-            EncodingGroup { name: "Arabic", items: ARABIC },
-            EncodingGroup { name: "Thai", items: THAI },
-            EncodingGroup { name: "Vietnamese", items: VIETNAMESE },
-            EncodingGroup { name: "Other ISO-8859", items: OTHER_ISO },
+            EncodingGroup {
+                name: "Unicode & ANSI",
+                items: UNICODE,
+            },
+            EncodingGroup {
+                name: "Chinese",
+                items: CHINESE,
+            },
+            EncodingGroup {
+                name: "Japanese",
+                items: JAPANESE,
+            },
+            EncodingGroup {
+                name: "Korean",
+                items: KOREAN,
+            },
+            EncodingGroup {
+                name: "Western European",
+                items: WESTERN,
+            },
+            EncodingGroup {
+                name: "Central European",
+                items: CENTRAL,
+            },
+            EncodingGroup {
+                name: "Baltic",
+                items: BALTIC,
+            },
+            EncodingGroup {
+                name: "Cyrillic",
+                items: CYRILLIC,
+            },
+            EncodingGroup {
+                name: "Greek",
+                items: GREEK,
+            },
+            EncodingGroup {
+                name: "Turkish",
+                items: TURKISH,
+            },
+            EncodingGroup {
+                name: "Hebrew",
+                items: HEBREW,
+            },
+            EncodingGroup {
+                name: "Arabic",
+                items: ARABIC,
+            },
+            EncodingGroup {
+                name: "Thai",
+                items: THAI,
+            },
+            EncodingGroup {
+                name: "Vietnamese",
+                items: VIETNAMESE,
+            },
+            EncodingGroup {
+                name: "Other ISO-8859",
+                items: OTHER_ISO,
+            },
         ]
     }
 
@@ -531,6 +591,10 @@ pub struct Document {
     pub version: u64,
     /// Line from which cached syntax highlighting must be recomputed.
     pub highlight_dirty_from: usize,
+    /// Epoch of the current edit log; changes on full buffer replacements.
+    pub edit_epoch: u64,
+    /// Sequential edits applied in the current epoch (for incremental tree-sitter).
+    pub edit_log: Vec<EditDelta>,
     /// Cursor position as a char index.
     pub cursor: usize,
     /// Selection anchor (char index). `None` when there is no selection.
@@ -579,6 +643,8 @@ impl Document {
             disk_bytes: 0,
             version: 1,
             highlight_dirty_from: 0,
+            edit_epoch: next_edit_epoch(),
+            edit_log: Vec::new(),
             cursor: 0,
             anchor: None,
             goal_col: None,
@@ -811,6 +877,21 @@ impl Document {
         Instant::now()
     }
 
+    /// Record an edit delta for incremental highlighting. If the log grows too long
+    /// (e.g. a long batch of programmatic edits) it is reset with a fresh epoch, which
+    /// forces the highlighter to do a full rebuild.
+    fn record_edit_delta(&mut self, start: usize, old_end: usize, new_end: usize) {
+        if self.edit_log.len() >= 256 {
+            self.edit_log.clear();
+            self.edit_epoch = next_edit_epoch();
+        }
+        self.edit_log.push(EditDelta {
+            start,
+            old_end,
+            new_end,
+        });
+    }
+
     /// Replace `start..end` (char indices) with `text`, recording an undo entry.
     /// Returns the cursor position after the edit.
     pub fn apply_edit(&mut self, start: usize, end: usize, text: &str, kind: EditKind) -> usize {
@@ -903,6 +984,7 @@ impl Document {
         self.anchor = None;
         self.goal_col = None;
         self.version = self.version.wrapping_add(1);
+        self.record_edit_delta(start, end, start + inserted_chars);
         self.highlight_dirty_from = self.highlight_dirty_from.min(
             self.rope
                 .char_to_line(start.min(self.rope.len_chars().saturating_sub(1))),
@@ -955,13 +1037,16 @@ impl Document {
             return false;
         };
         let s = rec.start;
-        let e = s + rec.inserted.chars().count();
+        let inserted_count = rec.inserted.chars().count();
+        let removed_count = rec.removed.chars().count();
+        let e = s + inserted_count;
         if e > s {
             self.rope.remove(s..e);
         }
         if !rec.removed.is_empty() {
             self.rope.insert(s, &rec.removed);
         }
+        self.record_edit_delta(s, s + inserted_count, s + removed_count);
         self.cursor = rec.cursor_before.0.min(self.len_chars());
         self.anchor = rec.cursor_before.1.map(|a| a.min(self.len_chars()));
         self.goal_col = None;
@@ -984,13 +1069,16 @@ impl Document {
         };
         let s = rec.start;
         let before = (self.cursor, self.anchor);
-        let e = s + rec.removed.chars().count();
+        let removed_count = rec.removed.chars().count();
+        let inserted_count = rec.inserted.chars().count();
+        let e = s + removed_count;
         if e > s {
             self.rope.remove(s..e);
         }
         if !rec.inserted.is_empty() {
             self.rope.insert(s, &rec.inserted);
         }
+        self.record_edit_delta(s, s + removed_count, s + inserted_count);
         self.cursor = rec.cursor_after.0.min(self.len_chars());
         self.anchor = rec.cursor_after.1.map(|a| a.min(self.len_chars()));
         self.goal_col = None;
@@ -1857,6 +1945,8 @@ impl Document {
         self.anchor = None;
         self.goal_col = None;
         self.highlight_dirty_from = 0;
+        self.edit_epoch = next_edit_epoch();
+        self.edit_log.clear();
         self.version = self.version.wrapping_add(1);
         self.dirty = true;
     }
@@ -1924,6 +2014,8 @@ impl Document {
         self.anchor = None;
         self.goal_col = None;
         self.highlight_dirty_from = 0;
+        self.edit_epoch = next_edit_epoch();
+        self.edit_log.clear();
         self.version = self.version.wrapping_add(1);
         self.dirty = false;
         self.saved_version = self.version;

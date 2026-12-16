@@ -37,9 +37,10 @@ impl SyntaxManager {
         // Languages covered by tree-sitter grammars that syntect does not name identically.
         for name in crate::core::treesitter::display_names() {
             if !languages.iter().any(|l| l.eq_ignore_ascii_case(name))
-                && !languages
-                    .iter()
-                    .any(|l| crate::core::treesitter::key_for_language_name(l) == crate::core::treesitter::key_for_language_name(name))
+                && !languages.iter().any(|l| {
+                    crate::core::treesitter::key_for_language_name(l)
+                        == crate::core::treesitter::key_for_language_name(name)
+                })
             {
                 languages.push(name.to_string());
             }
@@ -210,6 +211,10 @@ pub struct HighlightCache {
     enabled: bool,
     /// Whether `spans` were produced by tree-sitter (full-document cache).
     ts: bool,
+    /// Cached tree-sitter parse for incremental re-highlighting.
+    ts_state: Option<crate::core::treesitter::TsState>,
+    ts_epoch: u64,
+    ts_applied: usize,
 }
 
 impl HighlightCache {
@@ -222,6 +227,9 @@ impl HighlightCache {
         self.states.clear();
         self.version = 0;
         self.ts = false;
+        self.ts_state = None;
+        self.ts_epoch = 0;
+        self.ts_applied = 0;
     }
 
     pub fn invalidate_from(&mut self, line: usize) {
@@ -264,9 +272,12 @@ impl SyntaxManager {
             cache.states.clear();
             cache.version = 0;
             cache.ts = false;
+            cache.ts_state = None;
+            cache.ts_epoch = 0;
+            cache.ts_applied = 0;
         }
 
-        // Tree-sitter path for supported languages (bounded so full re-parses stay fast).
+        // Tree-sitter path for supported languages (bounded so parses stay fast).
         // Larger documents fall back to syntect's incremental per-line highlighter.
         const TS_MAX_LINES: usize = 20_000;
         const TS_MAX_BYTES: usize = 512 * 1024;
@@ -279,19 +290,52 @@ impl SyntaxManager {
                 return;
             }
             let theme = self.theme(theme_name);
+            // Fast path: apply the single edit recorded since the last sync to the cached
+            // parse tree and only re-query the changed lines.
+            if cache.ts
+                && cache.ts_epoch == doc.edit_epoch
+                && cache.ts_applied < doc.edit_log.len()
+                && doc.edit_log.len() - cache.ts_applied == 1
+            {
+                let delta = doc.edit_log[cache.ts_applied];
+                let new_text = doc.rope.to_string();
+                if let Some(state) = cache.ts_state.as_mut() {
+                    let edit = crate::core::treesitter::CharEdit {
+                        start: delta.start,
+                        old_end: delta.old_end,
+                        new_end: delta.new_end,
+                    };
+                    if crate::core::treesitter::highlight_incremental(
+                        state,
+                        &mut cache.spans,
+                        &new_text,
+                        edit,
+                        theme,
+                    ) {
+                        cache.version = doc.version;
+                        cache.ts_applied = doc.edit_log.len();
+                        return;
+                    }
+                }
+            }
+            // Full (re)parse fallback.
             let text = doc.rope.to_string();
-            if let Some(lines) =
-                crate::core::treesitter::highlight_lines(&text, language, theme)
+            if let Some((state, lines)) =
+                crate::core::treesitter::highlight_full(&text, language, theme)
             {
                 cache.spans = lines;
                 cache.states.clear();
                 cache.version = doc.version;
                 cache.ts = true;
+                cache.ts_state = Some(state);
+                cache.ts_epoch = doc.edit_epoch;
+                cache.ts_applied = doc.edit_log.len();
                 return;
             }
         }
         if cache.ts {
             cache.ts = false;
+            cache.ts_state = None;
             cache.spans.clear();
             cache.states.clear();
             cache.version = 0;
@@ -503,26 +547,74 @@ mod tests {
     fn tree_sitter_highlights_common_languages() {
         let mgr = SyntaxManager::new();
         let samples: &[(&str, &str, &str)] = &[
-            ("main.rs", "fn main() {\n    let x = 42; // hi\n}\n", "let x"),
-            ("app.py", "def greet(name):\n    return f\"hi {name}\"\n", "def greet"),
+            (
+                "main.rs",
+                "fn main() {\n    let x = 42; // hi\n}\n",
+                "let x",
+            ),
+            (
+                "app.py",
+                "def greet(name):\n    return f\"hi {name}\"\n",
+                "def greet",
+            ),
             ("index.js", "const x = (a) => a + 1; // js\n", "const x"),
-            ("main.ts", "interface A { x: number }\nconst a: A = { x: 1 };\n", "interface A"),
-            ("App.tsx", "export const App = () => <div className=\"a\">hi</div>;\n", "export const"),
+            (
+                "main.ts",
+                "interface A { x: number }\nconst a: A = { x: 1 };\n",
+                "interface A",
+            ),
+            (
+                "App.tsx",
+                "export const App = () => <div className=\"a\">hi</div>;\n",
+                "export const",
+            ),
             ("data.json", "{\"key\": [1, true, null]}\n", "\"key\""),
             ("main.c", "int main(void) { return 0; }\n", "int main"),
-            ("main.cpp", "#include <vector>\nstruct S { int x; };\n", "struct S"),
-            ("main.go", "package main\nfunc main() { println(\"hi\") }\n", "package main"),
-            ("Main.java", "class Main { public static void main(String[] a) {} }\n", "class Main"),
+            (
+                "main.cpp",
+                "#include <vector>\nstruct S { int x; };\n",
+                "struct S",
+            ),
+            (
+                "main.go",
+                "package main\nfunc main() { println(\"hi\") }\n",
+                "package main",
+            ),
+            (
+                "Main.java",
+                "class Main { public static void main(String[] a) {} }\n",
+                "class Main",
+            ),
             ("run.sh", "#!/bin/bash\necho \"hi\"\n", "echo"),
             ("style.css", "body { color: #fff; }\n", "body"),
             ("index.html", "<div class=\"a\">hi</div>\n", "div"),
-            ("app.rb", "def hi(name)\n  puts \"hi #{name}\"\nend\n", "def hi"),
-            ("index.php", "<?php\nfunction hi($x) { return $x; }\n", "function hi"),
-            ("Program.cs", "class P { static void Main() { int x = 1; } }\n", "class P"),
+            (
+                "app.rb",
+                "def hi(name)\n  puts \"hi #{name}\"\nend\n",
+                "def hi",
+            ),
+            (
+                "index.php",
+                "<?php\nfunction hi($x) { return $x; }\n",
+                "function hi",
+            ),
+            (
+                "Program.cs",
+                "class P { static void Main() { int x = 1; } }\n",
+                "class P",
+            ),
             ("config.yaml", "name: value\nlist://n  - 1\n", "name"),
             ("Cargo.toml", "[package]\nname = \"x\"\n", "package"),
-            ("init.lua", "local function hi(x)\n  return x + 1\nend\n", "local function"),
-            ("main.zig", "const std = @import(\"std\");\npub fn main() void {}\n", "const std"),
+            (
+                "init.lua",
+                "local function hi(x)\n  return x + 1\nend\n",
+                "local function",
+            ),
+            (
+                "main.zig",
+                "const std = @import(\"std\");\npub fn main() void {}\n",
+                "const std",
+            ),
         ];
         for (file, src, needle) in samples {
             let lang = mgr.detect_language(Some(Path::new(file)), "");
@@ -532,7 +624,14 @@ mod tests {
             );
             let doc = Document::from_text(*file, src);
             let mut cache = HighlightCache::new();
-            mgr.ensure_highlighted(&doc, &mut cache, &lang, "base16-ocean.dark", usize::MAX, true);
+            mgr.ensure_highlighted(
+                &doc,
+                &mut cache,
+                &lang,
+                "base16-ocean.dark",
+                usize::MAX,
+                true,
+            );
             let theme_fg = mgr.theme("base16-ocean.dark").settings.foreground.unwrap();
             let plain =
                 Color32::from_rgba_unmultiplied(theme_fg.r, theme_fg.g, theme_fg.b, theme_fg.a);
@@ -547,11 +646,11 @@ mod tests {
                 }
             }
             assert!(total > 0, "{file} ({lang}): no highlight spans");
-            assert!(coloured > 0, "{file} ({lang}): all spans use the plain colour");
-            let needle_line = src
-                .lines()
-                .position(|l| l.contains(needle))
-                .unwrap_or(0);
+            assert!(
+                coloured > 0,
+                "{file} ({lang}): all spans use the plain colour"
+            );
+            let needle_line = src.lines().position(|l| l.contains(needle)).unwrap_or(0);
             let needle_col = src
                 .lines()
                 .nth(needle_line)
@@ -585,7 +684,14 @@ mod tests {
         let big = "let x = 1;\n".repeat(60_000);
         let big_doc = Document::from_text("big.rs", &big);
         let mut big_cache = HighlightCache::new();
-        mgr.ensure_highlighted(&big_doc, &mut big_cache, "Rust", "base16-ocean.dark", 2, true);
+        mgr.ensure_highlighted(
+            &big_doc,
+            &mut big_cache,
+            "Rust",
+            "base16-ocean.dark",
+            2,
+            true,
+        );
         assert_eq!(big_cache.computed_lines(), 3);
     }
 
