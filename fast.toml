@@ -11,6 +11,27 @@ warmup = 1
 timeout = "180s"
 ignore_lines = ['^measure\.']
 
+[[workload]]
+name = "render"
+run = ["./rseditor-bench.exe", "--only", "render"]
+warmup = 2
+timeout = "60s"
+ignore_lines = ['^measure\.']
+
+[[workload]]
+name = "io"
+run = ["./rseditor-bench.exe", "--only", "io"]
+warmup = 1
+timeout = "90s"
+ignore_lines = ['^measure\.']
+
+[[workload]]
+name = "highlight"
+run = ["./rseditor-bench.exe", "--only", "highlight"]
+warmup = 1
+timeout = "60s"
+ignore_lines = ['^measure\.']
+
 [checks]
 build = ["cmd", "/c", "scripts\\fa-build.cmd"]
 

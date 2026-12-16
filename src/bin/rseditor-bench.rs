@@ -583,15 +583,35 @@ fn bench_render() {
 }
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    // `--only <startup|io|highlight|search|render>` runs a single section (used by
+    // fast-anything workloads so each trial measures one focused, low-noise workload).
+    let only = args
+        .iter()
+        .position(|a| a == "--only")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
+    let want = |name: &str| only.as_deref().is_none_or(|o| o == name);
+
     let dir = work_dir();
     println!("# RS Editor benchmark suite");
     println!("# checksums are deterministic; timings vary between runs");
 
-    bench_startup();
-    bench_open_save(&dir);
-    bench_highlight();
-    bench_search(&dir);
-    bench_render();
+    if want("startup") {
+        bench_startup();
+    }
+    if want("io") {
+        bench_open_save(&dir);
+    }
+    if want("highlight") {
+        bench_highlight();
+    }
+    if want("search") {
+        bench_search(&dir);
+    }
+    if want("render") {
+        bench_render();
+    }
 
     // Leave the temporary work directory tidy (only files created by this benchmark).
     let _ = std::fs::remove_dir(&dir);
