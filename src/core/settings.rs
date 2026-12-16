@@ -7,8 +7,11 @@ use std::path::PathBuf;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum RendererKind {
-    /// Hardware accelerated rendering through `wgpu` (Vulkan / Metal / DX12).
+    /// Pick the best backend automatically: GPU (`wgpu`) when a usable adapter exists,
+    /// otherwise fall back to the CPU software rasterizer.
     #[default]
+    Auto,
+    /// Hardware accelerated rendering through `wgpu` (Vulkan / Metal / DirectX 12).
     Gpu,
     /// Pure software rasterizer presented through `softbuffer`; needs no GPU.
     Cpu,
@@ -17,7 +20,8 @@ pub enum RendererKind {
 impl RendererKind {
     pub fn parse(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "gpu" | "wgpu" | "auto" => Some(RendererKind::Gpu),
+            "auto" | "automatic" | "default" => Some(RendererKind::Auto),
+            "gpu" | "wgpu" => Some(RendererKind::Gpu),
             "cpu" | "software" | "sw" => Some(RendererKind::Cpu),
             _ => None,
         }
@@ -25,6 +29,7 @@ impl RendererKind {
 
     pub fn as_str(self) -> &'static str {
         match self {
+            RendererKind::Auto => "auto",
             RendererKind::Gpu => "gpu",
             RendererKind::Cpu => "cpu",
         }
@@ -32,6 +37,16 @@ impl RendererKind {
 
     pub fn label(self) -> &'static str {
         match self {
+            RendererKind::Auto => "Automatic (GPU, else CPU)",
+            RendererKind::Gpu => "GPU (wgpu)",
+            RendererKind::Cpu => "CPU (software)",
+        }
+    }
+
+    /// Short label used in menus and status tooltips.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            RendererKind::Auto => "Automatic",
             RendererKind::Gpu => "GPU (wgpu)",
             RendererKind::Cpu => "CPU (software)",
         }
@@ -72,7 +87,7 @@ impl Default for Settings {
         Self {
             theme: "Midnight".into(),
             font_size: 14.5,
-            renderer: RendererKind::Gpu,
+            renderer: RendererKind::Auto,
             word_wrap: false,
             show_whitespace: false,
             show_minimap: true,
@@ -168,7 +183,7 @@ mod tests {
     #[test]
     fn default_settings_are_sane() {
         let s = Settings::default();
-        assert_eq!(s.renderer, RendererKind::Gpu);
+        assert_eq!(s.renderer, RendererKind::Auto);
         assert_eq!(s.theme, "Midnight");
         assert!(s.font_size >= 12.0);
     }

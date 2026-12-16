@@ -34,6 +34,16 @@ impl SyntaxManager {
             .filter(|s| !s.hidden)
             .map(|s| s.name.clone())
             .collect();
+        // Languages covered by tree-sitter grammars that syntect does not name identically.
+        for name in crate::core::treesitter::display_names() {
+            if !languages.iter().any(|l| l.eq_ignore_ascii_case(name))
+                && !languages
+                    .iter()
+                    .any(|l| crate::core::treesitter::key_for_language_name(l) == crate::core::treesitter::key_for_language_name(name))
+            {
+                languages.push(name.to_string());
+            }
+        }
         languages.sort_by_key(|a| a.to_lowercase());
         languages.dedup();
         Self {
@@ -95,9 +105,15 @@ impl SyntaxManager {
                     if let Some(syn) = self.syntax_set.find_syntax_by_extension(ext) {
                         return syn.name.clone();
                     }
+                    if let Some(name) = crate::core::treesitter::display_name_for_extension(ext) {
+                        return name.to_string();
+                    }
                 }
                 if let Some(syn) = self.syntax_set.find_syntax_by_extension(&lower) {
                     return syn.name.clone();
+                }
+                if let Some(name) = crate::core::treesitter::display_name_for_extension(&lower) {
+                    return name.to_string();
                 }
             }
         }
@@ -192,6 +208,8 @@ pub struct HighlightCache {
     states: Vec<(HighlightState, ParseState)>,
     /// Whether highlighting is enabled for this sync.
     enabled: bool,
+    /// Whether `spans` were produced by tree-sitter (full-document cache).
+    ts: bool,
 }
 
 impl HighlightCache {
@@ -203,6 +221,7 @@ impl HighlightCache {
         self.spans.clear();
         self.states.clear();
         self.version = 0;
+        self.ts = false;
     }
 
     pub fn invalidate_from(&mut self, line: usize) {
@@ -241,6 +260,38 @@ impl SyntaxManager {
             cache.language = language.to_string();
             cache.theme = theme_name.to_string();
             cache.enabled = enabled;
+            cache.spans.clear();
+            cache.states.clear();
+            cache.version = 0;
+            cache.ts = false;
+        }
+
+        // Tree-sitter path for supported languages (bounded so full re-parses stay fast).
+        // Larger documents fall back to syntect's incremental per-line highlighter.
+        const TS_MAX_LINES: usize = 20_000;
+        const TS_MAX_BYTES: usize = 512 * 1024;
+        if enabled
+            && doc.len_lines() <= TS_MAX_LINES
+            && doc.rope.len_bytes() <= TS_MAX_BYTES
+            && crate::core::treesitter::supports_language(language)
+        {
+            if cache.ts && cache.version == doc.version {
+                return;
+            }
+            let theme = self.theme(theme_name);
+            let text = doc.rope.to_string();
+            if let Some(lines) =
+                crate::core::treesitter::highlight_lines(&text, language, theme)
+            {
+                cache.spans = lines;
+                cache.states.clear();
+                cache.version = doc.version;
+                cache.ts = true;
+                return;
+            }
+        }
+        if cache.ts {
+            cache.ts = false;
             cache.spans.clear();
             cache.states.clear();
             cache.version = 0;
@@ -426,25 +477,116 @@ mod tests {
 
     #[test]
     fn incremental_highlighting_caches_states() {
+        // SQL has no tree-sitter grammar, so it exercises the incremental syntect path.
         let mgr = SyntaxManager::new();
         let doc = Document::from_text(
-            "test.rs",
-            "fn main() {\n    let x = 42;\n    println!(\"{x}\");\n}\n",
+            "test.sql",
+            "SELECT a FROM t;\nSELECT b FROM u;\nSELECT c FROM v;\n",
         );
         let mut cache = HighlightCache::new();
-        mgr.ensure_highlighted(&doc, &mut cache, "Rust", "base16-ocean.dark", 2, true);
+        mgr.ensure_highlighted(&doc, &mut cache, "SQL", "base16-ocean.dark", 2, true);
         assert_eq!(cache.computed_lines(), 3);
         let spans = cache.spans(0).unwrap();
         assert!(!spans.is_empty());
-        // First line starts with the keyword `fn`, which should differ from plain text colour.
+        // First line starts with the keyword `SELECT`, which should differ from plain text colour.
         let theme_fg = mgr.theme("base16-ocean.dark").settings.foreground.unwrap();
         let plain = Color32::from_rgba_unmultiplied(theme_fg.r, theme_fg.g, theme_fg.b, theme_fg.a);
         assert_ne!(spans[0].color, plain);
         // Extend to the rest of the document; earlier spans stay identical.
         let first_before = cache.spans(0).unwrap().to_vec();
-        mgr.ensure_highlighted(&doc, &mut cache, "Rust", "base16-ocean.dark", 10, true);
-        assert_eq!(cache.computed_lines(), 5);
+        mgr.ensure_highlighted(&doc, &mut cache, "SQL", "base16-ocean.dark", 10, true);
+        assert_eq!(cache.computed_lines(), 4);
         assert_eq!(cache.spans(0).unwrap(), first_before.as_slice());
+    }
+
+    #[test]
+    fn tree_sitter_highlights_common_languages() {
+        let mgr = SyntaxManager::new();
+        let samples: &[(&str, &str, &str)] = &[
+            ("main.rs", "fn main() {\n    let x = 42; // hi\n}\n", "let x"),
+            ("app.py", "def greet(name):\n    return f\"hi {name}\"\n", "def greet"),
+            ("index.js", "const x = (a) => a + 1; // js\n", "const x"),
+            ("main.ts", "interface A { x: number }\nconst a: A = { x: 1 };\n", "interface A"),
+            ("App.tsx", "export const App = () => <div className=\"a\">hi</div>;\n", "export const"),
+            ("data.json", "{\"key\": [1, true, null]}\n", "\"key\""),
+            ("main.c", "int main(void) { return 0; }\n", "int main"),
+            ("main.cpp", "#include <vector>\nstruct S { int x; };\n", "struct S"),
+            ("main.go", "package main\nfunc main() { println(\"hi\") }\n", "package main"),
+            ("Main.java", "class Main { public static void main(String[] a) {} }\n", "class Main"),
+            ("run.sh", "#!/bin/bash\necho \"hi\"\n", "echo"),
+            ("style.css", "body { color: #fff; }\n", "body"),
+            ("index.html", "<div class=\"a\">hi</div>\n", "div"),
+            ("app.rb", "def hi(name)\n  puts \"hi #{name}\"\nend\n", "def hi"),
+            ("index.php", "<?php\nfunction hi($x) { return $x; }\n", "function hi"),
+            ("Program.cs", "class P { static void Main() { int x = 1; } }\n", "class P"),
+            ("config.yaml", "name: value\nlist://n  - 1\n", "name"),
+            ("Cargo.toml", "[package]\nname = \"x\"\n", "package"),
+            ("init.lua", "local function hi(x)\n  return x + 1\nend\n", "local function"),
+            ("main.zig", "const std = @import(\"std\");\npub fn main() void {}\n", "const std"),
+        ];
+        for (file, src, needle) in samples {
+            let lang = mgr.detect_language(Some(Path::new(file)), "");
+            assert!(
+                crate::core::treesitter::supports_language(&lang),
+                "{file}: detected {lang:?} has no tree-sitter grammar"
+            );
+            let doc = Document::from_text(*file, src);
+            let mut cache = HighlightCache::new();
+            mgr.ensure_highlighted(&doc, &mut cache, &lang, "base16-ocean.dark", usize::MAX, true);
+            let theme_fg = mgr.theme("base16-ocean.dark").settings.foreground.unwrap();
+            let plain =
+                Color32::from_rgba_unmultiplied(theme_fg.r, theme_fg.g, theme_fg.b, theme_fg.a);
+            let mut total = 0usize;
+            let mut coloured = 0usize;
+            for line in 0..doc.len_lines() {
+                for sp in cache.spans(line).unwrap_or(&[]) {
+                    total += 1;
+                    if sp.color != plain {
+                        coloured += 1;
+                    }
+                }
+            }
+            assert!(total > 0, "{file} ({lang}): no highlight spans");
+            assert!(coloured > 0, "{file} ({lang}): all spans use the plain colour");
+            let needle_line = src
+                .lines()
+                .position(|l| l.contains(needle))
+                .unwrap_or(0);
+            let needle_col = src
+                .lines()
+                .nth(needle_line)
+                .and_then(|l| l.find(needle))
+                .unwrap_or(0);
+            let spans = cache.spans(needle_line).unwrap_or(&[]);
+            let covered = spans
+                .iter()
+                .any(|s| s.start <= needle_col && s.end > needle_col && s.color != plain);
+            assert!(
+                covered,
+                "{file} ({lang}): `{needle}` on line {needle_line} (col {needle_col}) is not highlighted: {spans:?}"
+            );
+        }
+        // Tree-sitter-only languages still appear in the language menu.
+        assert!(mgr.languages().iter().any(|l| l == "Zig"));
+        assert!(mgr.languages().iter().any(|l| l == "TypeScript"));
+    }
+
+    #[test]
+    fn tree_sitter_cache_rebuilds_after_edit_and_respects_large_limit() {
+        let mgr = SyntaxManager::new();
+        let mut doc = Document::from_text("t.rs", "fn main() {}\n");
+        let mut cache = HighlightCache::new();
+        mgr.ensure_highlighted(&doc, &mut cache, "Rust", "base16-ocean.dark", 0, true);
+        assert_eq!(cache.computed_lines(), 2);
+        doc.apply_edit(0, 0, "// note\n", crate::core::document::EditKind::Other);
+        mgr.ensure_highlighted(&doc, &mut cache, "Rust", "base16-ocean.dark", 0, true);
+        assert_eq!(cache.computed_lines(), 3);
+        // Very large documents fall back to syntect's incremental path (works without panic).
+        let big = "let x = 1;\n".repeat(60_000);
+        let big_doc = Document::from_text("big.rs", &big);
+        let mut big_cache = HighlightCache::new();
+        mgr.ensure_highlighted(&big_doc, &mut big_cache, "Rust", "base16-ocean.dark", 2, true);
+        assert_eq!(big_cache.computed_lines(), 3);
     }
 
     #[test]

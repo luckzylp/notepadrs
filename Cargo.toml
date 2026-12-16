@@ -16,6 +16,14 @@ path = "src/main.rs"
 name = "rseditor"
 path = "src/lib.rs"
 
+[[bin]]
+name = "rseditor-bench"
+path = "src/bin/rseditor-bench.rs"
+
+[[bench]]
+name = "performance"
+harness = false
+
 [dependencies]
 egui = { version = "0.36.2", default-features = false, features = ["default_fonts"] }
 egui-winit = { version = "0.36.2", default-features = false, features = ["clipboard", "links", "x11", "wayland"] }
@@ -37,6 +45,26 @@ chardetng = "0.1"
 fontdb = "0.24"
 log = "0.4"
 env_logger = "0.11"
+tree-sitter = "0.26"
+tree-sitter-rust = "0.24.2"
+tree-sitter-python = "0.25.0"
+tree-sitter-javascript = "0.25.0"
+tree-sitter-typescript = "0.23.2"
+tree-sitter-json = "0.24.8"
+tree-sitter-c = "0.24.2"
+tree-sitter-cpp = "0.23.4"
+tree-sitter-go = "0.25.0"
+tree-sitter-java = "0.23.5"
+tree-sitter-bash = "0.25.1"
+tree-sitter-css = "0.25.0"
+tree-sitter-html = "0.23.2"
+tree-sitter-ruby = "0.23.1"
+tree-sitter-php = "0.25.2"
+tree-sitter-c-sharp = "0.24.0"
+tree-sitter-yaml = "0.7.2"
+tree-sitter-toml-ng = "0.7.0"
+tree-sitter-lua = "0.5.0"
+tree-sitter-zig = "1.1.2"
 
 [profile.release]
 opt-level = 3

@@ -347,6 +347,8 @@ pub enum Action {
     DialogResult(DialogResult),
     /// Block until the engine has processed all previous actions (tests / shutdown).
     Sync(Sender<()>),
+    /// Ask the engine worker to stop (sent by `Engine::drop`).
+    Shutdown,
 }
 
 pub struct EditorApp {
@@ -1278,21 +1280,18 @@ impl EditorApp {
                 "",
                 Cmd::ConvertSpacesToTabs,
             );
-            push("Edit", "Toggle Bookmark", "Ctrl+F2", Cmd::ToggleBookmark);
-            push("Edit", "Next Bookmark", "F2", Cmd::NextBookmark);
-            push("Edit", "Previous Bookmark", "Shift+F2", Cmd::PrevBookmark);
-            push("Edit", "Clear Bookmarks", "", Cmd::ClearBookmarks);
+            push("Search", "Toggle Bookmark", "Ctrl+F2", Cmd::ToggleBookmark);
+            push("Search", "Next Bookmark", "F2", Cmd::NextBookmark);
+            push("Search", "Previous Bookmark", "Shift+F2", Cmd::PrevBookmark);
+            push("Search", "Clear Bookmarks", "", Cmd::ClearBookmarks);
             push("View", "Toggle Hex Mode", "Ctrl+Shift+H", Cmd::ToggleHex);
         }
-        for e in [
-            Encoding::Utf8,
-            Encoding::Utf8Bom,
-            Encoding::Utf16Le,
-            Encoding::Utf16Be,
-        ] {
+        push("File", "Print Preview…", "", Cmd::PrintPreview);
+        push("File", "Print…", "Ctrl+P", Cmd::PrintNow);
+        for e in Encoding::all() {
             push(
-                "File",
-                &format!("Encoding: {}", e.label()),
+                "Encoding",
+                &format!("Convert to {}", e.label()),
                 if self.active_tab().map(|t| t.doc.encoding) == Some(e) {
                     "Active"
                 } else {
@@ -1300,10 +1299,16 @@ impl EditorApp {
                 },
                 Cmd::SetEncoding(e),
             );
+            push(
+                "Encoding",
+                &format!("Reopen with {}", e.label()),
+                "",
+                Cmd::ReloadEncoding(e),
+            );
         }
         for e in Eol::all() {
             push(
-                "File",
+                "Edit",
                 &format!("Line Endings: {}", e.label()),
                 if self.active_tab().map(|t| t.doc.eol) == Some(e) {
                     "Active"
@@ -1383,19 +1388,26 @@ impl EditorApp {
             );
         }
         push(
-            "Render",
-            "Use GPU Rendering (wgpu)",
+            "Tools",
+            "Settings: Renderer Automatic",
+            "",
+            Cmd::SetRenderer(RendererKind::Auto),
+        );
+        push(
+            "Tools",
+            "Settings: Renderer GPU (wgpu)",
             "",
             Cmd::SetRenderer(RendererKind::Gpu),
         );
         push(
-            "Render",
-            "Use CPU Rendering (software)",
+            "Tools",
+            "Settings: Renderer CPU (software)",
             "",
             Cmd::SetRenderer(RendererKind::Cpu),
         );
+        push("Tools", "Command Palette…", "Ctrl+Shift+P", Cmd::CommandPalette);
+        push("Tools", "Settings…", "Ctrl+,", Cmd::OpenSettings);
         push("Help", "Keyboard Shortcuts", "F1", Cmd::OpenShortcuts);
-        push("Help", "Settings", "Ctrl+,", Cmd::OpenSettings);
         push("Help", "About RS Editor", "", Cmd::OpenAbout);
         items
     }
@@ -1754,17 +1766,25 @@ impl EditorApp {
                 self.execute(Cmd::SetTheme(next), ctx);
             }
             Cmd::SetRenderer(kind) => {
-                if kind == self.renderer {
-                    self.settings.renderer = kind;
+                self.settings.renderer = kind;
+                self.persist();
+                let applied_now = match kind {
+                    RendererKind::Auto => true,
+                    RendererKind::Gpu => self.renderer == RendererKind::Gpu,
+                    RendererKind::Cpu => self.renderer == RendererKind::Cpu,
+                };
+                if applied_now {
                     self.toast(
-                        format!("Already using {} rendering", kind.label()),
+                        format!("Renderer preference: {}", kind.label()),
                         ToastKind::Info,
                     );
                 } else {
-                    self.settings.renderer = kind;
-                    self.persist();
                     self.toast(
-                        format!("{} selected — restart to apply", kind.label()),
+                        format!(
+                            "{} selected — restart to switch from {}",
+                            kind.label(),
+                            self.renderer.label()
+                        ),
                         ToastKind::Info,
                     );
                 }
@@ -2454,6 +2474,9 @@ impl EditorApp {
             Action::DialogResult(res) => self.handle_dialog_result(res),
             Action::Sync(ack) => {
                 let _ = ack.send(());
+            }
+            Action::Shutdown => {
+                self.exit_requested = true;
             }
         }
     }

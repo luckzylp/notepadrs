@@ -56,7 +56,8 @@ USAGE:
     rseditor [OPTIONS] [FILES]...
 
 OPTIONS:
-    --renderer <gpu|cpu>     Rendering backend (default: from settings, "gpu")
+    --renderer <auto|gpu|cpu>
+                             Rendering backend (default: from settings, "auto")
     --theme <NAME>           Color theme: {themes}
     --font-size <PT>         Editor font size in points
     --smoke-test             Render a few frames in a real window, print stats and exit
@@ -70,7 +71,7 @@ OPTIONS:
 
 EXAMPLES:
     rseditor samples/rust_demo.rs
-    rseditor --renderer cpu --theme Daylight samples/notes.md
+    rseditor --renderer auto --theme Daylight samples/notes.md
     rseditor --screenshot shot.png --theme Midnight samples/rust_demo.rs
 "#
     );
@@ -107,7 +108,7 @@ fn parse_args() -> Result<Cli, String> {
                 let v = take_value("--renderer")?;
                 cli.renderer = Some(
                     RendererKind::parse(&v)
-                        .ok_or_else(|| format!("unknown renderer '{v}' (expected gpu or cpu)"))?,
+                        .ok_or_else(|| format!("unknown renderer '{v}' (expected auto, gpu or cpu)"))?,
                 );
             }
             "--theme" | "-t" => {
@@ -243,6 +244,7 @@ fn main() {
     let syntax = SyntaxManager::new();
     let mode = settings.renderer;
     let info = match mode {
+        RendererKind::Auto => "automatic (initializing…)".to_string(),
         RendererKind::Gpu => "wgpu (initializing…)".to_string(),
         RendererKind::Cpu => "software rasterizer".to_string(),
     };

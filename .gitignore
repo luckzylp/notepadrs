@@ -3,3 +3,6 @@
 *.pdb
 .workbuddy/
 .ref/
+
+# local tooling (fast-anything install)
+.tools/

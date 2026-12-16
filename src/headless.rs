@@ -34,6 +34,13 @@ pub struct Headless {
     pub last_viewport_commands: Vec<egui::ViewportCommand>,
     /// Every viewport command emitted so far (for tests).
     pub viewport_log: Vec<egui::ViewportCommand>,
+    /// Simulated OS window maximized state reported through egui's viewport info (for tests).
+    pub viewport_maximized: Option<bool>,
+    /// Per-phase timings of the last frame in milliseconds (UI layout+paint, tessellation,
+    /// software rasterisation + texture upload).
+    pub last_ui_ms: f64,
+    pub last_tess_ms: f64,
+    pub last_paint_ms: f64,
 }
 
 #[derive(Debug)]
@@ -96,6 +103,10 @@ impl Headless {
             pending_dropped: Vec::new(),
             last_viewport_commands: Vec::new(),
             viewport_log: Vec::new(),
+            viewport_maximized: None,
+            last_ui_ms: 0.0,
+            last_tess_ms: 0.0,
+            last_paint_ms: 0.0,
         }
     }
 
@@ -170,7 +181,7 @@ impl Headless {
     /// Run one frame with the given input events (UI → actions → engine → sync).
     pub fn frame(&mut self, events: Vec<Event>) {
         self.time += 1.0 / 60.0;
-        let raw = RawInput {
+        let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(
                 Pos2::ZERO,
                 vec2(self.width as f32, self.height as f32),
@@ -182,9 +193,16 @@ impl Headless {
             dropped_files: std::mem::take(&mut self.pending_dropped),
             ..Default::default()
         };
+        if let Some(max) = self.viewport_maximized {
+            let mut vp = egui::ViewportInfo::default();
+            vp.maximized = Some(max);
+            vp.focused = Some(true);
+            raw.viewports.insert(ViewportId::ROOT, vp);
+        }
         let ctx = self.ctx.clone();
         let state = self.engine.state();
         let local = &mut self.local;
+        let t_ui = std::time::Instant::now();
         let mut full = ctx.run_ui(raw, |ui| crate::ui::ui(ui, &state, local));
         let clear = if state.transparent_chrome {
             egui::Color32::TRANSPARENT
@@ -201,13 +219,18 @@ impl Headless {
         self.viewport_log
             .extend(self.last_viewport_commands.iter().cloned());
         self.events_for_platform_output(&full.platform_output);
-        self.renderer.apply_texture_set(&full.textures_delta);
+        let t_tess = std::time::Instant::now();
+        self.last_ui_ms = t_tess.duration_since(t_ui).as_secs_f64() * 1000.0;
         let primitives = self
             .ctx
             .tessellate(std::mem::take(&mut full.shapes), full.pixels_per_point);
+        let t_paint = std::time::Instant::now();
+        self.last_tess_ms = t_paint.duration_since(t_tess).as_secs_f64() * 1000.0;
+        self.renderer.apply_texture_set(&full.textures_delta);
         self.renderer
             .paint(&primitives, full.pixels_per_point, clear);
         self.renderer.apply_texture_free(&full.textures_delta);
+        self.last_paint_ms = t_paint.elapsed().as_secs_f64() * 1000.0;
         full.textures_delta.clear();
         self.engine.send_all(actions);
         self.engine.sync();

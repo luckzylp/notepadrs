@@ -435,16 +435,11 @@ pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFil
     let forced_ok = forced.is_some();
     let (mode, skip, bom_out) = match forced {
         Some(enc) if enc.is_legacy() => return decode_legacy_file(path, enc),
-        Some(Encoding::Utf16Le) => (
-            Mode::Utf16 { little: true },
-            usize::from(has_le_bom) * 2,
-            false,
-        ),
-        Some(Encoding::Utf16Be) => (
-            Mode::Utf16 { little: false },
-            usize::from(has_be_bom) * 2,
-            false,
-        ),
+        Some(enc) if enc.is_utf16() => {
+            let little = enc.is_little_endian();
+            let has_bom = if little { has_le_bom } else { has_be_bom };
+            (Mode::Utf16 { little }, usize::from(has_bom) * 2, false)
+        }
         Some(Encoding::Utf8Bom) => (Mode::Utf8, usize::from(has_utf8_bom) * 3, true),
         Some(_) => (Mode::Utf8, usize::from(has_utf8_bom) * 3, false),
         None => {
@@ -547,21 +542,40 @@ pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFil
         }
     }
 
-    let encoding = match mode {
-        Mode::Utf8 => {
-            if bom_out {
-                if had_error {
-                    return Err("File has a UTF-8 BOM but contains invalid UTF-8".into());
-                }
-                Encoding::Utf8Bom
-            } else if had_error {
-                Encoding::Utf8Lossy
-            } else {
-                Encoding::Utf8
-            }
+    let encoding = match forced {
+        Some(Encoding::Utf8) if had_error => Encoding::Utf8Lossy,
+        Some(Encoding::Utf8Bom) if had_error => {
+            return Err("File has a UTF-8 BOM but contains invalid UTF-8".into());
         }
-        Mode::Utf16 { little: true } => Encoding::Utf16Le,
-        Mode::Utf16 { little: false } => Encoding::Utf16Be,
+        Some(enc) => enc,
+        None => match mode {
+            Mode::Utf8 => {
+                if bom_out {
+                    if had_error {
+                        return Err("File has a UTF-8 BOM but contains invalid UTF-8".into());
+                    }
+                    Encoding::Utf8Bom
+                } else if had_error {
+                    Encoding::Utf8Lossy
+                } else {
+                    Encoding::Utf8
+                }
+            }
+            Mode::Utf16 { little: true } => {
+                if has_le_bom {
+                    Encoding::Utf16LeBom
+                } else {
+                    Encoding::Utf16Le
+                }
+            }
+            Mode::Utf16 { little: false } => {
+                if has_be_bom {
+                    Encoding::Utf16BeBom
+                } else {
+                    Encoding::Utf16Be
+                }
+            }
+        },
     };
 
     Ok(LoadedFile {
@@ -588,9 +602,9 @@ fn decode_bytes_inner(bytes: &[u8]) -> (Rope, Eol, Encoding) {
     let (utf16, little, skip, mut encoding) = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         (false, false, 3, Encoding::Utf8Bom)
     } else if bytes.starts_with(&[0xFF, 0xFE]) {
-        (true, true, 2, Encoding::Utf16Le)
+        (true, true, 2, Encoding::Utf16LeBom)
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
-        (true, false, 2, Encoding::Utf16Be)
+        (true, false, 2, Encoding::Utf16BeBom)
     } else {
         (false, false, 0, Encoding::Utf8)
     };
@@ -713,8 +727,8 @@ fn write_stream<W: Write>(
 ) -> std::io::Result<()> {
     match encoding {
         Encoding::Utf8Bom => w.write_all(&[0xEF, 0xBB, 0xBF])?,
-        Encoding::Utf16Le => w.write_all(&[0xFF, 0xFE])?,
-        Encoding::Utf16Be => w.write_all(&[0xFE, 0xFF])?,
+        Encoding::Utf16LeBom | Encoding::Ucs2LeBom => w.write_all(&[0xFF, 0xFE])?,
+        Encoding::Utf16BeBom | Encoding::Ucs2BeBom => w.write_all(&[0xFE, 0xFF])?,
         _ => {}
     }
     let mut text = String::with_capacity(IO_CHUNK + 16);
@@ -755,7 +769,8 @@ fn write_stream<W: Write>(
     }
 
     let utf16 = encoding.is_utf16();
-    let little = encoding == Encoding::Utf16Le;
+    let little = encoding.is_little_endian();
+    let ucs2 = encoding.is_ucs2();
     let mut scratch: Vec<u8> = Vec::with_capacity(IO_CHUNK * 2);
     for chunk in rope.chunks() {
         text.clear();
@@ -763,11 +778,27 @@ fn write_stream<W: Write>(
         if utf16 {
             scratch.clear();
             scratch.reserve(text.len() * 2);
-            for u in text.encode_utf16() {
-                if little {
-                    scratch.extend_from_slice(&u.to_le_bytes());
-                } else {
-                    scratch.extend_from_slice(&u.to_be_bytes());
+            if ucs2 {
+                // UCS-2 can only represent the BMP; substitute U+FFFD for astral characters.
+                for ch in text.chars() {
+                    let u = if (ch as u32) <= 0xFFFF {
+                        ch as u16
+                    } else {
+                        0xFFFD
+                    };
+                    if little {
+                        scratch.extend_from_slice(&u.to_le_bytes());
+                    } else {
+                        scratch.extend_from_slice(&u.to_be_bytes());
+                    }
+                }
+            } else {
+                for u in text.encode_utf16() {
+                    if little {
+                        scratch.extend_from_slice(&u.to_le_bytes());
+                    } else {
+                        scratch.extend_from_slice(&u.to_be_bytes());
+                    }
                 }
             }
             w.write_all(&scratch)?;
@@ -897,7 +928,9 @@ mod tests {
             (Encoding::Utf8, Eol::Lf),
             (Encoding::Utf8Bom, Eol::Crlf),
             (Encoding::Utf16Le, Eol::Crlf),
+            (Encoding::Utf16LeBom, Eol::Crlf),
             (Encoding::Utf16Be, Eol::Cr),
+            (Encoding::Utf16BeBom, Eol::Cr),
         ] {
             let mut rope = Rope::new();
             for _ in 0..2000 {
@@ -914,14 +947,10 @@ mod tests {
             assert_eq!(loaded.rope.to_string(), rope.to_string(), "{enc:?} {eol:?}");
             let expected_eol = eol;
             assert_eq!(loaded.eol, expected_eol, "{enc:?}");
-            let expected_enc = if enc == Encoding::Utf16Le {
-                Encoding::Utf16Le
-            } else if enc == Encoding::Utf16Be {
-                Encoding::Utf16Be
-            } else if enc == Encoding::Utf8Bom {
-                Encoding::Utf8Bom
-            } else {
-                Encoding::Utf8
+            let expected_enc = match enc {
+                Encoding::Utf8 => Encoding::Utf8,
+                // UTF-8 BOM, UTF-16 with or without BOM all round-trip to the same variant.
+                other => other,
             };
             assert_eq!(loaded.encoding, expected_enc, "{enc:?}");
             let _ = std::fs::remove_file(&path);

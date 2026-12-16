@@ -78,8 +78,13 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
-        // Dropping the join handle detaches the worker; it exits once all senders are gone.
-        let _ = self.join.take();
+        // Wake the worker with a shutdown action and wait for it, so its thread and the
+        // application state are released deterministically (tests/benchmarks create many
+        // Headless sessions in one process).
+        let _ = self.tx.send(Action::Shutdown);
+        if let Some(join) = self.join.take() {
+            let _ = join.join();
+        }
     }
 }
 

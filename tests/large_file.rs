@@ -196,7 +196,7 @@ fn large_file_streaming_open_search_edit_save() {
 
     // ---- UTF-16 LE streaming roundtrip of the very same (large) buffer ----
     let utf16_path = work_dir().join("big_utf16.txt");
-    doc.encoding = Encoding::Utf16Le;
+    doc.encoding = Encoding::Utf16LeBom;
     doc.eol = Eol::Crlf;
     let t0 = Instant::now();
     doc.save(Some(&utf16_path)).unwrap();
@@ -207,7 +207,7 @@ fn large_file_streaming_open_search_edit_save() {
     let expected_u16 = (doc.rope.len_bytes() + TOTAL_LINES) as u64 * 2 + 2;
     assert_eq!(u16meta, expected_u16);
     let reloaded = Document::open(&utf16_path).unwrap();
-    assert_eq!(reloaded.encoding, Encoding::Utf16Le);
+    assert_eq!(reloaded.encoding, Encoding::Utf16LeBom);
     assert_eq!(reloaded.eol, Eol::Crlf);
     assert_eq!(reloaded.len_lines(), doc.len_lines());
     assert_eq!(reloaded.line_text(last_line), doc.line_text(last_line));

@@ -65,62 +65,280 @@ impl Eol {
 }
 
 /// File encoding.
+///
+/// Conversion targets: Unicode
+/// (UTF-8 with/without BOM, UTF-16 LE/BE with/without BOM, UCS-2 LE/BE BOM, ANSI) plus
+/// the common legacy character sets grouped by script/region.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Encoding {
+    /// System ANSI code page (Windows ACP; Windows-1252 on other platforms).
+    Ansi,
     Utf8,
     Utf8Bom,
+    /// UTF-16 LE without BOM.
     Utf16Le,
+    /// UTF-16 LE with BOM.
+    Utf16LeBom,
+    /// UTF-16 BE without BOM.
     Utf16Be,
+    /// UTF-16 BE with BOM.
+    Utf16BeBom,
+    /// UCS-2 LE with BOM (BMP only; non-BMP characters become U+FFFD on save).
+    Ucs2LeBom,
+    /// UCS-2 BE with BOM (BMP only; non-BMP characters become U+FFFD on save).
+    Ucs2BeBom,
+    /// Internal: file could not be decoded strictly as UTF-8.
     Utf8Lossy,
+    // ---- East Asian ----
     Gbk,
     Gb18030,
     Big5,
     ShiftJis,
     EucJp,
+    Iso2022Jp,
     EucKr,
-    Windows1252,
+    // ---- Single-byte code pages ----
+    Windows1250,
     Windows1251,
+    Windows1252,
+    Windows1253,
+    Windows1254,
+    Windows1255,
+    Windows1256,
+    Windows1257,
+    Windows1258,
+    Windows874,
+    Iso8859_2,
+    Iso8859_3,
+    Iso8859_4,
+    Iso8859_5,
+    Iso8859_6,
+    Iso8859_7,
+    Iso8859_8,
+    Iso8859_10,
+    Iso8859_13,
+    Iso8859_14,
+    Iso8859_15,
+    Iso8859_16,
+    Koi8R,
+    Koi8U,
+    Ibm866,
+    Macintosh,
+    XMacCyrillic,
+}
+
+/// A named group of encodings shown as a submenu in the Encoding menu.
+#[derive(Clone, Copy)]
+pub struct EncodingGroup {
+    pub name: &'static str,
+    pub items: &'static [Encoding],
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetACP() -> u32;
+}
+
+/// Map a Windows ANSI code page number to the closest `encoding_rs` codec.
+pub fn ansi_codec_for_acp(acp: u32) -> &'static encoding_rs::Encoding {
+    match acp {
+        65001 => encoding_rs::UTF_8,
+        936 => encoding_rs::GBK,
+        54936 => encoding_rs::GB18030,
+        950 => encoding_rs::BIG5,
+        932 => encoding_rs::SHIFT_JIS,
+        949 => encoding_rs::EUC_KR,
+        866 => encoding_rs::IBM866,
+        874 => encoding_rs::WINDOWS_874,
+        1250 => encoding_rs::WINDOWS_1250,
+        1251 => encoding_rs::WINDOWS_1251,
+        1252 => encoding_rs::WINDOWS_1252,
+        1253 => encoding_rs::WINDOWS_1253,
+        1254 => encoding_rs::WINDOWS_1254,
+        1255 => encoding_rs::WINDOWS_1255,
+        1256 => encoding_rs::WINDOWS_1256,
+        1257 => encoding_rs::WINDOWS_1257,
+        1258 => encoding_rs::WINDOWS_1258,
+        10000 => encoding_rs::MACINTOSH,
+        20866 => encoding_rs::KOI8_R,
+        21866 => encoding_rs::KOI8_U,
+        28591 => encoding_rs::WINDOWS_1252,
+        28592 => encoding_rs::ISO_8859_2,
+        28593 => encoding_rs::ISO_8859_3,
+        28594 => encoding_rs::ISO_8859_4,
+        28595 => encoding_rs::ISO_8859_5,
+        28596 => encoding_rs::ISO_8859_6,
+        28597 => encoding_rs::ISO_8859_7,
+        28598 => encoding_rs::ISO_8859_8,
+        28603 => encoding_rs::ISO_8859_13,
+        28605 => encoding_rs::ISO_8859_15,
+        _ => encoding_rs::WINDOWS_1252,
+    }
+}
+
+/// The codec backing [`Encoding::Ansi`] on this machine (cached).
+pub fn ansi_codec() -> &'static encoding_rs::Encoding {
+    use std::sync::OnceLock;
+    static ANSI: OnceLock<&'static encoding_rs::Encoding> = OnceLock::new();
+    *ANSI.get_or_init(|| {
+        #[cfg(windows)]
+        let acp = unsafe { GetACP() };
+        #[cfg(not(windows))]
+        let acp = 1252u32;
+        ansi_codec_for_acp(acp)
+    })
 }
 
 impl Encoding {
     pub fn label(self) -> &'static str {
         match self {
+            Encoding::Ansi => "ANSI",
             Encoding::Utf8 => "UTF-8",
             Encoding::Utf8Bom => "UTF-8 BOM",
             Encoding::Utf16Le => "UTF-16 LE",
+            Encoding::Utf16LeBom => "UTF-16 LE BOM",
             Encoding::Utf16Be => "UTF-16 BE",
+            Encoding::Utf16BeBom => "UTF-16 BE BOM",
+            Encoding::Ucs2LeBom => "UCS-2 LE BOM",
+            Encoding::Ucs2BeBom => "UCS-2 BE BOM",
             Encoding::Utf8Lossy => "UTF-8 (lossy)",
-            Encoding::Gbk => "GBK",
+            Encoding::Gbk => "GB2312 (GBK)",
             Encoding::Gb18030 => "GB18030",
             Encoding::Big5 => "Big5",
             Encoding::ShiftJis => "Shift-JIS",
             Encoding::EucJp => "EUC-JP",
+            Encoding::Iso2022Jp => "ISO-2022-JP",
             Encoding::EucKr => "EUC-KR",
-            Encoding::Windows1252 => "Windows-1252",
+            Encoding::Windows1250 => "Windows-1250",
             Encoding::Windows1251 => "Windows-1251",
+            Encoding::Windows1252 => "Windows-1252",
+            Encoding::Windows1253 => "Windows-1253",
+            Encoding::Windows1254 => "Windows-1254",
+            Encoding::Windows1255 => "Windows-1255",
+            Encoding::Windows1256 => "Windows-1256",
+            Encoding::Windows1257 => "Windows-1257",
+            Encoding::Windows1258 => "Windows-1258",
+            Encoding::Windows874 => "Windows-874 (TIS-620)",
+            Encoding::Iso8859_2 => "ISO-8859-2",
+            Encoding::Iso8859_3 => "ISO-8859-3",
+            Encoding::Iso8859_4 => "ISO-8859-4",
+            Encoding::Iso8859_5 => "ISO-8859-5",
+            Encoding::Iso8859_6 => "ISO-8859-6",
+            Encoding::Iso8859_7 => "ISO-8859-7",
+            Encoding::Iso8859_8 => "ISO-8859-8",
+            Encoding::Iso8859_10 => "ISO-8859-10",
+            Encoding::Iso8859_13 => "ISO-8859-13",
+            Encoding::Iso8859_14 => "ISO-8859-14",
+            Encoding::Iso8859_15 => "ISO-8859-15",
+            Encoding::Iso8859_16 => "ISO-8859-16",
+            Encoding::Koi8R => "KOI8-R",
+            Encoding::Koi8U => "KOI8-U",
+            Encoding::Ibm866 => "IBM866 (DOS Cyrillic)",
+            Encoding::Macintosh => "Macintosh",
+            Encoding::XMacCyrillic => "Mac Cyrillic",
         }
     }
 
-    /// Every encoding offered in the encoding menus (UTF-8 lossy is internal only).
-    pub fn all() -> [Encoding; 11] {
-        [
-            Encoding::Utf8,
-            Encoding::Utf8Bom,
-            Encoding::Utf16Le,
-            Encoding::Utf16Be,
-            Encoding::Gbk,
-            Encoding::Gb18030,
-            Encoding::Big5,
-            Encoding::ShiftJis,
-            Encoding::EucJp,
-            Encoding::EucKr,
-            Encoding::Windows1252,
+    /// Encoding menu groups, in a conventional order.
+    pub fn groups() -> &'static [EncodingGroup] {
+        use Encoding as E;
+        const UNICODE: &[Encoding] = &[
+            E::Ansi,
+            E::Utf8,
+            E::Utf8Bom,
+            E::Utf16Le,
+            E::Utf16LeBom,
+            E::Utf16Be,
+            E::Utf16BeBom,
+            E::Ucs2LeBom,
+            E::Ucs2BeBom,
+        ];
+        const CHINESE: &[Encoding] = &[E::Gb18030, E::Gbk, E::Big5];
+        const JAPANESE: &[Encoding] = &[E::ShiftJis, E::EucJp, E::Iso2022Jp];
+        const KOREAN: &[Encoding] = &[E::EucKr];
+        const WESTERN: &[Encoding] = &[E::Windows1252, E::Iso8859_15, E::Macintosh];
+        const CENTRAL: &[Encoding] = &[E::Windows1250, E::Iso8859_2];
+        const BALTIC: &[Encoding] = &[E::Windows1257, E::Iso8859_4, E::Iso8859_13];
+        const CYRILLIC: &[Encoding] = &[
+            E::Windows1251,
+            E::Iso8859_5,
+            E::Koi8R,
+            E::Koi8U,
+            E::Ibm866,
+            E::XMacCyrillic,
+        ];
+        const GREEK: &[Encoding] = &[E::Windows1253, E::Iso8859_7];
+        const TURKISH: &[Encoding] = &[E::Windows1254];
+        const HEBREW: &[Encoding] = &[E::Windows1255, E::Iso8859_8];
+        const ARABIC: &[Encoding] = &[E::Windows1256, E::Iso8859_6];
+        const THAI: &[Encoding] = &[E::Windows874];
+        const VIETNAMESE: &[Encoding] = &[E::Windows1258];
+        const OTHER_ISO: &[Encoding] = &[E::Iso8859_3, E::Iso8859_10, E::Iso8859_14, E::Iso8859_16];
+        &[
+            EncodingGroup { name: "Unicode & ANSI", items: UNICODE },
+            EncodingGroup { name: "Chinese", items: CHINESE },
+            EncodingGroup { name: "Japanese", items: JAPANESE },
+            EncodingGroup { name: "Korean", items: KOREAN },
+            EncodingGroup { name: "Western European", items: WESTERN },
+            EncodingGroup { name: "Central European", items: CENTRAL },
+            EncodingGroup { name: "Baltic", items: BALTIC },
+            EncodingGroup { name: "Cyrillic", items: CYRILLIC },
+            EncodingGroup { name: "Greek", items: GREEK },
+            EncodingGroup { name: "Turkish", items: TURKISH },
+            EncodingGroup { name: "Hebrew", items: HEBREW },
+            EncodingGroup { name: "Arabic", items: ARABIC },
+            EncodingGroup { name: "Thai", items: THAI },
+            EncodingGroup { name: "Vietnamese", items: VIETNAMESE },
+            EncodingGroup { name: "Other ISO-8859", items: OTHER_ISO },
         ]
     }
 
-    /// True for the encodings handled natively by the streaming UTF-16 codec.
+    /// Every encoding offered in the encoding menus (UTF-8 lossy is internal only).
+    pub fn all() -> Vec<Encoding> {
+        let mut out = Vec::new();
+        for g in Self::groups() {
+            out.extend_from_slice(g.items);
+        }
+        out
+    }
+
+    /// True for the encodings handled natively by the streaming UTF-16/UCS-2 codec.
     pub fn is_utf16(self) -> bool {
-        matches!(self, Encoding::Utf16Le | Encoding::Utf16Be)
+        matches!(
+            self,
+            Encoding::Utf16Le
+                | Encoding::Utf16LeBom
+                | Encoding::Utf16Be
+                | Encoding::Utf16BeBom
+                | Encoding::Ucs2LeBom
+                | Encoding::Ucs2BeBom
+        )
+    }
+
+    /// True for UCS-2 (BMP-only) variants.
+    pub fn is_ucs2(self) -> bool {
+        matches!(self, Encoding::Ucs2LeBom | Encoding::Ucs2BeBom)
+    }
+
+    /// True when the on-disk representation starts with a BOM.
+    pub fn has_bom(self) -> bool {
+        matches!(
+            self,
+            Encoding::Utf8Bom
+                | Encoding::Utf16LeBom
+                | Encoding::Utf16BeBom
+                | Encoding::Ucs2LeBom
+                | Encoding::Ucs2BeBom
+        )
+    }
+
+    /// Byte order for UTF-16/UCS-2 encodings.
+    pub fn is_little_endian(self) -> bool {
+        matches!(
+            self,
+            Encoding::Utf16Le | Encoding::Utf16LeBom | Encoding::Ucs2LeBom
+        )
     }
 
     /// True for the legacy (code-page) encodings handled through `encoding_rs`.
@@ -131,42 +349,67 @@ impl Encoding {
     /// The `encoding_rs` codec for legacy encodings; `None` for Unicode ones.
     pub fn codec(self) -> Option<&'static encoding_rs::Encoding> {
         Some(match self {
+            Encoding::Ansi => ansi_codec(),
             Encoding::Gbk => encoding_rs::GBK,
             Encoding::Gb18030 => encoding_rs::GB18030,
             Encoding::Big5 => encoding_rs::BIG5,
             Encoding::ShiftJis => encoding_rs::SHIFT_JIS,
             Encoding::EucJp => encoding_rs::EUC_JP,
+            Encoding::Iso2022Jp => encoding_rs::ISO_2022_JP,
             Encoding::EucKr => encoding_rs::EUC_KR,
-            Encoding::Windows1252 => encoding_rs::WINDOWS_1252,
+            Encoding::Windows1250 => encoding_rs::WINDOWS_1250,
             Encoding::Windows1251 => encoding_rs::WINDOWS_1251,
+            Encoding::Windows1252 => encoding_rs::WINDOWS_1252,
+            Encoding::Windows1253 => encoding_rs::WINDOWS_1253,
+            Encoding::Windows1254 => encoding_rs::WINDOWS_1254,
+            Encoding::Windows1255 => encoding_rs::WINDOWS_1255,
+            Encoding::Windows1256 => encoding_rs::WINDOWS_1256,
+            Encoding::Windows1257 => encoding_rs::WINDOWS_1257,
+            Encoding::Windows1258 => encoding_rs::WINDOWS_1258,
+            Encoding::Windows874 => encoding_rs::WINDOWS_874,
+            Encoding::Iso8859_2 => encoding_rs::ISO_8859_2,
+            Encoding::Iso8859_3 => encoding_rs::ISO_8859_3,
+            Encoding::Iso8859_4 => encoding_rs::ISO_8859_4,
+            Encoding::Iso8859_5 => encoding_rs::ISO_8859_5,
+            Encoding::Iso8859_6 => encoding_rs::ISO_8859_6,
+            Encoding::Iso8859_7 => encoding_rs::ISO_8859_7,
+            Encoding::Iso8859_8 => encoding_rs::ISO_8859_8,
+            Encoding::Iso8859_10 => encoding_rs::ISO_8859_10,
+            Encoding::Iso8859_13 => encoding_rs::ISO_8859_13,
+            Encoding::Iso8859_14 => encoding_rs::ISO_8859_14,
+            Encoding::Iso8859_15 => encoding_rs::ISO_8859_15,
+            Encoding::Iso8859_16 => encoding_rs::ISO_8859_16,
+            Encoding::Koi8R => encoding_rs::KOI8_R,
+            Encoding::Koi8U => encoding_rs::KOI8_U,
+            Encoding::Ibm866 => encoding_rs::IBM866,
+            Encoding::Macintosh => encoding_rs::MACINTOSH,
+            Encoding::XMacCyrillic => encoding_rs::X_MAC_CYRILLIC,
             _ => return None,
         })
     }
 
     /// Map an `encoding_rs` codec (e.g. from auto-detection) back to an `Encoding`.
     pub fn from_codec(codec: &'static encoding_rs::Encoding) -> Encoding {
-        if codec == encoding_rs::GBK {
-            Encoding::Gbk
-        } else if codec == encoding_rs::GB18030 {
-            Encoding::Gb18030
-        } else if codec == encoding_rs::BIG5 {
-            Encoding::Big5
-        } else if codec == encoding_rs::SHIFT_JIS {
-            Encoding::ShiftJis
-        } else if codec == encoding_rs::EUC_JP {
-            Encoding::EucJp
-        } else if codec == encoding_rs::EUC_KR {
-            Encoding::EucKr
-        } else if codec == encoding_rs::WINDOWS_1251 {
-            Encoding::Windows1251
-        } else if codec == encoding_rs::UTF_8 {
-            Encoding::Utf8
-        } else if codec == encoding_rs::UTF_16LE {
-            Encoding::Utf16Le
-        } else if codec == encoding_rs::UTF_16BE {
-            Encoding::Utf16Be
-        } else {
-            Encoding::Windows1252
+        for g in Self::groups() {
+            for &e in g.items {
+                if e == Encoding::Ansi || e == Encoding::Utf8Bom {
+                    continue;
+                }
+                if e == Encoding::Utf8 {
+                    if codec == encoding_rs::UTF_8 {
+                        return Encoding::Utf8;
+                    }
+                    continue;
+                }
+                if e.codec() == Some(codec) {
+                    return e;
+                }
+            }
+        }
+        match codec {
+            c if c == encoding_rs::UTF_16LE => Encoding::Utf16Le,
+            c if c == encoding_rs::UTF_16BE => Encoding::Utf16Be,
+            _ => Encoding::Windows1252,
         }
     }
 
@@ -178,18 +421,49 @@ impl Encoding {
             .collect::<String>()
             .to_ascii_lowercase();
         Some(match key.as_str() {
+            "ansi" | "system" => Encoding::Ansi,
             "utf8" | "utf8nobom" => Encoding::Utf8,
             "utf8bom" | "utf8withbom" => Encoding::Utf8Bom,
-            "utf16le" | "utf16" => Encoding::Utf16Le,
+            "utf16" | "utf16le" => Encoding::Utf16Le,
+            "utf16lebom" | "utf16bomle" | "unicode" => Encoding::Utf16LeBom,
             "utf16be" => Encoding::Utf16Be,
-            "gbk" | "cp936" | "ms936" => Encoding::Gbk,
-            "gb18030" | "gb2312" => Encoding::Gb18030,
+            "utf16bebom" | "utf16bombe" => Encoding::Utf16BeBom,
+            "ucs2lebom" | "ucs2le" | "ucs2" => Encoding::Ucs2LeBom,
+            "ucs2bebom" | "ucs2be" => Encoding::Ucs2BeBom,
+            "gbk" | "cp936" | "ms936" | "gb2312" => Encoding::Gbk,
+            "gb18030" | "cp54936" => Encoding::Gb18030,
             "big5" | "cp950" => Encoding::Big5,
             "shiftjis" | "sjis" | "cp932" => Encoding::ShiftJis,
-            "eucjp" => Encoding::EucJp,
+            "eucjp" | "eucjis2004" => Encoding::EucJp,
+            "iso2022jp" => Encoding::Iso2022Jp,
             "euckr" | "cp949" => Encoding::EucKr,
-            "windows1252" | "cp1252" | "latin1" | "iso88591" => Encoding::Windows1252,
+            "windows1250" | "cp1250" => Encoding::Windows1250,
             "windows1251" | "cp1251" => Encoding::Windows1251,
+            "windows1252" | "cp1252" | "latin1" | "iso88591" => Encoding::Windows1252,
+            "windows1253" | "cp1253" => Encoding::Windows1253,
+            "windows1254" | "cp1254" | "iso88599" => Encoding::Windows1254,
+            "windows1255" | "cp1255" => Encoding::Windows1255,
+            "windows1256" | "cp1256" => Encoding::Windows1256,
+            "windows1257" | "cp1257" => Encoding::Windows1257,
+            "windows1258" | "cp1258" => Encoding::Windows1258,
+            "windows874" | "cp874" | "tis620" | "iso885911" => Encoding::Windows874,
+            "iso88592" => Encoding::Iso8859_2,
+            "iso88593" => Encoding::Iso8859_3,
+            "iso88594" => Encoding::Iso8859_4,
+            "iso88595" => Encoding::Iso8859_5,
+            "iso88596" => Encoding::Iso8859_6,
+            "iso88597" => Encoding::Iso8859_7,
+            "iso88598" | "iso88598i" => Encoding::Iso8859_8,
+            "iso885910" => Encoding::Iso8859_10,
+            "iso885913" => Encoding::Iso8859_13,
+            "iso885914" => Encoding::Iso8859_14,
+            "iso885915" => Encoding::Iso8859_15,
+            "iso885916" => Encoding::Iso8859_16,
+            "koi8r" | "cp20866" => Encoding::Koi8R,
+            "koi8u" | "cp21866" => Encoding::Koi8U,
+            "ibm866" | "cp866" | "dos866" => Encoding::Ibm866,
+            "macintosh" | "macroman" | "mac" => Encoding::Macintosh,
+            "xmaccyrillic" | "maccyrillic" => Encoding::XMacCyrillic,
             _ => return None,
         })
     }
@@ -2129,13 +2403,13 @@ mod tests {
         std::fs::write(&p16, bytes).unwrap();
         let mut doc = Document::open(&p16).unwrap();
         assert_eq!(doc.text(), "héllo\nwörld");
-        assert_eq!(doc.encoding, Encoding::Utf16Le);
+        assert_eq!(doc.encoding, Encoding::Utf16LeBom);
         assert_eq!(doc.eol, Eol::Crlf);
         doc.apply_edit(0, 0, ">", EditKind::Other);
         doc.save(None).unwrap();
         let reread = Document::open(&p16).unwrap();
         assert_eq!(reread.text(), ">héllo\nwörld");
-        assert_eq!(reread.encoding, Encoding::Utf16Le);
+        assert_eq!(reread.encoding, Encoding::Utf16LeBom);
 
         let pb = dir.join("bom.txt");
         std::fs::write(&pb, b"\xEF\xBB\xBFhello").unwrap();
@@ -2262,7 +2536,7 @@ mod parity_tests {
         doc.replace_from_bytes(&[0xFF, 0xFE, b'h', 0, b'i', 0, 13, 0, 10, 0]);
         assert_eq!(doc.text(), "hi\n");
         assert_eq!(doc.eol, Eol::Crlf);
-        assert_eq!(doc.encoding, Encoding::Utf16Le);
+        assert_eq!(doc.encoding, Encoding::Utf16LeBom);
     }
 
     #[test]
@@ -2271,8 +2545,8 @@ mod parity_tests {
         for enc in [
             Encoding::Utf8,
             Encoding::Utf8Bom,
-            Encoding::Utf16Le,
-            Encoding::Utf16Be,
+            Encoding::Utf16LeBom,
+            Encoding::Utf16BeBom,
         ] {
             for eol in [Eol::Lf, Eol::Crlf] {
                 let bytes = fileio::encode_rope(&doc.rope, eol, enc, 1 << 20).unwrap();

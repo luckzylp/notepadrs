@@ -685,6 +685,34 @@ fn title_bar_drag_and_maximize_emit_viewport_commands() {
         h2.viewport_log
     );
 
+    // Once the OS reports the window as maximized, a second double-click restores it
+    // instead of requesting Maximized(true) again (the old "stuck maximized" bug).
+    h2.viewport_maximized = Some(true);
+    h2.frames(30);
+    for _ in 0..2 {
+        h2.frame(vec![Event::PointerMoved(start)]);
+        h2.frame(vec![Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers: Modifiers::NONE,
+        }]);
+        h2.frame(vec![Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        }]);
+    }
+    h2.frames(2);
+    assert!(
+        h2.viewport_log
+            .iter()
+            .any(|c| matches!(c, V::Maximized(false))),
+        "double-clicking a maximized title bar must request Maximized(false), log={:?}",
+        h2.viewport_log
+    );
+
     // Clicking the maximise button (middle of three right-side buttons) does the same.
     let mut h3 = Headless::new(Palette::midnight(), 1280, 820);
     h3.frames(3);

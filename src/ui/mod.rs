@@ -930,6 +930,10 @@ impl UiFrame<'_> {
     }
 
     /// Menu buttons shown inside the title bar.
+    ///
+    /// Layout follows long-standing desktop editor conventions:
+    /// File · Edit · Search · View · Encoding · Tools · Help. Settings live under
+    /// Tools (such as Preferences), never under Help.
     fn menu_buttons(&mut self, ui: &mut Ui, palette: &Palette) {
         let st = self.state;
         let recent = st.settings.recent_files.clone();
@@ -947,6 +951,11 @@ impl UiFrame<'_> {
         let in_hex = st.active_tab().is_some_and(|t| t.in_hex_mode());
         let text_ops = has_doc && !in_hex;
         let enc = st.active_tab().map(|t| t.doc.encoding);
+        let lang_cur = st
+            .active_tab()
+            .map(|t| t.language.clone())
+            .unwrap_or_default();
+        let syntax_langs: Vec<String> = st.syntax.languages().to_vec();
         let eol_cur = st.active_tab().map(|t| t.doc.eol);
         let has_bookmarks = st
             .active_tab()
@@ -1011,31 +1020,14 @@ impl UiFrame<'_> {
                 ui.close();
             }
             ui.separator();
-            ui.menu_button("Encoding", |ui| {
-                ui.set_min_width(200.0);
-                for e in [
-                    Encoding::Utf8,
-                    Encoding::Utf8Bom,
-                    Encoding::Utf16Le,
-                    Encoding::Utf16Be,
-                ] {
-                    let mark = if enc == Some(e) { "✓ " } else { "   " };
-                    if ui.button(format!("{mark}{}", e.label())).clicked() {
-                        pending.push(Cmd::SetEncoding(e));
-                        ui.close();
-                    }
-                }
-            });
-            ui.menu_button("Line Endings", |ui| {
-                ui.set_min_width(180.0);
-                for e in Eol::all() {
-                    let mark = if eol_cur == Some(e) { "✓ " } else { "   " };
-                    if ui.button(format!("{mark}{}", e.label())).clicked() {
-                        pending.push(Cmd::SetEol(e));
-                        ui.close();
-                    }
-                }
-            });
+            if menu_btn(ui, "Print Preview…", "", has_doc && !in_hex) {
+                pending.push(Cmd::PrintPreview);
+                ui.close();
+            }
+            if menu_btn(ui, "Print…", "Ctrl+P", has_doc && !in_hex) {
+                pending.push(Cmd::PrintNow);
+                ui.close();
+            }
             ui.separator();
             if menu_btn(ui, "Close Tab", "Ctrl+W", has_doc) {
                 pending.push(Cmd::CloseActive);
@@ -1046,7 +1038,7 @@ impl UiFrame<'_> {
                 ui.close();
             }
             ui.separator();
-            if menu_btn(ui, "Quit", "Ctrl+Q", true) {
+            if menu_btn(ui, "Exit", "Ctrl+Q", true) {
                 pending.push(Cmd::Quit);
                 ui.close();
             }
@@ -1151,27 +1143,17 @@ impl UiFrame<'_> {
                 ui.close();
             }
             ui.separator();
-            if menu_btn(ui, "Toggle Bookmark", "Ctrl+F2", text_ops) {
-                pending.push(Cmd::ToggleBookmark);
-                ui.close();
-            }
-            if menu_btn(ui, "Next Bookmark", "F2", has_bookmarks && text_ops) {
-                pending.push(Cmd::NextBookmark);
-                ui.close();
-            }
-            if menu_btn(
-                ui,
-                "Previous Bookmark",
-                "Shift+F2",
-                has_bookmarks && text_ops,
-            ) {
-                pending.push(Cmd::PrevBookmark);
-                ui.close();
-            }
-            if menu_btn(ui, "Clear Bookmarks", "", has_bookmarks && text_ops) {
-                pending.push(Cmd::ClearBookmarks);
-                ui.close();
-            }
+            ui.menu_button("Line Endings", |ui| {
+                ui.set_min_width(180.0);
+                ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                for e in Eol::all() {
+                    let mark = if eol_cur == Some(e) { "✓ " } else { "   " };
+                    if ui.button(format!("{mark}{}", e.label())).clicked() {
+                        pending.push(Cmd::SetEol(e));
+                        ui.close();
+                    }
+                }
+            });
         });
 
         ui.menu_button("Search", |ui| {
@@ -1203,6 +1185,32 @@ impl UiFrame<'_> {
                 pending.push(Cmd::GoToLine);
                 ui.close();
             }
+            ui.separator();
+            ui.menu_button("Bookmarks", |ui| {
+                ui.set_min_width(210.0);
+                ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                if menu_btn(ui, "Toggle Bookmark", "Ctrl+F2", text_ops) {
+                    pending.push(Cmd::ToggleBookmark);
+                    ui.close();
+                }
+                if menu_btn(ui, "Next Bookmark", "F2", has_bookmarks && text_ops) {
+                    pending.push(Cmd::NextBookmark);
+                    ui.close();
+                }
+                if menu_btn(
+                    ui,
+                    "Previous Bookmark",
+                    "Shift+F2",
+                    has_bookmarks && text_ops,
+                ) {
+                    pending.push(Cmd::PrevBookmark);
+                    ui.close();
+                }
+                if menu_btn(ui, "Clear Bookmarks", "", has_bookmarks && text_ops) {
+                    pending.push(Cmd::ClearBookmarks);
+                    ui.close();
+                }
+            });
         });
 
         ui.menu_button("View", |ui| {
@@ -1245,19 +1253,21 @@ impl UiFrame<'_> {
             ui.separator();
             toggle("Hex Mode", in_hex, Cmd::ToggleHex, pending, ui);
             ui.separator();
-            if menu_btn(ui, "Zoom In", "Ctrl++", true) {
-                pending.push(Cmd::ZoomIn);
-                ui.close();
-            }
-            if menu_btn(ui, "Zoom Out", "Ctrl+-", true) {
-                pending.push(Cmd::ZoomOut);
-                ui.close();
-            }
-            if menu_btn(ui, "Reset Zoom", "Ctrl+0", true) {
-                pending.push(Cmd::ZoomReset);
-                ui.close();
-            }
-            ui.separator();
+            ui.menu_button("Language", |ui| {
+                ui.set_min_width(220.0);
+                ui.spacing_mut().button_padding = vec2(10.0, 4.0);
+                egui::ScrollArea::vertical()
+                    .max_height(340.0)
+                    .show(ui, |ui| {
+                        for l in &syntax_langs {
+                            let mark = if *l == lang_cur { "✓ " } else { "   " };
+                            if ui.button(format!("{mark}{l}")).clicked() {
+                                pending.push(Cmd::SetLanguage(l.clone()));
+                                ui.close();
+                            }
+                        }
+                    });
+            });
             ui.menu_button("Theme", |ui| {
                 ui.set_min_width(190.0);
                 for p in Palette::ALL.iter() {
@@ -1273,38 +1283,63 @@ impl UiFrame<'_> {
                     ui.close();
                 }
             });
-            ui.menu_button("Renderer", |ui| {
-                ui.set_min_width(220.0);
-                if ui
-                    .selectable_label(st.renderer == RendererKind::Gpu, "GPU (wgpu)")
-                    .clicked()
-                {
-                    pending.push(Cmd::SetRenderer(RendererKind::Gpu));
-                    ui.close();
-                }
-                if ui
-                    .selectable_label(st.renderer == RendererKind::Cpu, "CPU (software)")
-                    .clicked()
-                {
-                    pending.push(Cmd::SetRenderer(RendererKind::Cpu));
-                    ui.close();
-                }
-            });
+            ui.separator();
+            if menu_btn(ui, "Zoom In", "Ctrl++", true) {
+                pending.push(Cmd::ZoomIn);
+                ui.close();
+            }
+            if menu_btn(ui, "Zoom Out", "Ctrl+-", true) {
+                pending.push(Cmd::ZoomOut);
+                ui.close();
+            }
+            if menu_btn(ui, "Reset Zoom", "Ctrl+0", true) {
+                pending.push(Cmd::ZoomReset);
+                ui.close();
+            }
         });
 
-        ui.menu_button("Help", |ui| {
-            ui.set_min_width(240.0);
+        ui.menu_button("Encoding", |ui| {
+            ui.set_min_width(250.0);
             ui.spacing_mut().button_padding = vec2(10.0, 5.0);
-            if menu_btn(ui, "Command Palette", "Ctrl+Shift+P", true) {
+            ui.label(
+                RichText::new("Convert to (save using)")
+                    .size(11.0)
+                    .color(palette.text_faint),
+            );
+            encoding_group_menus(ui, enc, pending, false);
+            ui.separator();
+            ui.menu_button("Reopen with Encoding", |ui| {
+                ui.set_min_width(240.0);
+                ui.spacing_mut().button_padding = vec2(10.0, 4.0);
+                encoding_group_menus(ui, None, pending, true);
+            });
+            ui.separator();
+            ui.label(
+                RichText::new("Converting re-encodes the text on save; reopening decodes the file bytes again.")
+                    .size(11.0)
+                    .color(palette.text_faint),
+            );
+        });
+
+        ui.menu_button("Tools", |ui| {
+            ui.set_min_width(250.0);
+            ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+            if menu_btn(ui, "Command Palette…", "Ctrl+Shift+P", true) {
                 pending.push(Cmd::CommandPalette);
                 ui.close();
             }
-            if menu_btn(ui, "Keyboard Shortcuts", "F1", true) {
-                pending.push(Cmd::OpenShortcuts);
+            ui.separator();
+            if menu_btn(ui, "Settings…", "Ctrl+,", true) {
+                pending.push(Cmd::OpenSettings);
                 ui.close();
             }
-            if menu_btn(ui, "Settings", "Ctrl+,", true) {
-                pending.push(Cmd::OpenSettings);
+        });
+
+        ui.menu_button("Help", |ui| {
+            ui.set_min_width(220.0);
+            ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+            if menu_btn(ui, "Keyboard Shortcuts", "F1", true) {
+                pending.push(Cmd::OpenShortcuts);
                 ui.close();
             }
             ui.separator();
@@ -1739,6 +1774,7 @@ impl UiFrame<'_> {
         let palette = st.palette.clone();
         let renderer = st.renderer;
         let renderer_info = st.renderer_info.clone();
+        let enc_cur = st.active_tab().map(|t| t.doc.encoding);
         let info = st.active_tab().map(|tab| {
             let (line, col) = tab.doc.line_col(tab.doc.cursor);
             (
@@ -1782,6 +1818,10 @@ impl UiFrame<'_> {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 12.0;
                     let (dot, label) = match renderer {
+                        RendererKind::Auto => (
+                            palette.success,
+                            format!("Auto · {}", short_backend(&renderer_info)),
+                        ),
                         RendererKind::Gpu => (
                             palette.success,
                             format!("GPU · {}", short_backend(&renderer_info)),
@@ -1855,7 +1895,22 @@ impl UiFrame<'_> {
                             .response
                             .on_hover_text("Line ending style");
 
-                            status_text(ui, enc, palette.text_dim).on_hover_text("File encoding");
+                            ui.menu_button(
+                                RichText::new(enc).color(palette.text_dim).size(12.0),
+                                |ui| {
+                                    ui.set_min_width(230.0);
+                                    ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                                    encoding_group_menus(ui, enc_cur, pending, false);
+                                    ui.separator();
+                                    ui.menu_button("Reopen with Encoding", |ui| {
+                                        ui.set_min_width(220.0);
+                                        ui.spacing_mut().button_padding = vec2(10.0, 4.0);
+                                        encoding_group_menus(ui, None, pending, true);
+                                    });
+                                },
+                            )
+                            .response
+                            .on_hover_text("File encoding — click to convert or reopen with another encoding");
                         });
                     } else {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3129,15 +3184,25 @@ impl UiFrame<'_> {
                             changed |= ui
                                 .radio_value(
                                     &mut settings.renderer,
+                                    RendererKind::Auto,
+                                    "Automatic — GPU when available, CPU software fallback (default)",
+                                )
+                                .on_hover_text(
+                                    "Preferred for most users: uses wgpu when a usable graphics adapter exists and silently falls back to the built-in CPU rasterizer.",
+                                )
+                                .changed();
+                            changed |= ui
+                                .radio_value(
+                                    &mut settings.renderer,
                                     RendererKind::Gpu,
-                                    "GPU accelerated — wgpu (Vulkan / Metal / DirectX 12)",
+                                    "GPU only — wgpu (Vulkan / Metal / DirectX 12), CPU fallback on failure",
                                 )
                                 .changed();
                             changed |= ui
                                 .radio_value(
                                     &mut settings.renderer,
                                     RendererKind::Cpu,
-                                    "CPU software rasterizer — no GPU required (softbuffer)",
+                                    "CPU only — software rasterizer (softbuffer), no GPU required",
                                 )
                                 .changed();
                             ui.add_space(3.0);
@@ -3150,7 +3215,12 @@ impl UiFrame<'_> {
                                 .size(11.5)
                                 .color(palette.text_dim),
                             );
-                            if settings.renderer != running_renderer {
+                            let needs_restart = match settings.renderer {
+                                RendererKind::Auto => false,
+                                RendererKind::Gpu => running_renderer != RendererKind::Gpu,
+                                RendererKind::Cpu => running_renderer != RendererKind::Cpu,
+                            };
+                            if needs_restart {
                                 ui.add_space(6.0);
                                 ui.horizontal(|ui| {
                                     ui.label(
@@ -3493,6 +3563,41 @@ fn section_title(ui: &mut Ui, text: &str, palette: &Palette) {
             .color(palette.text_dim),
     );
     ui.add_space(2.0);
+}
+
+/// Grouped encoding submenus shared by the Encoding menu and the status-bar picker.
+fn encoding_group_menus(
+    ui: &mut Ui,
+    current: Option<Encoding>,
+    pending: &mut ActionQueue,
+    reload: bool,
+) {
+    for group in Encoding::groups() {
+        ui.menu_button(group.name, |ui| {
+            ui.set_min_width(220.0);
+            ui.spacing_mut().button_padding = vec2(10.0, 4.0);
+            for &e in group.items {
+                let mark = if !reload && current == Some(e) {
+                    "✓ "
+                } else {
+                    "   "
+                };
+                let label = if e == Encoding::Ansi {
+                    format!("{mark}{} (system)", e.label())
+                } else {
+                    format!("{mark}{}", e.label())
+                };
+                if ui.button(label).clicked() {
+                    if reload {
+                        pending.push(Cmd::ReloadEncoding(e));
+                    } else {
+                        pending.push(Cmd::SetEncoding(e));
+                    }
+                    ui.close();
+                }
+            }
+        });
+    }
 }
 
 fn menu_btn(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {

@@ -85,8 +85,9 @@ impl Runner {
         // outside Windows the window surface is transparent so the rounded corners are
         // composited by the desktop; Windows uses native DWM rounding instead, and the
         // CPU (softbuffer) path stays opaque on every platform.
-        let transparent =
-            cfg!(not(target_os = "windows")) && matches!(self.mode, RendererKind::Gpu) && rounded;
+        let transparent = cfg!(not(target_os = "windows"))
+            && matches!(self.mode, RendererKind::Auto | RendererKind::Gpu)
+            && rounded;
         let mut attrs = Window::default_attributes()
             .with_title(title)
             .with_inner_size(LogicalSize::new(w as f64, h as f64))
@@ -113,9 +114,10 @@ impl Runner {
             None,
         );
 
-        // Create the requested rendering backend (with graceful GPU → CPU fallback).
+        // Create the requested rendering backend. `Auto` prefers the GPU and falls back
+        // to the CPU rasterizer when no usable adapter is available.
         let (backend, actual_mode, info) = match self.mode {
-            RendererKind::Gpu => match gpu::GpuBackend::new(&self.ctx, &window) {
+            RendererKind::Auto | RendererKind::Gpu => match gpu::GpuBackend::new(&self.ctx, &window) {
                 Ok(gpu) => {
                     let info = gpu.info();
                     (Backend::Gpu(gpu), RendererKind::Gpu, info)
@@ -124,10 +126,14 @@ impl Runner {
                     log::error!("GPU backend unavailable: {err}");
                     let cpu = cpu::CpuBackend::new(&window)?;
                     let info = cpu.info();
-                    self.engine.state().toast(
-                        format!("GPU init failed ({err}) — falling back to CPU renderer"),
-                        crate::app::ToastKind::Warning,
-                    );
+                    let msg = if self.mode == RendererKind::Auto {
+                        format!("No usable GPU ({err}) — using the CPU renderer")
+                    } else {
+                        format!("GPU init failed ({err}) — falling back to CPU renderer")
+                    };
+                    self.engine
+                        .state()
+                        .toast(msg, crate::app::ToastKind::Warning);
                     (Backend::Cpu(cpu), RendererKind::Cpu, info)
                 }
             },
@@ -163,12 +169,28 @@ impl Runner {
         if size.width == 0 || size.height == 0 {
             return;
         }
+        // Track the restore size while the window is in its normal state (see Resized).
+        if !window.is_maximized() {
+            let scale = window.scale_factor() as f32;
+            self.last_window_logical =
+                Some((size.width as f32 / scale, size.height as f32 / scale));
+        }
         let (Some(driver), Some(backend)) = (self.egui_winit.as_mut(), self.backend.as_mut())
         else {
             return;
         };
-        let raw_input = driver.take_egui_input(window);
+        let mut raw_input = driver.take_egui_input(window);
         let ctx = self.ctx.clone();
+        // Keep egui's viewport info (maximized, focused, monitor size, …) in sync with the real
+        // window every frame. Without this `ViewportInfo::maximized` stays at its initial `false`,
+        // so the title-bar maximize/restore toggle would keep requesting "maximize" forever.
+        {
+            let vp = raw_input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default();
+            egui_winit::update_viewport_info(vp, &ctx, window, false);
+        }
         // UI phase: lock the engine state read-only while painting, collect actions.
         let (mut full_output, actions) = {
             let state = self.engine.state();
@@ -300,9 +322,13 @@ impl ApplicationHandler for Runner {
                     if let Some(b) = self.backend.as_mut() {
                         b.resize(size);
                     }
-                    let scale = window.scale_factor() as f32;
-                    self.last_window_logical =
-                        Some((size.width as f32 / scale, size.height as f32 / scale));
+                    // Remember the restore (non-maximized) size only, so exiting while maximized
+                    // does not persist the full-screen bounds as the next launch's window size.
+                    if !window.is_maximized() {
+                        let scale = window.scale_factor() as f32;
+                        self.last_window_logical =
+                            Some((size.width as f32 / scale, size.height as f32 / scale));
+                    }
                 }
                 window.request_redraw();
             }
