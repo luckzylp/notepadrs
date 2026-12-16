@@ -130,8 +130,8 @@ impl Palette {
             minimap_bg: rgb(0x171b23),
             minimap_line: rgb(0x39445a),
             minimap_viewport: Color32::from_rgba_premultiplied(0x0f, 0x20, 0x33, 0x33),
-            scrollbar: Color32::from_rgba_premultiplied(0x3a, 0x44, 0x58, 0x80),
-            scrollbar_hover: Color32::from_rgba_premultiplied(0x55, 0x62, 0x7a, 0xb0),
+            scrollbar: Color32::from_rgba_premultiplied(0x42, 0x4b, 0x5c, 0xb8),
+            scrollbar_hover: Color32::from_rgba_premultiplied(0x7f, 0x8c, 0xa1, 0xdd),
         }
     }
 
@@ -178,8 +178,8 @@ impl Palette {
             minimap_bg: rgb(0x1f2226),
             minimap_line: rgb(0x454b56),
             minimap_viewport: Color32::from_rgba_premultiplied(0x33, 0x20, 0x12, 0x33),
-            scrollbar: Color32::from_rgba_premultiplied(0x46, 0x4c, 0x58, 0x80),
-            scrollbar_hover: Color32::from_rgba_premultiplied(0x64, 0x6c, 0x7c, 0xb0),
+            scrollbar: Color32::from_rgba_premultiplied(0x5a, 0x58, 0x52, 0xb8),
+            scrollbar_hover: Color32::from_rgba_premultiplied(0x99, 0x95, 0x8c, 0xdd),
         }
     }
 
@@ -226,8 +226,8 @@ impl Palette {
             minimap_bg: rgb(0x002630),
             minimap_line: rgb(0x2f5b66),
             minimap_viewport: Color32::from_rgba_premultiplied(0x09, 0x23, 0x21, 0x38),
-            scrollbar: Color32::from_rgba_premultiplied(0x2e, 0x5e, 0x66, 0x80),
-            scrollbar_hover: Color32::from_rgba_premultiplied(0x45, 0x78, 0x80, 0xb0),
+            scrollbar: Color32::from_rgba_premultiplied(0x45, 0x64, 0x69, 0xb8),
+            scrollbar_hover: Color32::from_rgba_premultiplied(0x81, 0xa1, 0xa6, 0xdd),
         }
     }
 
@@ -274,8 +274,8 @@ impl Palette {
             minimap_bg: rgb(0xfbfbfc),
             minimap_line: rgb(0xc3cad5),
             minimap_viewport: Color32::from_rgba_premultiplied(0x05, 0x0e, 0x21, 0x24),
-            scrollbar: Color32::from_rgba_premultiplied(0x9a, 0xa5, 0xb5, 0x80),
-            scrollbar_hover: Color32::from_rgba_premultiplied(0x6c, 0x78, 0x8a, 0xb0),
+            scrollbar: Color32::from_rgba_premultiplied(0x53, 0x59, 0x61, 0x99),
+            scrollbar_hover: Color32::from_rgba_premultiplied(0x4a, 0x52, 0x5c, 0xcc),
         }
     }
 
@@ -322,8 +322,8 @@ impl Palette {
             minimap_bg: rgb(0xf8f1de),
             minimap_line: rgb(0xc9c0a8),
             minimap_viewport: Color32::from_rgba_premultiplied(0x05, 0x17, 0x15, 0x29),
-            scrollbar: Color32::from_rgba_premultiplied(0xa8, 0x9f, 0x86, 0x80),
-            scrollbar_hover: Color32::from_rgba_premultiplied(0x84, 0x7b, 0x62, 0xb0),
+            scrollbar: Color32::from_rgba_premultiplied(0x58, 0x56, 0x4c, 0x99),
+            scrollbar_hover: Color32::from_rgba_premultiplied(0x59, 0x55, 0x48, 0xcc),
         }
     }
 
@@ -390,27 +390,43 @@ impl Palette {
         // Widget fills need to stand out from the panel/popup background.
         let widget_bg = lerp(self.hover, self.border_strong, 0.45);
         let widget_hover = lerp(self.pressed, self.border_strong, 0.35);
-        let states: [(&mut egui::style::WidgetVisuals, Color32, Stroke); 4] = [
+        // egui paints scrollbar handles with `widgets.*.bg_fill` and buttons /
+        // checkboxes with `widgets.*.weak_bg_fill`. Keep them separate so scrollbar
+        // thumbs can use the palette's coordinated, semi-transparent scrollbar tones
+        // instead of the text colour (which made them black on light themes and white
+        // on dark ones).
+        let scroll_idle = self.scrollbar;
+        let scroll_hover = self.scrollbar_hover;
+        let scroll_active = lerp(self.scrollbar_hover, self.accent, 0.55);
+        let states: [(&mut egui::style::WidgetVisuals, Color32, Color32, Stroke); 4] = [
             (
                 &mut w.inactive,
                 widget_bg,
+                scroll_idle,
                 Stroke::new(1.0, self.border_strong),
             ),
             (
                 &mut w.hovered,
                 widget_hover,
+                scroll_hover,
                 Stroke::new(1.0, self.accent.gamma_multiply(0.75)),
             ),
-            (&mut w.active, self.pressed, Stroke::new(1.0, self.accent)),
+            (
+                &mut w.active,
+                self.pressed,
+                scroll_active,
+                Stroke::new(1.0, self.accent),
+            ),
             (
                 &mut w.open,
                 widget_hover,
+                scroll_hover,
                 Stroke::new(1.0, self.accent.gamma_multiply(0.6)),
             ),
         ];
-        for (state, bg, stroke) in states {
+        for (state, bg, scroll_bg, stroke) in states {
             state.corner_radius = CornerRadius::same(6);
-            state.bg_fill = bg;
+            state.bg_fill = scroll_bg;
             state.weak_bg_fill = bg;
             state.bg_stroke = stroke;
             state.fg_stroke = Stroke::new(1.0, self.text);
@@ -448,8 +464,13 @@ impl Palette {
             style.spacing.menu_margin = egui::Margin::same(6);
             style.spacing.window_margin = egui::Margin::same(14);
             style.spacing.interact_size.y = 26.0;
-            style.spacing.scroll.bar_width = 9.0;
+            style.spacing.scroll.bar_width = 10.0;
+            style.spacing.scroll.bar_inner_margin = 3.0;
+            style.spacing.scroll.handle_min_length = 24.0;
             style.spacing.scroll.floating = false;
+            // Use `widgets.*.bg_fill` (our coordinated scrollbar palette) rather than
+            // `fg_stroke` (the text colour) as the scrollbar handle colour.
+            style.spacing.scroll.foreground_color = false;
             style.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, border);
             style.visuals.selection.bg_fill = accent.gamma_multiply(0.35);
         });
@@ -473,6 +494,56 @@ impl EditorColors {
             token_default: fg,
             palette,
             font_size,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luma(c: Color32) -> u32 {
+        c.r() as u32 + c.g() as u32 + c.b() as u32
+    }
+
+    #[test]
+    fn scrollbar_handles_are_coordinated_with_theme_surface() {
+        for p in Palette::ALL {
+            let v = p.to_visuals();
+            let handle = v.widgets.inactive.bg_fill;
+            // The old bug: the scrollbar inherited the text colour (near-black on light
+            // themes, near-white on dark themes). It must be a separate, translucent tone.
+            assert_ne!(
+                handle, p.text,
+                "{}: handle must not be the text colour",
+                p.name
+            );
+            assert!(handle.a() < 255, "{}: handle should be translucent", p.name);
+            if p.dark {
+                assert!(
+                    luma(handle) > luma(p.editor_bg),
+                    "{}: dark theme handle must be lighter than the editor surface",
+                    p.name
+                );
+                assert!(
+                    luma(v.widgets.hovered.bg_fill) > luma(handle),
+                    "{}: hover must be more visible than idle",
+                    p.name
+                );
+            } else {
+                assert!(
+                    luma(handle) < luma(p.editor_bg),
+                    "{}: light theme handle must be darker than the editor surface",
+                    p.name
+                );
+                assert!(
+                    luma(v.widgets.hovered.bg_fill) < luma(handle),
+                    "{}: hover must be more visible than idle",
+                    p.name
+                );
+            }
+            // Button fills are still driven by weak_bg_fill, not the scrollbar tone.
+            assert_ne!(v.widgets.inactive.weak_bg_fill, handle, "{}", p.name);
         }
     }
 }

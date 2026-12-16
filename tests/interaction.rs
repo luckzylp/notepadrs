@@ -320,6 +320,49 @@ fn command_palette_filters_and_runs_commands() {
 }
 
 #[test]
+fn toolbar_and_menu_local_commands_open_overlays() {
+    // Menus, the toolbar palette icon and the title-bar settings icon queue
+    // `Action::Cmd(...)`; those UI-local commands must open the overlay instead of
+    // being dropped by the engine.
+    let mut h = boot_with_text("local_cmds.txt", "hello");
+    assert!(h.local.palette_ui.is_none());
+    // Real click on the toolbar palette icon (last icon in the toolbar row).
+    h.click(436.0, 56.0);
+    h.frames(2);
+    assert!(
+        h.local.palette_ui.is_some(),
+        "clicking the toolbar palette icon must open the palette"
+    );
+    h.click(436.0, 56.0);
+    h.frames(2);
+    assert!(
+        h.local.palette_ui.is_none(),
+        "clicking the toolbar palette icon again must close it"
+    );
+    // This is exactly what the toolbar palette icon / Tools menu queues.
+    h.local.pending.push(Action::Cmd(Cmd::CommandPalette));
+    h.frames(2);
+    assert!(
+        h.local.palette_ui.is_some(),
+        "CommandPalette from a menu/icon must open the palette"
+    );
+    // While open, the same command toggles it closed again.
+    h.local.pending.push(Action::Cmd(Cmd::CommandPalette));
+    h.frames(2);
+    assert!(h.local.palette_ui.is_none());
+
+    h.local.pending.push(Action::Cmd(Cmd::OpenSettings));
+    h.frames(2);
+    assert!(
+        !matches!(h.local.modal, rseditor::app::Modal::None),
+        "OpenSettings from a menu/icon must open the settings modal"
+    );
+    h.press_key(Key::Escape, Modifiers::NONE, None);
+    h.frames(2);
+    assert!(matches!(h.local.modal, rseditor::app::Modal::None));
+}
+
+#[test]
 fn mouse_click_double_and_triple_click_selection() {
     let mut h = boot_with_text("mouse.txt", "hello world\nsecond line\nthird");
     let text = "hello world\nsecond line\nthird";

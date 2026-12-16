@@ -394,6 +394,7 @@ impl UiFrame<'_> {
         self.show_print_preview(&ctx);
         // Resize grips along the frameless window borders (drawn last, on top).
         self.show_window_resize_edges(&ctx);
+        self.resolve_local_commands(&ctx);
     }
 
     // ------------------------------------------------------------------
@@ -574,11 +575,18 @@ impl UiFrame<'_> {
             Cmd::OpenShortcuts => self.local.modal = Modal::Shortcuts,
             Cmd::OpenAbout => self.local.modal = Modal::About,
             Cmd::CommandPalette => {
-                self.local.palette_ui = Some(PaletteState {
-                    query: String::new(),
-                    selected: 0,
-                    focus: true,
-                });
+                // Toggle: clicking the toolbar palette icon (or choosing the command
+                // again) while the palette is open closes it.
+                if self.local.palette_ui.is_some() {
+                    self.local.palette_ui = None;
+                    stop_text_input(ctx);
+                } else {
+                    self.local.palette_ui = Some(PaletteState {
+                        query: String::new(),
+                        selected: 0,
+                        focus: true,
+                    });
+                }
             }
             Cmd::GoToLine => {
                 if st.has_tab() {
@@ -612,6 +620,43 @@ impl UiFrame<'_> {
             Cmd::CloseOverlay => stop_text_input(ctx),
             other => self.local.pending.push(Action::Cmd(other)),
         }
+    }
+
+    /// True for commands handled entirely on the UI thread (overlays, dialogs, palette).
+    fn is_local_command(cmd: &Cmd) -> bool {
+        matches!(
+            cmd,
+            Cmd::OpenSettings
+                | Cmd::OpenShortcuts
+                | Cmd::OpenAbout
+                | Cmd::CommandPalette
+                | Cmd::GoToLine
+                | Cmd::FindInFiles
+                | Cmd::CloseOverlay
+        )
+    }
+
+    /// Menus, toolbar and title-bar icons queue `Action::Cmd` directly; intercept the
+    /// UI-local ones here so they drive `UiLocal` state instead of being ignored by
+    /// the engine (this is what makes the palette / settings icons and menu items work).
+    fn resolve_local_commands(&mut self, ctx: &egui::Context) {
+        let queued = self.local.pending.take();
+        if queued.is_empty() {
+            return;
+        }
+        let mut keep = Vec::with_capacity(queued.len());
+        for action in queued {
+            match action {
+                Action::Cmd(cmd) if Self::is_local_command(&cmd) => {
+                    self.dispatch_command(cmd, self.state, ctx);
+                    // A local command never queues engine actions, but flush anything
+                    // dispatch may have produced ahead of later actions.
+                    keep.extend(self.local.pending.take());
+                }
+                other => keep.push(other),
+            }
+        }
+        self.local.pending.0 = keep;
     }
 
     // ------------------------------------------------------------------
