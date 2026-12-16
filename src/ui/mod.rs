@@ -16,8 +16,8 @@ use crate::editor::hex;
 use crate::editor::{self, EditorEnv, EditorView, FindPaint};
 use crate::icons::{self, Icon};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Key, Layout, Margin,
-    Modifiers, PointerButton, Rect, RichText, Sense, Shadow, Stroke, StrokeKind, Ui,
+    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Key, Layout,
+    Margin, Modifiers, PointerButton, Rect, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -2422,6 +2422,20 @@ impl UiFrame<'_> {
     // Overlays: goto, palette, toasts, dialogs
     // ------------------------------------------------------------------
 
+    /// Chrome configuration for self-drawn dialogs (close side follows the window
+    /// button layout, button look follows the GNOME / standard window button style).
+    fn dialog_chrome(&self) -> DialogChrome {
+        let close_on_left = self
+            .local
+            .chrome
+            .left
+            .contains(&crate::core::window_chrome::WindowButton::Close);
+        DialogChrome {
+            style: self.local.button_style,
+            close_on_left,
+        }
+    }
+
     /// Independent window listing every match of the current search. Clicking a row
     /// selects that match in the editor (and scrolls it into view).
     fn show_find_results(&mut self, ctx: &egui::Context) {
@@ -2432,18 +2446,17 @@ impl UiFrame<'_> {
         let palette = st.palette.clone();
         let find = &st.find;
         let tab = st.active_tab();
-        let mut open = true;
+        let chrome = self.dialog_chrome();
         let row_h = 22.0f32;
-        egui::Window::new(RichText::new("Search Results").strong())
-            .id(egui::Id::new("find_results_window"))
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .default_size(vec2(600.0, 420.0))
-            .min_size(vec2(360.0, 180.0))
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .frame(dialog_frame(&palette))
-            .show(ctx, |ui| {
+        let (open, _) = show_dialog(
+            ctx,
+            &palette,
+            chrome,
+            egui::Id::new("find_results_window"),
+            "Search Results",
+            vec2(600.0, 420.0),
+            vec2(360.0, 200.0),
+            |ui| {
                 let total = find.matches.len();
                 ui.horizontal(|ui| {
                     if let Some(err) = &find.error {
@@ -2608,7 +2621,8 @@ impl UiFrame<'_> {
                 if let Some(idx) = clicked {
                     pending.push(Action::Cmd(Cmd::SelectFindMatch(idx)));
                 }
-            });
+            },
+        );
         if !open {
             self.local.find_results_open = false;
         }
@@ -2799,24 +2813,24 @@ impl UiFrame<'_> {
             return;
         }
         let palette = st.palette.clone();
-        let mut close = true;
+        let chrome = self.dialog_chrome();
         let mut run = false;
         let mut browse = false;
         let mut open_match: Option<usize> = None;
-        {
+        let (open, _) = {
             let local = &mut *self.local;
             let fif = &mut local.fif;
             let store = &st.find_files;
-            let pending = &mut local.pending;
-            egui::Window::new(RichText::new("Find in Files").strong())
-                .open(&mut close)
-                .collapsible(false)
-                .resizable(true)
-                .anchor(Align2::CENTER_CENTER, vec2(0.0, -20.0))
-                .default_size(vec2(760.0, 520.0))
-                .frame(dialog_frame(&palette))
-                .show(ctx, |ui| {
-                    ui.set_width(720.0);
+            show_dialog(
+                ctx,
+                &palette,
+                chrome,
+                egui::Id::new("find_files_window"),
+                "Find in Files",
+                vec2(780.0, 540.0),
+                vec2(540.0, 360.0),
+                |ui| {
+                    let body_w = ui.available_width();
                     ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Find").size(12.0).color(palette.text_dim));
@@ -2824,7 +2838,7 @@ impl UiFrame<'_> {
                             egui::TextEdit::singleline(&mut fif.query)
                                 .id_salt("fif_query")
                                 .hint_text("Text or regular expression")
-                                .desired_width(330.0)
+                                .desired_width((body_w - 250.0).max(160.0))
                                 .margin(Margin::symmetric(8, 6)),
                         );
                         if fif.focus_query {
@@ -2850,7 +2864,7 @@ impl UiFrame<'_> {
                             egui::TextEdit::singleline(&mut fif.folder)
                                 .id_salt("fif_folder")
                                 .hint_text("Folder to search")
-                                .desired_width(470.0)
+                                .desired_width((body_w - 180.0).max(160.0))
                                 .margin(Margin::symmetric(8, 6)),
                         );
                         if icons::secondary_button(ui, "Browse…", &palette).clicked() {
@@ -2865,7 +2879,7 @@ impl UiFrame<'_> {
                                 .hint_text(
                                     "Extensions, e.g. rs,txt,md — empty searches all text files",
                                 )
-                                .desired_width(558.0)
+                                .desired_width((body_w - 50.0).max(160.0))
                                 .margin(Margin::symmetric(8, 6)),
                         );
                     });
@@ -2886,7 +2900,7 @@ impl UiFrame<'_> {
                     ui.separator();
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
-                        .max_height(330.0)
+                        .max_height((ui.available_height() - 4.0).max(80.0))
                         .show(ui, |ui| {
                             if store.results.is_empty() && !store.scanning {
                                 ui.add_space(18.0);
@@ -2921,32 +2935,33 @@ impl UiFrame<'_> {
                                 }
                             }
                         });
-                });
-            if browse {
-                if let Some(dir) = rfd::FileDialog::new()
-                    .set_title("Choose Folder to Search")
-                    .pick_folder()
-                {
-                    fif.folder = dir.to_string_lossy().to_string();
-                }
+                },
+            )
+        };
+        if browse {
+            if let Some(dir) = rfd::FileDialog::new()
+                .set_title("Choose Folder to Search")
+                .pick_folder()
+            {
+                self.local.fif.folder = dir.to_string_lossy().to_string();
             }
-            if run && !store.scanning {
-                pending.push(Action::FindFilesRun {
-                    query: fif.query.clone(),
-                    folder: fif.folder.clone(),
-                    include: fif.include.clone(),
-                    regex: fif.regex,
-                    case_sensitive: fif.case_sensitive,
-                    whole_word: fif.whole_word,
-                });
-            }
+        }
+        if run && !self.state.find_files.scanning {
+            self.local.pending.push(Action::FindFilesRun {
+                query: self.local.fif.query.clone(),
+                folder: self.local.fif.folder.clone(),
+                include: self.local.fif.include.clone(),
+                regex: self.local.fif.regex,
+                case_sensitive: self.local.fif.case_sensitive,
+                whole_word: self.local.fif.whole_word,
+            });
         }
         if let Some(i) = open_match {
             self.local
                 .pending
                 .push(Action::Cmd(Cmd::OpenFindFileMatch(i)));
         }
-        if !close {
+        if !open {
             self.local.fif.open = false;
             stop_text_input(ctx);
         }
@@ -2960,20 +2975,21 @@ impl UiFrame<'_> {
             return;
         };
         let palette = st.palette.clone();
-        let mut open = true;
+        let chrome = self.dialog_chrome();
         let mut print_now = false;
         let page_w = 560.0f32;
         let page_h = 760.0f32;
         let code_font = FontId::new(9.5, FontFamily::Monospace);
         let ui_font = FontId::proportional(11.5);
-        egui::Window::new(RichText::new("Print Preview").strong())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(true)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_size(vec2(700.0, 780.0))
-            .frame(dialog_frame(&palette))
-            .show(ctx, |ui| {
+        let (open, _) = show_dialog(
+            ctx,
+            &palette,
+            chrome,
+            egui::Id::new("print_preview_window"),
+            "Print Preview",
+            vec2(700.0, 780.0),
+            vec2(420.0, 360.0),
+            |ui| {
                 ui.horizontal(|ui| {
                     if icons::primary_button(ui, "Print", &palette).clicked() {
                         print_now = true;
@@ -2992,7 +3008,7 @@ impl UiFrame<'_> {
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
-                    .max_height(660.0)
+                    .max_height(ui.available_height())
                     .show(ui, |ui| {
                         for page in &doc.pages {
                             ui.add_space(6.0);
@@ -3046,7 +3062,8 @@ impl UiFrame<'_> {
                             let _ = &mut y;
                         }
                     });
-            });
+            },
+        );
         if print_now {
             self.local.pending.push(Action::Cmd(Cmd::PrintNow));
         }
@@ -3303,15 +3320,16 @@ impl UiFrame<'_> {
             CloseTarget::All => "Close All Documents",
         };
         let mut action: Option<u8> = None;
-        let mut open = true;
-        egui::Window::new(RichText::new(title).strong())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_width(430.0)
-            .frame(dialog_frame(&palette))
-            .show(ctx, |ui| {
+        let chrome = self.dialog_chrome();
+        let (open, _) = show_dialog(
+            ctx,
+            &palette,
+            chrome,
+            egui::Id::new("close_confirm_window"),
+            title,
+            vec2(470.0, 300.0),
+            vec2(380.0, 220.0),
+            |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
                 ui.label(
                     RichText::new("The following documents have unsaved changes:")
@@ -3356,7 +3374,8 @@ impl UiFrame<'_> {
                         action = Some(3);
                     }
                 });
-            });
+            },
+        );
         if !open && action.is_none() {
             action = Some(3);
         }
@@ -3387,25 +3406,25 @@ impl UiFrame<'_> {
         let running_renderer = st.renderer;
         let renderer_info = st.renderer_info.clone();
         let fonts = st.fonts.clone();
-        let mut open = true;
         let mut changed = false;
         let mut restart = false;
         if self.local.settings_draft.is_none() {
             self.local.settings_draft = Some(st.settings.clone());
         }
         let mut draft = self.local.settings_draft.clone().unwrap_or_default();
-        {
+        let chrome = self.dialog_chrome();
+        let (open, _) = {
             let settings = &mut draft;
-            egui::Window::new(RichText::new("Settings").strong())
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-                .default_size(vec2(580.0, 700.0))
-                .frame(dialog_frame(&palette))
-                .show(ctx, |ui| {
+            show_dialog(
+                ctx,
+                &palette,
+                chrome,
+                egui::Id::new("settings_window"),
+                "Settings",
+                vec2(620.0, 700.0),
+                vec2(480.0, 380.0),
+                |ui| {
                     egui::ScrollArea::vertical()
-                        .max_height(630.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             section_title(ui, "Appearance", &palette);
@@ -3655,8 +3674,9 @@ impl UiFrame<'_> {
                             }
                             ui.add_space(12.0);
                         });
-                });
-        }
+                },
+            )
+        };
         if changed {
             self.local.settings_draft = Some(draft.clone());
             self.local
@@ -3676,17 +3696,17 @@ impl UiFrame<'_> {
     fn show_shortcuts_window(&mut self, ctx: &egui::Context) {
         let st = self.state;
         let palette = st.palette.clone();
-        let mut open = true;
-        egui::Window::new(RichText::new("Keyboard Shortcuts").strong())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_size(vec2(560.0, 640.0))
-            .frame(dialog_frame(&palette))
-            .show(ctx, |ui| {
+        let chrome = self.dialog_chrome();
+        let (open, _) = show_dialog(
+            ctx,
+            &palette,
+            chrome,
+            egui::Id::new("shortcuts_window"),
+            "Keyboard Shortcuts",
+            vec2(580.0, 660.0),
+            vec2(380.0, 300.0),
+            |ui| {
                 egui::ScrollArea::vertical()
-                    .max_height(580.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         egui::Grid::new("shortcuts_grid")
@@ -3728,7 +3748,8 @@ impl UiFrame<'_> {
                                 }
                             });
                     });
-            });
+            },
+        );
         if !open {
             self.local.modal = Modal::None;
             stop_text_input(ctx);
@@ -3738,22 +3759,28 @@ impl UiFrame<'_> {
     fn show_about_window(&mut self, ctx: &egui::Context) {
         let st = self.state;
         let palette = st.palette.clone();
-        let mut open = true;
         let renderer_info = st.renderer_info.clone();
         let fonts = st.fonts.clone();
-        egui::Window::new(RichText::new("About RS Editor").strong())
-            .open(&mut open)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .default_width(500.0)
-            .frame(dialog_frame(&palette))
-            .show(ctx, |ui| {
+        let chrome = self.dialog_chrome();
+        let (open, _) = show_dialog(
+            ctx,
+            &palette,
+            chrome,
+            egui::Id::new("about_window"),
+            "About RS Editor",
+            vec2(540.0, 480.0),
+            vec2(420.0, 280.0),
+            |ui| {
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(46.0, 46.0), Sense::hover());
                     draw_logo(ui.painter_at(r), r, &palette);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new(APP_NAME).size(20.0).strong().color(palette.text));
+                        ui.label(
+                            RichText::new(APP_NAME)
+                                .size(20.0)
+                                .strong()
+                                .color(palette.text),
+                        );
                         ui.label(
                             RichText::new(format!("Version {APP_VERSION}"))
                                 .size(12.0)
@@ -3807,7 +3834,8 @@ impl UiFrame<'_> {
                     .size(11.5)
                     .color(palette.text_faint),
                 );
-            });
+            },
+        );
         if !open {
             self.local.modal = Modal::None;
             stop_text_input(ctx);
@@ -4106,18 +4134,196 @@ fn popup_frame(palette: &Palette) -> egui::Frame {
         })
 }
 
-fn dialog_frame(palette: &Palette) -> egui::Frame {
-    egui::Frame::new()
+/// Height of the self-drawn dialog header in logical points (matches the toolbar).
+const DIALOG_HEADER_H: f32 = 34.0;
+
+/// Visual configuration of a dialog header's close button.
+#[derive(Clone, Copy)]
+struct DialogChrome {
+    style: WindowButtonStyle,
+    close_on_left: bool,
+}
+
+/// Self-drawn dialog window shared by every in-app dialog (Settings, Find in Files,
+/// Search Results, Print Preview, About, …).
+///
+/// egui's built-in window title bar is not used: it renders a large heading and the
+/// `anchor` that centres dialogs makes them immovable. This helper paints a compact
+/// header with the same close control as the main window (traffic-light circles on
+/// GNOME, standard buttons elsewhere, placed on the side the button layout requests)
+/// and keeps the dialog draggable anywhere on its surface and resizable on its edges.
+#[allow(clippy::too_many_arguments)]
+fn show_dialog<R>(
+    ctx: &egui::Context,
+    palette: &Palette,
+    chrome: DialogChrome,
+    id: egui::Id,
+    title: &str,
+    default_size: Vec2,
+    min_size: Vec2,
+    add_contents: impl FnOnce(&mut Ui) -> R,
+) -> (bool, Option<R>) {
+    let screen = ctx.content_rect();
+    let default_pos = pos2(
+        screen.left() + ((screen.width() - default_size.x) * 0.5).max(0.0),
+        screen.top() + ((screen.height() - default_size.y) * 0.42).max(0.0),
+    );
+    let mut open = true;
+    let frame = egui::Frame::new()
         .fill(palette.panel_alt)
         .stroke(Stroke::new(1.0, palette.border_strong))
         .corner_radius(12.0)
-        .inner_margin(Margin::same(18))
+        .inner_margin(Margin::same(0))
         .shadow(Shadow {
             offset: [0, 12],
             blur: 40,
             spread: 0,
             color: Color32::from_black_alpha(if palette.dark { 150 } else { 50 }),
-        })
+        });
+    let shown = egui::Window::new(title)
+        .id(id)
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(true)
+        .movable(true)
+        .default_pos(default_pos)
+        .default_size(default_size)
+        .min_size(min_size)
+        .frame(frame)
+        .show(ctx, |ui| {
+            let head_w = ui.available_width();
+            // Hover-only sense: drags fall through to the window area so the dialog can be
+            // moved by dragging its header (and resized from every edge).
+            let (head_rect, _) =
+                ui.allocate_exact_size(vec2(head_w, DIALOG_HEADER_H), Sense::hover());
+            if let Some(p) = ui.ctx().input(|i| i.pointer.hover_pos()) {
+                if head_rect.contains(p) {
+                    ui.ctx().set_cursor_icon(CursorIcon::Grab);
+                }
+            }
+            let painter = ui.painter_at(head_rect);
+            painter.rect_filled(
+                head_rect,
+                CornerRadius {
+                    nw: 12,
+                    ne: 12,
+                    sw: 0,
+                    se: 0,
+                },
+                palette.panel_bg,
+            );
+            painter.hline(
+                head_rect.x_range(),
+                head_rect.bottom() - 0.5,
+                Stroke::new(1.0, palette.border),
+            );
+            let btn_w = chrome.style.slot_width();
+            let btn_rect = if chrome.close_on_left {
+                Rect::from_min_size(head_rect.min, vec2(btn_w, head_rect.height()))
+            } else {
+                Rect::from_min_size(
+                    pos2(head_rect.right() - btn_w, head_rect.top()),
+                    vec2(btn_w, head_rect.height()),
+                )
+            };
+            let close_resp = ui.interact(btn_rect, id.with("dialog_close"), Sense::click());
+            let pressed = close_resp.is_pointer_button_down_on();
+            paint_dialog_close(
+                &painter,
+                btn_rect,
+                chrome.style,
+                close_resp.hovered(),
+                pressed,
+                palette,
+            );
+            if close_resp.clicked() {
+                open = false;
+            }
+            let title_rect = if chrome.close_on_left {
+                Rect::from_min_max(
+                    pos2(btn_rect.right() + 4.0, head_rect.top()),
+                    pos2(head_rect.right() - 12.0, head_rect.bottom()),
+                )
+            } else {
+                Rect::from_min_max(
+                    pos2(head_rect.left() + 14.0, head_rect.top()),
+                    pos2(btn_rect.left() - 8.0, head_rect.bottom()),
+                )
+            };
+            painter.with_clip_rect(title_rect).text(
+                pos2(title_rect.left(), title_rect.center().y),
+                Align2::LEFT_CENTER,
+                title,
+                FontId::proportional(13.0),
+                palette.text,
+            );
+            egui::Frame::new()
+                .inner_margin(Margin::symmetric(16, 14))
+                .show(ui, |ui| {
+                    ui.set_min_width((head_w - 32.0).max(0.0));
+                    add_contents(ui)
+                })
+                .inner
+        });
+    (open, shown.and_then(|r| r.inner))
+}
+
+/// Paint the compact dialog close control in the same style as the main window buttons.
+fn paint_dialog_close(
+    painter: &egui::Painter,
+    rect: Rect,
+    style: WindowButtonStyle,
+    hovered: bool,
+    pressed: bool,
+    palette: &Palette,
+) {
+    let mix = |a: Color32, b: Color32, t: f32| -> Color32 {
+        let f = |x: u8, y: u8| -> u8 {
+            (x as f32 + (y as f32 - x as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
+    };
+    match style {
+        WindowButtonStyle::TrafficLights => {
+            let c = rect.center();
+            let base = Color32::from_rgb(0xFF, 0x5F, 0x57);
+            let black = Color32::from_rgb(0x00, 0x00, 0x00);
+            let white = Color32::from_rgb(0xFF, 0xFF, 0xFF);
+            let color = if pressed {
+                mix(base, black, 0.25)
+            } else if hovered {
+                mix(base, white, 0.14)
+            } else {
+                base
+            };
+            painter.circle_filled(c, 6.5, color);
+            if hovered || pressed {
+                let s = 2.6;
+                let glyph = Stroke::new(1.3, Color32::from_rgb(0x6A, 0x0B, 0x08));
+                painter.line_segment([c + vec2(-s, -s), c + vec2(s, s)], glyph);
+                painter.line_segment([c + vec2(-s, s), c + vec2(s, -s)], glyph);
+            }
+        }
+        WindowButtonStyle::Standard => {
+            let (bg, fg) = if pressed {
+                (Some(palette.danger), palette.accent_text)
+            } else if hovered {
+                (Some(palette.hover), palette.text)
+            } else {
+                (None, palette.text_dim)
+            };
+            if let Some(bg) = bg {
+                painter.rect_filled(rect.shrink2(vec2(4.0, 5.0)), 6.0, bg);
+            }
+            let c = rect.center();
+            let s = 4.0;
+            let stroke = Stroke::new(1.4, fg);
+            painter.line_segment([c + vec2(-s, -s), c + vec2(s, s)], stroke);
+            painter.line_segment([c + vec2(-s, s), c + vec2(s, -s)], stroke);
+        }
+    }
 }
 
 fn section_title(ui: &mut Ui, text: &str, palette: &Palette) {

@@ -447,6 +447,111 @@ fn search_results_window_lists_matches_and_click_jumps() {
     assert!(s >= 6, "second match must be on the second line");
 }
 
+fn drag(h: &mut Headless, from: egui::Pos2, to: egui::Pos2) {
+    h.frame(vec![Event::PointerMoved(from)]);
+    h.frame(vec![Event::PointerButton {
+        pos: from,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    for step in 1..=6 {
+        let t = step as f32 / 6.0;
+        h.frame(vec![Event::PointerMoved(from + (to - from) * t)]);
+    }
+    h.frame(vec![Event::PointerButton {
+        pos: to,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frames(2);
+}
+
+#[test]
+fn dialogs_have_self_drawn_draggable_resizable_chrome() {
+    init_env();
+    let mut h = Headless::new(Palette::midnight(), 1280, 800);
+    h.frames(2);
+    h.add_text_document("dialog.txt", "hello\n", None);
+    h.frames(2);
+    h.local.pending.push(Action::Cmd(Cmd::OpenSettings));
+    h.frames(4);
+    let id = egui::Id::new("settings_window");
+    let r0 = h
+        .ctx
+        .memory(|m| m.area_rect(id))
+        .expect("settings dialog must be visible");
+    // Dragging the self-drawn header moves the dialog (it is not anchored).
+    let from = pos2(r0.left() + 80.0, r0.top() + 12.0);
+    let to = pos2(from.x + 90.0, from.y + 50.0);
+    drag(&mut h, from, to);
+    let r1 = h
+        .ctx
+        .memory(|m| m.area_rect(id))
+        .expect("settings dialog after drag");
+    assert!(
+        (r1.left() - (r0.left() + 90.0)).abs() < 4.0,
+        "header drag should move the dialog horizontally: {r0:?} -> {r1:?}"
+    );
+    assert!(
+        (r1.top() - (r0.top() + 50.0)).abs() < 4.0,
+        "header drag should move the dialog vertically: {r0:?} -> {r1:?}"
+    );
+    // Dragging the bottom-right corner resizes the dialog.
+    let corner = pos2(r1.right() - 2.0, r1.bottom() - 2.0);
+    drag(&mut h, corner, pos2(corner.x - 70.0, corner.y - 60.0));
+    let r2 = h
+        .ctx
+        .memory(|m| m.area_rect(id))
+        .expect("settings dialog after resize");
+    assert!(
+        r2.width() < r1.width() - 20.0,
+        "corner drag should shrink the dialog: {r1:?} -> {r2:?}"
+    );
+    assert!(
+        r2.height() < r1.height() - 20.0,
+        "corner drag should shrink the dialog: {r1:?} -> {r2:?}"
+    );
+    // The self-drawn header close button (standard style: right side, 46 px slot).
+    h.click(r2.right() - 23.0, r2.top() + 17.0);
+    h.frames(2);
+    assert!(
+        matches!(h.local.modal, rseditor::app::Modal::None),
+        "header close button must close the dialog"
+    );
+}
+
+#[test]
+fn dialog_close_button_follows_gnome_traffic_lights() {
+    use rseditor::core::window_chrome::{ButtonLayout, WindowButtonStyle};
+    init_env();
+    let mut h = Headless::new(Palette::midnight(), 1280, 800);
+    h.local.button_style = WindowButtonStyle::TrafficLights;
+    h.local.chrome = ButtonLayout::parse("close,minimize,maximize:");
+    let key = h.state().settings.button_layout.clone();
+    h.local.chrome_key = key;
+    h.frames(2);
+    h.add_text_document("dialog.txt", "hello\n", None);
+    h.frames(2);
+    h.local.pending.push(Action::Cmd(Cmd::FindInFiles));
+    h.frames(4);
+    assert!(h.local.fif.open, "Find in Files dialog must open");
+    let id = egui::Id::new("find_files_window");
+    let r = h
+        .ctx
+        .memory(|m| m.area_rect(id))
+        .expect("find in files dialog rect");
+    // GNOME's left-side layout with traffic-light circles: close is a 26 px slot on
+    // the left of the compact header, circle centred at +13 / +17.
+    h.click(r.left() + 13.0, r.top() + 17.0);
+    h.frames(2);
+    assert!(
+        !h.local.fif.open,
+        "traffic-light close circle must close the dialog"
+    );
+}
+
 #[test]
 fn mouse_click_double_and_triple_click_selection() {
     let mut h = boot_with_text("mouse.txt", "hello world\nsecond line\nthird");

@@ -88,6 +88,12 @@ Engine worker thread — src/engine.rs + src/app/mod.rs
   painted by the app: logo, menus, centred document title (with dirty dot), theme/settings
   icons and window buttons (minimise, maximise/restore, close). Close goes through the
   normal quit flow so unsaved documents prompt first.
+- **Dialogs**: every in-app dialog (Settings, Find in Files, Search Results, Print Preview,
+  Close confirmation, Keyboard Shortcuts, About) uses a compact self-drawn header instead of
+  egui's tall default title bar; the close control matches the main window buttons
+  (traffic-light circle on GNOME, standard button elsewhere, on the side the button layout
+  requests). Dialogs are centred initially, can be dragged anywhere by their header or
+  body and resized from every edge, and remember their position/size while the app runs.
 - **Mouse drag works**: the draggable title region sends `ViewportCommand::StartDrag`,
   double-click sends `Maximized(!maximized)`; border grips send `BeginResize(dir)`; every
   egui viewport command is translated to the matching winit call in the render loop
