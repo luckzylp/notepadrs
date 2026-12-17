@@ -73,19 +73,38 @@ jobs:
       - name: Build optimized binary
         run: cargo build --release
 
+      - name: Build macOS arm64 release binary (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MACOSX_DEPLOYMENT_TARGET=15.0
+          rustup target add aarch64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          cp target/release/notepadrs target/notepadrs-x86_64
+          cp target/aarch64-apple-darwin/release/notepadrs target/notepadrs-arm64
+          lipo -create target/notepadrs-x86_64 target/notepadrs-arm64 -output target/notepadrs-universal
+          lipo -info target/notepadrs-x86_64 target/notepadrs-arm64 target/notepadrs-universal
+
       - name: Packaging smoke test — tar.gz + zip archives
         shell: bash
         run: |
           set -euo pipefail
-          BIN="target/release/notepadrs"
-          PLATFORM="linux-x86_64"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            BIN="target/release/notepadrs.exe"
-            PLATFORM="windows-x86_64"
+            bash scripts/package-archives.sh "0.0.0-ci" windows-x86_64 target/release/notepadrs.exe dist-ci
           elif [ "$RUNNER_OS" = "macOS" ]; then
-            PLATFORM="macos-x86_64"
+            for arch in x86_64 arm64 universal; do
+              bash scripts/package-archives.sh "0.0.0-ci" "macos15-$arch" "target/notepadrs-$arch" dist-ci
+            done
+          else
+            bash scripts/package-archives.sh "0.0.0-ci" linux-x86_64 target/release/notepadrs dist-ci
           fi
-          bash scripts/package-archives.sh "0.0.0-ci" "$PLATFORM" "$BIN" dist-ci
+
+      - name: Packaging smoke test — macOS .dmg + .pkg (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 5
+        shell: bash
+        run: bash scripts/package-macos.sh "0.0.0-ci" target/notepadrs-universal dist-ci universal
 
       - name: Window smoke test — Xvfb (Linux, best effort)
         if: runner.os == 'Linux'

@@ -1,9 +1,14 @@
-NotepadRS for macOS (macOS 15, universal: Apple Silicon + Intel)
-================================================================
+NotepadRS for macOS 15 (Apple Silicon arm64, Intel x86_64 and universal)
+========================================================================
 
 1. Drag "NotepadRS" into the Applications folder (or run the .pkg installer,
    which copies it to /Applications).
 2. Launch it from Applications (or Spotlight).
+
+Use the matching download for your Mac:
+  - macOS 15 arm64      — Apple Silicon (M1/M2/M3/M4)
+  - macOS 15 x86_64     — Intel Macs
+  - macOS 15 universal  — one binary containing both architectures
 
 Builds are not signed or notarised with an Apple Developer ID, so Gatekeeper
 flags the first launch. Either right-click (Control-click) the app and choose

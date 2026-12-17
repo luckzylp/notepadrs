@@ -5,11 +5,12 @@
 # Example: scripts/package-macos.sh 0.1.0 target/notepadrs-universal dist universal
 #
 # Produces, in <out-dir>:
-#   notepadrs-<version>-macos-<arch>.dmg  (NotepadRS.app + Applications link)
-#   notepadrs-<version>-macos-<arch>.pkg  (installs NotepadRS.app to /Applications)
+#   notepadrs-<version>-macos15-<arch>.dmg  (NotepadRS.app + Applications link)
+#   notepadrs-<version>-macos15-<arch>.pkg  (installs NotepadRS.app to /Applications)
 #
-# In CI the binary is a universal (x86_64 + arm64) executable created with
-# lipo on a macOS 15 runner; pass "universal" as the arch suffix.
+# In CI the binaries are built on a macOS 15 runner for x86_64 and arm64
+# (plus a universal executable created with lipo); pass "x86_64", "arm64" or
+# "universal" as the arch suffix.
 set -euo pipefail
 
 if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
@@ -68,7 +69,7 @@ fi
 
 # .pkg component installer (installs the app into /Applications).
 if command -v pkgbuild >/dev/null 2>&1; then
-  PKG_FILE="$OUT_DIR/notepadrs-${VERSION}-macos-${ARCH}.pkg"
+  PKG_FILE="$OUT_DIR/notepadrs-${VERSION}-macos15-${ARCH}.pkg"
   rm -f "$PKG_FILE"
   pkgbuild \
     --component "$APP" \
@@ -86,7 +87,7 @@ cp -R "$APP" "$DMG_STAGE/"
 ln -s /Applications "$DMG_STAGE/Applications"
 cp "$REPO_ROOT/packaging/macos/INSTALL.txt" "$DMG_STAGE/Read Me.txt"
 
-DMG_FILE="$OUT_DIR/notepadrs-${VERSION}-macos-${ARCH}.dmg"
+DMG_FILE="$OUT_DIR/notepadrs-${VERSION}-macos15-${ARCH}.dmg"
 rm -f "$DMG_FILE"
 hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_FILE" >/dev/null
 echo "created $DMG_FILE"

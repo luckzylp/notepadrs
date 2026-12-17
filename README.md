@@ -181,9 +181,10 @@ CLI options: `--renderer auto|gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `-
 | `notepadrs_<ver>_amd64.deb` | `scripts/package-deb.sh` / `scripts/package-deb-docker.sh` | Debian 13 (trixie) and Ubuntu 20.04+; built in an **Ubuntu 20.04 container** (glibc 2.31 baseline, verified with `objdump`), installs `/usr/bin/notepadrs`, `.desktop`, hicolor icons, docs and maintainer scripts |
 | `notepadrs-<ver>-windows-x86_64-setup.exe` | `packaging/windows/notepadrs.iss` (Inno Setup 6/7) | Per-user or all-users install, Start Menu + optional desktop shortcut, uninstaller, app icon |
 | `notepadrs-<ver>-windows-x86_64.tar.gz` / `.zip` | `scripts/package-archives.sh` | Portable unpackaged build |
-| `notepadrs-<ver>-macos-universal.dmg` | `scripts/package-macos.sh` | macOS 15 universal (`x86_64` + `arm64`) `NotepadRS.app`, ad-hoc signed, Applications drop target |
-| `notepadrs-<ver>-macos-universal.pkg` | `scripts/package-macos.sh` | Component installer that copies the app to `/Applications` |
-| `notepadrs-<ver>-macos-universal.tar.gz` / `.zip` | `scripts/package-archives.sh` | Portable unpackaged build |
+| `notepadrs-<ver>-macos15-arm64.dmg` / `.pkg` | `scripts/package-macos.sh` | macOS 15 Apple Silicon (`arm64`) `NotepadRS.app`, ad-hoc signed, Applications drop target |
+| `notepadrs-<ver>-macos15-x86_64.dmg` / `.pkg` | `scripts/package-macos.sh` | macOS 15 Intel (`x86_64`) `NotepadRS.app`, ad-hoc signed, Applications drop target |
+| `notepadrs-<ver>-macos15-universal.dmg` / `.pkg` | `scripts/package-macos.sh` | macOS 15 universal (`arm64` + `x86_64`) `NotepadRS.app`, ad-hoc signed, Applications drop target |
+| `notepadrs-<ver>-macos15-{arm64,x86_64,universal}.tar.gz` / `.zip` | `scripts/package-archives.sh` | Portable unpackaged builds (one archive per architecture) |
 
 ```bash
 # Linux: Ubuntu 20.04 container builds the binary, the .deb and the tar.gz/zip archives
@@ -193,9 +194,16 @@ bash scripts/package-archives.sh 0.1.0 linux-x86_64 target/release/notepadrs dis
 # Windows (Git Bash; Inno Setup 6/7 on PATH or installed per-user by the workflow)
 bash scripts/package-archives.sh 0.1.0 windows-x86_64 target/release/notepadrs.exe dist
 iscc packaging/windows/notepadrs.iss /DAppVersion=0.1.0
-# macOS 15: build a universal binary with lipo, then package
-bash scripts/package-archives.sh 0.1.0 macos-universal target/notepadrs-universal dist
-bash scripts/package-macos.sh 0.1.0 target/notepadrs-universal dist universal
+# macOS 15: build x86_64, arm64 and universal binaries, then package each
+MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release --locked --target x86_64-apple-darwin
+MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release --locked --target aarch64-apple-darwin
+cp target/x86_64-apple-darwin/release/notepadrs target/notepadrs-x86_64
+cp target/aarch64-apple-darwin/release/notepadrs target/notepadrs-arm64
+lipo -create target/notepadrs-x86_64 target/notepadrs-arm64 -output target/notepadrs-universal
+for arch in x86_64 arm64 universal; do
+  bash scripts/package-archives.sh 0.1.0 "macos15-$arch" "target/notepadrs-$arch" dist
+  bash scripts/package-macos.sh 0.1.0 "target/notepadrs-$arch" dist "$arch"
+done
 ```
 
 Icons come from `scripts/gen-icons.py` (pure Python, no dependencies) into
@@ -224,8 +232,9 @@ tab width, recent files, window size, `button_layout`, `rounded_corners`, `ui_fo
 - **`release.yml`** — on `v*` tags or manual dispatch:
   - Windows: release binary, `tar.gz` + `zip` archives, Inno Setup
     `notepadrs-<version>-windows-x86_64-setup.exe`.
-  - macOS 15 (`macos-15-intel`): universal `x86_64` + `arm64` binary via `lipo`,
-    `tar.gz` + `zip` archives, `.dmg` and `.pkg` installers.
+  - macOS 15 (`macos-15-intel` runner builds both targets): `arm64` (Apple Silicon) and
+    `x86_64` (Intel) release binaries plus a `lipo` universal binary; each gets its own
+    `tar.gz` + `zip` archives, `.dmg` and `.pkg` installer.
   - Linux: `tar.gz` + `zip` archives and the Debian 13 compatible `.deb`, all built in
     the Ubuntu 20.04 container.
   - A final job downloads all artifacts and publishes a GitHub Release with generated
