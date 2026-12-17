@@ -190,7 +190,7 @@ fn headless_writes_non_trivial_pixels() {
     h.frames(3);
     let fb = h.framebuffer();
     let mut distinct = std::collections::HashSet::new();
-    for px in fb.chunks_exact(4).step_by(17) {
+    for px in fb.as_chunks::<4>().0.iter().step_by(17) {
         distinct.insert([px[0], px[1], px[2]]);
     }
     assert!(

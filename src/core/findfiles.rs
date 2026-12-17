@@ -496,10 +496,8 @@ mod tests {
         assert_eq!(&bom_after[3..], b"pin\nno\n");
         let u16_after = std::fs::read(dir.join("u16.txt")).unwrap();
         assert!(u16_after.starts_with(&[0xFF, 0xFE]));
-        let decoded: Vec<u16> = u16_after[2..]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
-            .collect();
+        let chunks = u16_after[2..].as_chunks::<2>().0;
+        let decoded: Vec<u16> = chunks.iter().map(|c| u16::from_le_bytes(*c)).collect();
         assert_eq!(String::from_utf16(&decoded).unwrap(), "pin\r\n");
         assert_eq!(
             std::fs::read_to_string(dir.join("skip.md")).unwrap(),

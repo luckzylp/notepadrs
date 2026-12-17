@@ -201,8 +201,8 @@ impl SoftwareRenderer {
             ..
         } = self;
         let clear_px = clear.to_array();
-        for px in fb.chunks_exact_mut(4) {
-            px.copy_from_slice(&clear_px);
+        for px in fb.as_chunks_mut::<4>().0 {
+            *px = clear_px;
         }
         prepared.clear();
         let ppp = pixels_per_point.max(0.01);

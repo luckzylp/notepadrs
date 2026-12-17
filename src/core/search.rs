@@ -664,7 +664,7 @@ mod tests {
             text.push_str("NEEDLE");
             text.push_str(" padding text here ");
             line_i += 1;
-            if line_i % 10 == 0 {
+            if line_i.is_multiple_of(10) {
                 text.push('\n');
             }
         }
