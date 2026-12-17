@@ -605,6 +605,10 @@ pub struct Document {
     pub block: Option<BlockSel>,
     /// Additional carets for multi-caret editing (char positions, excluding `cursor`).
     pub extra_carets: Vec<usize>,
+    /// Selection anchors parallel to `extra_carets` (`None` = caret without a selection).
+    extra_anchors: Vec<Option<usize>>,
+    /// Preferred columns parallel to `extra_carets` for vertical caret movement.
+    extra_goal_cols: Vec<Option<usize>>,
 
     undo_stack: Vec<EditRecord>,
     redo_stack: Vec<EditRecord>,
@@ -650,6 +654,8 @@ impl Document {
             goal_col: None,
             block: None,
             extra_carets: Vec::new(),
+            extra_anchors: Vec::new(),
+            extra_goal_cols: Vec::new(),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             last_kind: None,
@@ -850,6 +856,7 @@ impl Document {
 
     /// Select the whole document.
     pub fn select_all(&mut self) {
+        self.clear_extras();
         self.anchor = Some(0);
         self.cursor = self.len_chars();
     }
@@ -1521,13 +1528,25 @@ impl Document {
         out.join("\n")
     }
 
-    /// Text that Copy / Cut should place on the clipboard (block, selection, or empty).
+    /// Text that Copy / Cut should place on the clipboard: block, every selection
+    /// joined by newlines in multi-caret mode, or the primary selection.
     pub fn clipboard_text(&self) -> String {
         if let Some(b) = self.active_block() {
-            self.block_text(&b)
-        } else {
-            self.selected_text()
+            return self.block_text(&b);
         }
+        let selections = self.all_selections();
+        if selections.is_empty() {
+            return String::new();
+        }
+        if selections.len() == 1 {
+            let (s, e) = selections[0];
+            return self.rope.slice(s..e).to_string();
+        }
+        selections
+            .iter()
+            .map(|&(s, e)| self.rope.slice(s..e).to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// Delete the rectangular block and return the removed text.
@@ -1551,7 +1570,7 @@ impl Document {
         self.anchor = None;
         self.goal_col = None;
         self.block = None;
-        self.extra_carets.clear();
+        self.clear_extra_carets();
         removed
     }
 
@@ -1586,98 +1605,333 @@ impl Document {
         self.anchor = None;
         self.goal_col = None;
         self.block = None;
-        self.extra_carets.clear();
+        self.clear_extra_carets();
         true
     }
 
-    /// Insert `text` at every caret (multi-caret), as one undoable edit.
-    fn insert_at_carets(&mut self, text: &str, _kind: EditKind) -> bool {
-        let n = text.chars().count();
-        let mut positions = self.extra_carets.clone();
-        positions.push(self.cursor);
+    /// Caret states `(caret, anchor, goal_column)`, primary first.
+    fn caret_states_full(&self) -> Vec<(usize, Option<usize>, Option<usize>)> {
         let len = self.len_chars();
-        for p in &mut positions {
-            *p = (*p).min(len);
+        let clamp = |p: usize| p.min(len);
+        let mut states = Vec::with_capacity(1 + self.extra_carets.len());
+        states.push((clamp(self.cursor), self.anchor.map(clamp), self.goal_col));
+        for (i, &pos) in self.extra_carets.iter().enumerate() {
+            let anchor = self.extra_anchors.get(i).copied().flatten().map(clamp);
+            let goal = self.extra_goal_cols.get(i).copied().flatten();
+            states.push((clamp(pos), anchor, goal));
         }
-        positions.sort_unstable();
-        positions.dedup();
-        let primary = self.cursor.min(len);
-        let edits: Vec<(usize, usize, String)> = positions
+        states
+    }
+
+    /// Caret states without goal columns (primary first).
+    fn caret_states(&self) -> Vec<(usize, Option<usize>)> {
+        self.caret_states_full()
+            .into_iter()
+            .map(|(pos, anchor, _)| (pos, anchor))
+            .collect()
+    }
+
+    /// Store caret states back (index 0 = primary). Duplicate carets are merged
+    /// (the primary wins), empty selections collapse to plain carets and extra carets
+    /// are kept sorted.
+    fn store_caret_states_full(&mut self, states: &[(usize, Option<usize>, Option<usize>)]) {
+        let len = self.len_chars();
+        let clamp = |p: usize| p.min(len);
+        let primary = states.first().copied().unwrap_or((0, None, None));
+        let primary_pos = clamp(primary.0);
+        let primary_anchor = primary.1.map(clamp).filter(|a| *a != primary_pos);
+        let mut extras: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
+        for &(pos, anchor, goal) in states.iter().skip(1) {
+            let pos = clamp(pos);
+            if pos == primary_pos || extras.iter().any(|(p, _, _)| *p == pos) {
+                continue;
+            }
+            let anchor = anchor.map(clamp).filter(|a| *a != pos);
+            extras.push((pos, anchor, goal));
+        }
+        extras.sort_by_key(|(pos, _, _)| *pos);
+        self.cursor = primary_pos;
+        self.anchor = primary_anchor;
+        self.goal_col = primary.2;
+        self.extra_carets = extras.iter().map(|(pos, _, _)| *pos).collect();
+        self.extra_anchors = extras.iter().map(|(_, anchor, _)| *anchor).collect();
+        self.extra_goal_cols = extras.iter().map(|(_, _, goal)| *goal).collect();
+    }
+
+    fn store_caret_states(&mut self, states: &[(usize, Option<usize>)]) {
+        let full: Vec<(usize, Option<usize>, Option<usize>)> = states
             .iter()
-            .map(|&p| (p, p, text.to_string()))
+            .map(|&(pos, anchor)| (pos, anchor, None))
             .collect();
-        self.apply_multi_edits(&edits);
-        // Shift all carets by the inserted text after them.
-        let mut new_positions = Vec::with_capacity(positions.len());
-        for (i, &p) in positions.iter().enumerate() {
-            new_positions.push(p + (i + 1) * n);
-        }
-        let mut new_cursor = primary;
-        let mut extras = Vec::new();
-        for (pos, old) in new_positions.into_iter().zip(positions.iter()) {
-            if *old == primary {
-                new_cursor = pos;
-            } else {
-                extras.push(pos);
-            }
-        }
-        self.cursor = new_cursor.min(self.len_chars());
-        self.anchor = None;
-        self.extra_carets = extras;
-        true
+        self.store_caret_states_full(&full);
     }
 
-    fn delete_at_carets(&mut self, back: bool) -> bool {
-        let len = self.len_chars();
-        let mut positions = self.extra_carets.clone();
-        positions.push(self.cursor);
-        for p in &mut positions {
-            *p = (*p).min(len);
-        }
-        positions.sort_unstable();
-        positions.dedup();
-        let primary_old = self.cursor.min(len);
-        let mut edits: Vec<(usize, usize, String)> = Vec::new();
-        let mut removed_before = 0usize;
-        let mut mapped: Vec<usize> = Vec::with_capacity(positions.len());
-        for &p in &positions {
-            if back {
-                if p > 0 {
-                    edits.push((p - 1, p, String::new()));
-                    mapped.push((p - 1 - removed_before).min(len));
-                    removed_before += 1;
-                } else {
-                    mapped.push(0);
+    /// Number of distinct carets (primary + extras).
+    pub fn caret_count(&self) -> usize {
+        let mut all = self.extra_carets.clone();
+        all.push(self.cursor);
+        all.sort_unstable();
+        all.dedup();
+        all.len()
+    }
+
+    /// Sorted non-empty selections from the primary caret and every extra caret.
+    pub fn all_selections(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for (pos, anchor) in self.caret_states() {
+            if let Some(anchor) = anchor {
+                if anchor != pos {
+                    out.push((anchor.min(pos), anchor.max(pos)));
                 }
-            } else if p < len {
-                edits.push((p, p + 1, String::new()));
-                mapped.push((p - removed_before).min(len));
-                removed_before += 1;
-            } else {
-                mapped.push((p - removed_before).min(len));
             }
         }
-        if edits.is_empty() {
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// Add a secondary caret at `pos` (does nothing when it coincides with an
+    /// existing caret). Returns true when a caret was added.
+    pub fn add_extra_caret(&mut self, pos: usize) -> bool {
+        let len = self.len_chars();
+        let pos = pos.min(len);
+        if pos == self.cursor.min(len) || self.extra_carets.contains(&pos) {
             return false;
         }
-        edits.sort_by_key(|e| e.0);
-        edits.dedup_by_key(|e| e.0);
-        self.apply_multi_edits(&edits);
-        let new_len = self.len_chars();
-        let primary_idx = positions
-            .iter()
-            .position(|&p| p == primary_old)
-            .unwrap_or(positions.len() - 1);
-        let mapped: Vec<usize> = mapped.into_iter().map(|p| p.min(new_len)).collect();
-        self.cursor = mapped.get(primary_idx).copied().unwrap_or(0);
-        self.extra_carets = mapped
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != primary_idx)
-            .map(|(_, p)| *p)
-            .collect();
-        self.anchor = None;
+        let mut states = self.caret_states();
+        states.push((pos, None));
+        self.store_caret_states(&states);
         true
+    }
+
+    /// Toggle a secondary caret at `pos`. Returns true when a caret was added and
+    /// false when an existing caret was removed (or nothing happened).
+    pub fn toggle_extra_caret(&mut self, pos: usize) -> bool {
+        let len = self.len_chars();
+        let pos = pos.min(len);
+        if let Some(idx) = self.extra_carets.iter().position(|p| *p == pos) {
+            self.extra_carets.remove(idx);
+            if idx < self.extra_anchors.len() {
+                self.extra_anchors.remove(idx);
+            }
+            if idx < self.extra_goal_cols.len() {
+                self.extra_goal_cols.remove(idx);
+            }
+            return false;
+        }
+        self.add_extra_caret(pos)
+    }
+
+    /// Add a caret on the line above (`down = false`) or below (`down = true`) the
+    /// outermost caret, keeping its column. Returns true when a caret was added.
+    pub fn add_caret_vertical(&mut self, down: bool) -> bool {
+        let lines = self.len_lines();
+        if lines <= 1 {
+            return false;
+        }
+        let states = self.caret_states();
+        let mut extreme: Option<(usize, usize)> = None;
+        for &(pos, _) in &states {
+            let (line, col) = self.line_col(pos.min(self.len_chars()));
+            let better = match extreme {
+                None => true,
+                Some((el, ec)) => {
+                    if down {
+                        line > el || (line == el && col > ec)
+                    } else {
+                        line < el || (line == el && col < ec)
+                    }
+                }
+            };
+            if better {
+                extreme = Some((line, col));
+            }
+        }
+        let Some((line, col)) = extreme else {
+            return false;
+        };
+        let target = if down {
+            if line + 1 >= lines {
+                return false;
+            }
+            line + 1
+        } else {
+            let Some(t) = line.checked_sub(1) else {
+                return false;
+            };
+            t
+        };
+        let pos = self.clamp_to_line(target, col);
+        self.add_extra_caret(pos)
+    }
+
+    /// Insert `text` at every caret (replacing any per-caret selections) as one
+    /// undoable edit.
+    fn insert_at_carets(&mut self, text: &str, kind: EditKind) -> bool {
+        let states = self.caret_states();
+        let texts = vec![text.to_string(); states.len()];
+        self.batch_insert_at_states(&texts, kind)
+    }
+
+    /// Replace each caret's selection with its own text (or insert at the caret when
+    /// there is no selection) in a single undoable edit.
+    fn batch_insert_at_states(&mut self, texts: &[String], _kind: EditKind) -> bool {
+        let len = self.len_chars();
+        let states = self.caret_states();
+        let mut entries: Vec<(usize, usize, usize, String)> = Vec::with_capacity(states.len());
+        for (i, &(pos, anchor)) in states.iter().enumerate() {
+            let pos = pos.min(len);
+            let (s, e) = match anchor {
+                Some(a) if a.min(len) != pos => {
+                    let a = a.min(len);
+                    (a.min(pos), a.max(pos))
+                }
+                _ => (pos, pos),
+            };
+            let text = texts.get(i).cloned().unwrap_or_default();
+            entries.push((s, e, i, text));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        let mut kept: Vec<(usize, usize, usize, String)> = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            if let Some(last) = kept.last() {
+                let duplicate_empty = entry.0 == last.0 && entry.1 == last.1 && entry.0 == entry.1;
+                if entry.0 < last.1 || duplicate_empty {
+                    continue;
+                }
+            }
+            kept.push(entry.clone());
+        }
+        if kept.is_empty() {
+            return false;
+        }
+        let edits: Vec<(usize, usize, String)> = kept
+            .iter()
+            .map(|(s, e, _, text)| (*s, *e, text.clone()))
+            .collect();
+        let mut out: Vec<(usize, Option<usize>)> = states.clone();
+        let mut delta: isize = 0;
+        let mut next_kept = 0usize;
+        for (s, e, idx, text) in &entries {
+            let is_kept = kept
+                .get(next_kept)
+                .is_some_and(|k| k.0 == *s && k.1 == *e && k.2 == *idx);
+            if is_kept {
+                let inserted = text.chars().count() as isize;
+                let pos = ((*s as isize + delta).max(0) as usize).saturating_add(inserted as usize);
+                out[*idx] = (pos, None);
+                delta += inserted - (*e as isize - *s as isize);
+                next_kept += 1;
+            } else {
+                let pos = ((*s as isize + delta).max(0) as usize).min(len);
+                out[*idx] = (pos, None);
+            }
+        }
+        self.apply_multi_edits(&edits);
+        self.store_caret_states(&out);
+        true
+    }
+
+    /// Delete selections or one character per caret as a single undoable edit.
+    fn delete_at_carets(&mut self, back: bool) -> bool {
+        let len = self.len_chars();
+        let states = self.caret_states();
+        let mut targets: Vec<usize> = Vec::with_capacity(states.len());
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &(pos, anchor) in &states {
+            let pos = pos.min(len);
+            if let Some(a) = anchor {
+                let a = a.min(len);
+                if a != pos {
+                    let (s, e) = (a.min(pos), a.max(pos));
+                    ranges.push((s, e));
+                    targets.push(s);
+                    continue;
+                }
+            }
+            if back {
+                if pos > 0 {
+                    ranges.push((pos - 1, pos));
+                    targets.push(pos - 1);
+                } else {
+                    targets.push(0);
+                }
+            } else if pos < len {
+                ranges.push((pos, pos + 1));
+                targets.push(pos);
+            } else {
+                targets.push(pos);
+            }
+        }
+        if ranges.is_empty() {
+            return false;
+        }
+        let edits = self.delete_ranges_as_edits(ranges);
+        self.apply_multi_edits(&edits);
+        let out: Vec<(usize, Option<usize>)> = targets
+            .iter()
+            .map(|&t| (map_pos_after_edits(t, &edits), None))
+            .collect();
+        self.store_caret_states(&out);
+        true
+    }
+
+    /// Delete every non-empty selection at the carets, collapsing each caret to the
+    /// start of its selection (carets without a selection stay put).
+    fn delete_selections_at_carets(&mut self) -> bool {
+        let len = self.len_chars();
+        let states = self.caret_states();
+        let mut targets: Vec<usize> = Vec::with_capacity(states.len());
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        for &(pos, anchor) in &states {
+            let pos = pos.min(len);
+            let mut has_sel = false;
+            if let Some(a) = anchor {
+                let a = a.min(len);
+                if a != pos {
+                    let (s, e) = (a.min(pos), a.max(pos));
+                    ranges.push((s, e));
+                    targets.push(s);
+                    has_sel = true;
+                }
+            }
+            if !has_sel {
+                targets.push(pos);
+            }
+        }
+        if ranges.is_empty() {
+            return false;
+        }
+        let edits = self.delete_ranges_as_edits(ranges);
+        self.apply_multi_edits(&edits);
+        let out: Vec<(usize, Option<usize>)> = targets
+            .iter()
+            .map(|&t| (map_pos_after_edits(t, &edits), None))
+            .collect();
+        self.store_caret_states(&out);
+        true
+    }
+
+    /// Merge overlapping deletion ranges and turn them into empty-replacement edits.
+    fn delete_ranges_as_edits(
+        &self,
+        mut ranges: Vec<(usize, usize)>,
+    ) -> Vec<(usize, usize, String)> {
+        ranges.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::new();
+        for (s, e) in ranges {
+            if let Some(last) = merged.last_mut() {
+                if s <= last.1 {
+                    last.1 = last.1.max(e);
+                    continue;
+                }
+            }
+            merged.push((s, e));
+        }
+        merged
+            .into_iter()
+            .map(|(s, e)| (s, e, String::new()))
+            .collect()
     }
 
     /// Unified text insertion used by the editor: replaces a block selection, inserts at
@@ -1693,10 +1947,44 @@ impl Document {
         true
     }
 
+    /// Leading whitespace of the line prefix ending at `pos` (used for auto-indent).
+    fn indent_before(&self, pos: usize) -> String {
+        let len = self.len_chars();
+        let pos = pos.min(len);
+        let (line, _) = self.line_col(pos);
+        let ls = self.line_start(line);
+        let upto = pos.min(self.line_end(line));
+        let mut indent = String::new();
+        for ch in self.rope.slice(ls..upto).chars() {
+            if ch == ' ' || ch == '\t' {
+                indent.push(ch);
+            } else {
+                break;
+            }
+        }
+        indent
+    }
+
     /// Unified newline insertion (block mode replaces the block with newlines per line).
     pub fn insert_newline_smart(&mut self, auto_indent: bool) -> bool {
-        if self.active_block().is_some() || !self.extra_carets.is_empty() {
+        if self.active_block().is_some() {
             return self.insert_text_smart("\n", EditKind::Other);
+        }
+        if !self.extra_carets.is_empty() {
+            if auto_indent {
+                let states = self.caret_states();
+                let len = self.len_chars();
+                let texts: Vec<String> = states
+                    .iter()
+                    .map(|&(pos, anchor)| {
+                        let pos = pos.min(len);
+                        let start = anchor.map(|a| a.min(len).min(pos)).unwrap_or(pos);
+                        format!("\n{}", self.indent_before(start))
+                    })
+                    .collect();
+                return self.batch_insert_at_states(&texts, EditKind::Other);
+            }
+            return self.insert_at_carets("\n", EditKind::Other);
         }
         if auto_indent {
             self.insert_newline_autoindent();
@@ -1735,42 +2023,192 @@ impl Document {
         if let Some(b) = self.active_block() {
             return self.delete_block(&b);
         }
-        if !self.extra_carets.is_empty() && self.selection().is_none() {
-            let text = String::new();
-            self.delete_at_carets(true);
+        let text = self.clipboard_text();
+        if text.is_empty() {
             return text;
         }
-        if let Some((s, e)) = self.selection() {
-            let text = self.rope.slice(s..e).to_string();
+        if !self.extra_carets.is_empty() {
+            self.delete_selections_at_carets();
+        } else if let Some((s, e)) = self.selection() {
             self.apply_edit(s, e, "", EditKind::Other);
-            return text;
         }
-        String::new()
+        text
     }
 
-    /// Horizontal caret movement: moves every caret in multi-caret mode.
+    /// Horizontal caret movement: moves every caret (and extends selections when
+    /// `extend` is true).
     pub fn move_carets_horizontal(&mut self, delta: isize, extend: bool) {
-        if !self.extra_carets.is_empty() && !extend && self.block.is_none() {
-            let len = self.len_chars();
-            let shift =
-                |p: usize| -> usize { ((p as isize) + delta).clamp(0, len as isize) as usize };
-            self.cursor = shift(self.cursor);
-            for p in &mut self.extra_carets {
-                *p = shift(*p);
-            }
-            self.anchor = None;
-            self.goal_col = None;
+        self.block = None;
+        let len = self.len_chars();
+        let states = self.caret_states();
+        let out: Vec<(usize, Option<usize>)> = states
+            .into_iter()
+            .map(|(pos, anchor)| {
+                let target = ((pos as isize) + delta).clamp(0, len as isize) as usize;
+                let new_anchor = if extend {
+                    let a = anchor.unwrap_or(pos);
+                    if a == target {
+                        None
+                    } else {
+                        Some(a)
+                    }
+                } else {
+                    None
+                };
+                (target, new_anchor)
+            })
+            .collect();
+        self.store_caret_states(&out);
+    }
+
+    /// Vertical caret movement: moves every caret by `delta` lines, keeping each
+    /// caret's preferred column and extending selections when `extend` is true.
+    pub fn move_carets_vertical(&mut self, delta: i32, extend: bool) {
+        self.block = None;
+        if delta == 0 {
             return;
         }
-        self.extra_carets.clear();
-        let p = ((self.cursor as isize) + delta).clamp(0, self.len_chars() as isize) as usize;
-        self.move_cursor_to(p, extend);
+        let n_lines = self.len_lines().max(1) as isize;
+        let states = self.caret_states_full();
+        let out: Vec<(usize, Option<usize>, Option<usize>)> = states
+            .into_iter()
+            .map(|(pos, anchor, goal)| {
+                let (line, col) = self.line_col(pos);
+                let goal = goal.unwrap_or(col);
+                let target = (line as isize + delta as isize).clamp(0, n_lines - 1) as usize;
+                let np = self.clamp_to_line(target, goal);
+                let new_anchor = if extend {
+                    let a = anchor.unwrap_or(pos);
+                    if a == np {
+                        None
+                    } else {
+                        Some(a)
+                    }
+                } else {
+                    None
+                };
+                (np, new_anchor, Some(goal))
+            })
+            .collect();
+        self.store_caret_states_full(&out);
+    }
+
+    /// Move every caret one word left (`dir < 0`) or right.
+    pub fn move_carets_word(&mut self, dir: i8, extend: bool) {
+        self.block = None;
+        let len = self.len_chars();
+        let states = self.caret_states();
+        let out: Vec<(usize, Option<usize>)> = states
+            .into_iter()
+            .map(|(pos, anchor)| {
+                let pos = pos.min(len);
+                let target = if dir < 0 {
+                    word_left(&self.rope, pos)
+                } else {
+                    word_right(&self.rope, pos)
+                }
+                .min(len);
+                let new_anchor = if extend {
+                    let a = anchor.unwrap_or(pos);
+                    if a == target {
+                        None
+                    } else {
+                        Some(a)
+                    }
+                } else {
+                    None
+                };
+                (target, new_anchor)
+            })
+            .collect();
+        self.store_caret_states(&out);
+    }
+
+    /// Move every caret to the start of its line (or the start of the document with
+    /// `ctrl`).
+    pub fn move_carets_home(&mut self, ctrl: bool, extend: bool) {
+        self.block = None;
+        let states = self.caret_states();
+        let out: Vec<(usize, Option<usize>)> = states
+            .into_iter()
+            .map(|(pos, anchor)| {
+                let target = if ctrl {
+                    0
+                } else {
+                    let (line, _) = self.line_col(pos);
+                    let ls = self.line_start(line);
+                    let text = self.line_text(line);
+                    let indent = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+                    let first_non_ws = (ls + indent).min(self.line_end(line));
+                    if indent > 0 && pos == first_non_ws {
+                        ls
+                    } else {
+                        first_non_ws
+                    }
+                };
+                let new_anchor = if extend {
+                    let a = anchor.unwrap_or(pos);
+                    if a == target {
+                        None
+                    } else {
+                        Some(a)
+                    }
+                } else {
+                    None
+                };
+                (target, new_anchor)
+            })
+            .collect();
+        self.store_caret_states(&out);
+    }
+
+    /// Move every caret to the end of its line (or the end of the document with
+    /// `ctrl`).
+    pub fn move_carets_end(&mut self, ctrl: bool, extend: bool) {
+        self.block = None;
+        let len = self.len_chars();
+        let states = self.caret_states();
+        let out: Vec<(usize, Option<usize>)> = states
+            .into_iter()
+            .map(|(pos, anchor)| {
+                let target = if ctrl {
+                    len
+                } else {
+                    let (line, _) = self.line_col(pos);
+                    self.line_end(line).min(len)
+                };
+                let new_anchor = if extend {
+                    let a = anchor.unwrap_or(pos);
+                    if a == target {
+                        None
+                    } else {
+                        Some(a)
+                    }
+                } else {
+                    None
+                };
+                (target, new_anchor)
+            })
+            .collect();
+        self.store_caret_states(&out);
     }
 
     /// Drop block selection and extra carets (normal caret/selection mode).
     pub fn clear_extras(&mut self) {
         self.block = None;
+        self.clear_extra_carets();
+    }
+
+    /// Drop extra carets and their selections, keeping the primary selection.
+    pub fn clear_extra_carets(&mut self) {
         self.extra_carets.clear();
+        self.extra_anchors.clear();
+        self.extra_goal_cols.clear();
+    }
+
+    /// True when any caret (primary or extra) has a non-empty selection.
+    pub fn has_any_selection(&self) -> bool {
+        !self.all_selections().is_empty()
     }
 
     // ------------------------------------------------------------------
@@ -2047,6 +2485,26 @@ pub enum CaseMode {
 
 /// Char range `(start, end)` of the word at `pos`. If the caret sits on a word
 /// character the word is taken from it; otherwise the word ending at `pos` is used.
+/// Map a document position through a sorted list of non-overlapping edits
+/// `(start, end, replacement)`. Positions inside a replaced range collapse to the
+/// start of the replacement.
+fn map_pos_after_edits(pos: usize, edits: &[(usize, usize, String)]) -> usize {
+    let mut delta: isize = 0;
+    for (start, end, text) in edits {
+        let new_len = text.chars().count() as isize;
+        let old_len = (*end as isize) - (*start as isize);
+        if pos < *start {
+            break;
+        }
+        if pos >= *end {
+            delta += new_len - old_len;
+        } else {
+            return ((*start as isize) + delta).max(0) as usize;
+        }
+    }
+    ((pos as isize) + delta).max(0) as usize
+}
+
 pub fn word_range(rope: &Rope, pos: usize) -> (usize, usize) {
     let len = rope.len_chars();
     if len == 0 {
@@ -2649,5 +3107,106 @@ mod parity_tests {
             }
         }
         assert!(fileio::encode_rope(&doc.rope, Eol::Lf, Encoding::Utf8, 4).is_err());
+    }
+
+    #[test]
+    fn multi_caret_movement_preserves_columns() {
+        let mut doc = Document::from_text("t", "abcd\nefgh\nijkl");
+        doc.cursor = 1;
+        assert!(doc.add_caret_vertical(true));
+        assert_eq!(doc.extra_carets, vec![doc.line_start(1) + 1]);
+        doc.move_carets_horizontal(1, false);
+        assert_eq!(doc.cursor, 2);
+        assert_eq!(doc.extra_carets, vec![doc.line_start(1) + 2]);
+        doc.move_carets_vertical(1, false);
+        assert_eq!(doc.cursor, doc.line_start(1) + 2);
+        assert_eq!(doc.extra_carets, vec![doc.line_start(2) + 2]);
+        doc.move_carets_home(false, false);
+        assert_eq!(doc.cursor, doc.line_start(1));
+        assert_eq!(doc.extra_carets, vec![doc.line_start(2)]);
+        doc.move_carets_end(false, false);
+        assert_eq!(doc.cursor, doc.line_end(1));
+        assert_eq!(doc.extra_carets, vec![doc.line_end(2)]);
+        doc.move_carets_word(-1, false);
+        assert_eq!(doc.cursor, doc.line_start(1));
+        assert_eq!(doc.extra_carets, vec![doc.line_start(2)]);
+
+        // Preferred column survives crossing a shorter line.
+        let mut doc = Document::from_text("t", "abcdef\nx\nabcdef");
+        doc.cursor = doc.line_start(0) + 4;
+        doc.move_carets_vertical(1, false);
+        assert_eq!(doc.line_col(doc.cursor), (1, 1));
+        doc.move_carets_vertical(1, false);
+        assert_eq!(doc.line_col(doc.cursor), (2, 4));
+    }
+
+    #[test]
+    fn multi_caret_add_and_toggle_carets() {
+        let mut doc = Document::from_text("t", "one\ntwo\nthree");
+        doc.cursor = 1;
+        assert!(doc.add_caret_vertical(true));
+        assert!(doc.add_caret_vertical(true));
+        assert_eq!(doc.caret_count(), 3);
+        // Adding past the last line does nothing.
+        assert!(!doc.add_caret_vertical(true));
+        // Toggling an existing caret removes it.
+        let second = doc.line_start(1) + 1;
+        assert!(!doc.toggle_extra_caret(second));
+        assert!(!doc.extra_carets.contains(&second));
+        assert_eq!(doc.caret_count(), 2);
+    }
+
+    #[test]
+    fn multi_caret_selections_insert_and_cut() {
+        let mut doc = Document::from_text("t", "abc\ndef\nghi\n");
+        doc.cursor = 0;
+        doc.extra_carets = vec![doc.line_start(1), doc.line_start(2)];
+        doc.move_carets_horizontal(1, true);
+        doc.move_carets_horizontal(1, true);
+        assert_eq!(
+            doc.all_selections(),
+            vec![(0, 2), (4, 6), (8, 10)],
+            "each caret should own a two-char selection"
+        );
+        assert_eq!(doc.clipboard_text(), "ab\nde\ngh");
+        assert!(doc.insert_text_smart("X", EditKind::Other));
+        assert_eq!(doc.text(), "Xc\nXf\nXi\n");
+        assert_eq!(doc.caret_count(), 3);
+        assert_eq!(doc.cursor, 1);
+        assert_eq!(doc.extra_carets, vec![4, 7]);
+        assert!(doc.all_selections().is_empty());
+
+        // Selections cut together, joined by newlines on the clipboard.
+        let mut doc = Document::from_text("t", "abc\ndef\nghi\n");
+        doc.cursor = 0;
+        doc.extra_carets = vec![doc.line_start(1), doc.line_start(2)];
+        doc.move_carets_horizontal(1, true);
+        doc.move_carets_horizontal(1, true);
+        assert_eq!(doc.cut_smart(), "ab\nde\ngh");
+        assert_eq!(doc.text(), "c\nf\ni\n");
+        assert_eq!(doc.cursor, 0);
+        assert_eq!(doc.extra_carets, vec![2, 4]);
+
+        // Backspace removes each selection in one undoable edit.
+        let mut doc = Document::from_text("t", "abc\ndef\nghi\n");
+        doc.cursor = 0;
+        doc.extra_carets = vec![doc.line_start(1), doc.line_start(2)];
+        doc.move_carets_horizontal(2, true);
+        assert!(doc.backspace_smart());
+        assert_eq!(doc.text(), "c\nf\ni\n");
+        assert!(doc.undo());
+        assert_eq!(doc.text(), "abc\ndef\nghi\n");
+    }
+
+    #[test]
+    fn multi_caret_newline_autoindent_and_paste() {
+        let mut doc = Document::from_text("t", "    one\n    two");
+        doc.cursor = doc.line_start(0) + 7;
+        doc.extra_carets = vec![doc.line_start(1) + 7];
+        assert!(doc.insert_newline_smart(true));
+        assert_eq!(doc.text(), "    one\n    \n    two\n    ");
+        // Typing after the auto-indented newlines inserts at both carets.
+        assert!(doc.insert_text_smart("x", EditKind::Typing));
+        assert_eq!(doc.text(), "    one\n    x\n    two\n    x");
     }
 }

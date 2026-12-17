@@ -1041,7 +1041,8 @@ pub fn show(
         palette.gutter_border,
     );
 
-    let selection = doc.selection();
+    let selections = doc.all_selections();
+    let has_selection = !selections.is_empty();
     let block_sel = doc.active_block();
     let sel_color = if keyboard_active {
         palette.selection
@@ -1065,9 +1066,7 @@ pub fn show(
                     pos2(text_area_left + 1.0, vl.slot_y),
                     pos2(text_area_right, vl.slot_y + vl.slot_h),
                 );
-                if selection.is_none() || true {
-                    text_painter.rect_filled(r, 0.0, palette.current_line);
-                }
+                text_painter.rect_filled(r, 0.0, palette.current_line);
             }
         }
     }
@@ -1077,8 +1076,8 @@ pub fn show(
         let ls = doc.line_start(vl.line);
         let line_chars = doc.line_chars(vl.line);
         let origin = pos2(text_x0, vl.text_y);
-        if let Some((s, e)) = selection {
-            let le_with_nl = doc.line_end_with_newline(vl.line);
+        let le_with_nl = doc.line_end_with_newline(vl.line);
+        for &(s, e) in &selections {
             if e > ls && s < le_with_nl {
                 let local_s = s.saturating_sub(ls).min(line_chars);
                 let local_e_raw = e.saturating_sub(ls);
@@ -1217,7 +1216,7 @@ pub fn show(
         let local_col = doc.cursor.saturating_sub(doc.line_start(vl.line));
         let geom = caret_geom(&vl.galley, local_col, row_h);
         let phase = ((time - view.blink_epoch).rem_euclid(BLINK_PERIOD)).max(0.0);
-        let on = phase < BLINK_ON || selection.is_some();
+        let on = phase < BLINK_ON || has_selection;
         let x = text_x0 + geom.x;
         let y0 = vl.text_y + geom.y;
         if on && x >= text_area_left && x <= text_area_right + 2.0 {

@@ -46,6 +46,10 @@ pub enum EditorOp {
         ctrl: bool,
         extend: bool,
     },
+    /// Add a caret on the line above / below the outermost caret.
+    AddCaretVertical {
+        down: bool,
+    },
     ScrollDown {
         extend: bool,
     }, // placeholder (kept for future touch scrolling)

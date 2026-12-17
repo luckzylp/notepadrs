@@ -107,6 +107,8 @@ pub enum Cmd {
     Copy,
     Paste,
     SelectAll,
+    AddCaretAbove,
+    AddCaretBelow,
     Find,
     Replace,
     FindNext,
@@ -1205,6 +1207,8 @@ impl EditorApp {
             push("Edit", "Copy", "Ctrl+C", Cmd::Copy);
             push("Edit", "Paste", "Ctrl+V", Cmd::Paste);
             push("Edit", "Select All", "Ctrl+A", Cmd::SelectAll);
+            push("Edit", "Add Caret Above", "Ctrl+Alt+↑", Cmd::AddCaretAbove);
+            push("Edit", "Add Caret Below", "Ctrl+Alt+↓", Cmd::AddCaretBelow);
             push("Edit", "Duplicate Line", "Ctrl+D", Cmd::DuplicateLine);
             push("Edit", "Delete Line", "Ctrl+Shift+K", Cmd::DeleteLine);
             push("Edit", "Move Line Up", "Alt+↑", Cmd::MoveLineUp);
@@ -1599,10 +1603,10 @@ impl EditorApp {
             }
             Cmd::Cut => {
                 if let Some(tab) = self.active_tab_mut() {
-                    if let Some((s, e)) = tab.doc.selection() {
-                        let text = tab.doc.rope.slice(s..e).to_string();
+                    let text = tab.doc.clipboard_text();
+                    if !text.is_empty() {
                         ctx.copy_text(text);
-                        tab.doc.apply_edit(s, e, "", EditKind::Other);
+                        tab.doc.cut_smart();
                         tab.doc.break_coalescing();
                         tab.reveal();
                     }
@@ -1610,7 +1614,7 @@ impl EditorApp {
             }
             Cmd::Copy => {
                 if let Some(tab) = self.active_tab() {
-                    let text = tab.doc.selected_text();
+                    let text = tab.doc.clipboard_text();
                     if !text.is_empty() {
                         ctx.copy_text(text);
                     }
@@ -1623,7 +1627,7 @@ impl EditorApp {
                 if let Some(text) = text {
                     if let Some(tab) = self.active_tab_mut() {
                         let normalized = crate::core::document::normalize_newlines(&text);
-                        tab.doc.insert_at_cursor(&normalized, EditKind::Other);
+                        tab.doc.insert_text_smart(&normalized, EditKind::Other);
                         tab.doc.break_coalescing();
                         tab.reveal();
                     }
@@ -1634,6 +1638,15 @@ impl EditorApp {
                     tab.doc.select_all();
                     tab.doc.break_coalescing();
                     tab.reveal();
+                }
+            }
+            cmd @ (Cmd::AddCaretAbove | Cmd::AddCaretBelow) => {
+                let down = matches!(cmd, Cmd::AddCaretBelow);
+                if let Some(tab) = self.active_tab_mut() {
+                    if tab.doc.add_caret_vertical(down) {
+                        tab.doc.break_coalescing();
+                        tab.reveal();
+                    }
                 }
             }
             Cmd::Find => self.open_find(false),
@@ -2541,15 +2554,6 @@ fn word_bounds_doc(doc: &Document, pos: usize) -> (usize, usize) {
     ((ls + a).min(le), (ls + b).min(le))
 }
 
-fn vertical_move_doc(doc: &mut Document, delta: isize, extend: bool) {
-    let (line, col) = doc.line_col(doc.cursor);
-    let goal = doc.goal_col.unwrap_or(col);
-    let target = (line as isize + delta).clamp(0, doc.len_lines() as isize - 1) as usize;
-    let pos = doc.clamp_to_line(target, goal);
-    doc.move_cursor_to(pos, extend);
-    doc.goal_col = Some(goal);
-}
-
 impl EditorApp {
     /// Apply one high-level action (called on the engine thread).
     pub fn apply(&mut self, action: Action, ctx: &egui::Context) {
@@ -2765,14 +2769,11 @@ impl EditorApp {
                 let pos = pos.min(len);
                 if add_caret {
                     tab.doc.block = None;
-                    if pos != tab.doc.cursor && !tab.doc.extra_carets.contains(&pos) {
-                        tab.doc.extra_carets.push(pos);
-                        tab.doc.extra_carets.sort_unstable();
-                    }
+                    tab.doc.toggle_extra_caret(pos);
                     self.drag_anchor = None;
                 } else if block {
                     tab.doc.anchor = None;
-                    tab.doc.extra_carets.clear();
+                    tab.doc.clear_extras();
                     tab.doc.block = Some(crate::core::document::BlockSel {
                         anchor: (line, col),
                         cursor: (line, col),
@@ -2780,7 +2781,7 @@ impl EditorApp {
                     self.drag_anchor = None;
                 } else {
                     tab.doc.block = None;
-                    tab.doc.extra_carets.clear();
+                    tab.doc.clear_extra_carets();
                     match count {
                         1 => {
                             tab.doc.move_cursor_to(pos, extend);
@@ -2827,53 +2828,30 @@ impl EditorApp {
                 tab.reveal();
             }
             EditorOp::MoveWord { dir, extend } => {
-                tab.doc.clear_extras();
-                let p = if dir < 0 {
-                    crate::core::document::word_left(&tab.doc.rope, tab.doc.cursor)
-                } else {
-                    crate::core::document::word_right(&tab.doc.rope, tab.doc.cursor)
-                };
-                tab.doc.move_cursor_to(p, extend);
+                tab.doc.move_carets_word(dir, extend);
                 tab.doc.break_coalescing();
                 tab.reveal();
             }
             EditorOp::MoveVertical { delta, extend } => {
-                tab.doc.clear_extras();
-                vertical_move_doc(&mut tab.doc, delta as isize, extend);
+                tab.doc.move_carets_vertical(delta, extend);
                 tab.doc.break_coalescing();
                 tab.reveal();
             }
             EditorOp::Home { ctrl, extend } => {
-                tab.doc.clear_extras();
-                let target = if ctrl {
-                    0
-                } else {
-                    let (line, _) = tab.doc.line_col(tab.doc.cursor);
-                    let ls = tab.doc.line_start(line);
-                    let text = tab.doc.line_text(line);
-                    let indent = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
-                    let first_non_ws = (ls + indent).min(tab.doc.line_end(line));
-                    if indent > 0 && tab.doc.cursor == first_non_ws {
-                        ls
-                    } else {
-                        first_non_ws
-                    }
-                };
-                tab.doc.move_cursor_to(target, extend);
+                tab.doc.move_carets_home(ctrl, extend);
                 tab.doc.break_coalescing();
                 tab.reveal();
             }
             EditorOp::End { ctrl, extend } => {
-                tab.doc.clear_extras();
-                let target = if ctrl {
-                    tab.doc.len_chars()
-                } else {
-                    let (line, _) = tab.doc.line_col(tab.doc.cursor);
-                    tab.doc.line_end(line)
-                };
-                tab.doc.move_cursor_to(target, extend);
+                tab.doc.move_carets_end(ctrl, extend);
                 tab.doc.break_coalescing();
                 tab.reveal();
+            }
+            EditorOp::AddCaretVertical { down } => {
+                if tab.doc.add_caret_vertical(down) {
+                    tab.doc.break_coalescing();
+                    tab.reveal();
+                }
             }
             EditorOp::InsertText(text) => {
                 if !text.is_empty() {

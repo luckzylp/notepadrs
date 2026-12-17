@@ -352,6 +352,91 @@ fn multi_caret_typing_and_backspace() {
     assert_eq!(h.state().active_tab().unwrap().doc.extra_carets.len(), 1);
 }
 
+#[test]
+fn multi_caret_selection_move_and_commands() {
+    let mut h = app_with("carets.txt", "one\ntwo\nthree\n");
+    log_editor_rect(&mut h);
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
+        tab.doc.cursor = tab.doc.line_start(0) + 1;
+        tab.doc.extra_carets.clear();
+    });
+    // Ctrl+Alt+Down adds carets below the outermost caret, keeping the column.
+    h.press_key(Key::ArrowDown, Modifiers::COMMAND | Modifiers::ALT, None);
+    h.press_key(Key::ArrowDown, Modifiers::COMMAND | Modifiers::ALT, None);
+    h.frames(1);
+    {
+        let st = h.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert_eq!(doc.caret_count(), 3);
+        assert_eq!(doc.cursor, 1);
+        assert_eq!(doc.extra_carets, vec![5, 9]);
+    }
+    // Shift+Right extends a selection at every caret; typing replaces all of them.
+    ops(
+        &h,
+        vec![EditorOp::MoveChar {
+            dir: 1,
+            extend: true,
+        }],
+    );
+    h.frames(1);
+    assert_eq!(
+        h.state().active_tab().unwrap().doc.clipboard_text(),
+        "n\nw\nh"
+    );
+    ops(&h, vec![EditorOp::InsertText("X".into())]);
+    h.frames(1);
+    assert_eq!(text_of(&h), "oXe\ntXo\ntXree\n");
+    // All carets moved down/left together after typing.
+    ops(
+        &h,
+        vec![
+            EditorOp::Home {
+                ctrl: false,
+                extend: false,
+            },
+            EditorOp::MoveChar {
+                dir: 1,
+                extend: false,
+            },
+        ],
+    );
+    h.frames(1);
+    {
+        let st = h.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert_eq!(doc.cursor, 1);
+        assert_eq!(doc.extra_carets, vec![5, 9]);
+    }
+    // Escape clears every extra caret, and Ctrl+Click toggles one off.
+    let (rect, text_x0, line_h, char_w) = editor_metrics(&h);
+    h.click_with(
+        text_x0 + 1.2 * char_w,
+        rect.top() + 1.5 * line_h,
+        Modifiers::COMMAND,
+    );
+    h.frames(1);
+    assert_eq!(h.state().active_tab().unwrap().doc.caret_count(), 2);
+    h.click_with(
+        text_x0 + 1.2 * char_w,
+        rect.top() + 1.5 * line_h,
+        Modifiers::COMMAND,
+    );
+    h.frames(1);
+    assert_eq!(h.state().active_tab().unwrap().doc.caret_count(), 3);
+    assert!(h
+        .state()
+        .active_tab()
+        .unwrap()
+        .doc
+        .extra_carets
+        .contains(&5));
+    ops(&h, vec![EditorOp::Escape]);
+    h.frames(1);
+    assert!(h.state().active_tab().unwrap().doc.extra_carets.is_empty());
+}
+
 fn log_editor_rect(h: &mut Headless) {
     h.frames(1);
 }

@@ -340,6 +340,9 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+D", "Duplicate line"),
     ("Ctrl+Shift+K", "Delete line"),
     ("Alt+↑ / Alt+↓", "Move line or selection up / down"),
+    ("Ctrl+Click", "Add / remove a caret (multi-caret editing)"),
+    ("Ctrl+Alt+↑ / Ctrl+Alt+↓", "Add caret above / below"),
+    ("Alt+Drag", "Rectangular (column) selection"),
     ("Ctrl+/", "Toggle line comment"),
     ("Tab / Shift+Tab", "Indent / outdent selection"),
     ("Ctrl+Shift+P", "Command palette"),
@@ -569,10 +572,14 @@ impl UiFrame<'_> {
             if consume(c, Key::Slash) {
                 cmds.push(Cmd::ToggleComment);
             }
-            if consume(alt, Key::ArrowUp) {
+            let cmd_alt = Modifiers::COMMAND | Modifiers::ALT;
+            if consume(cmd_alt, Key::ArrowUp) {
+                cmds.push(Cmd::AddCaretAbove);
+            } else if consume(cmd_alt, Key::ArrowDown) {
+                cmds.push(Cmd::AddCaretBelow);
+            } else if consume(alt, Key::ArrowUp) {
                 cmds.push(Cmd::MoveLineUp);
-            }
-            if consume(alt, Key::ArrowDown) {
+            } else if consume(alt, Key::ArrowDown) {
                 cmds.push(Cmd::MoveLineDown);
             }
             // Bookmarks: Ctrl+F2 toggles, F2 / Shift+F2 jump (specific modifiers first).
