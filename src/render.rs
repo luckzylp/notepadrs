@@ -202,13 +202,22 @@ impl Runner {
             egui_winit::update_viewport_info(vp, &ctx, window, false);
         }
         // UI phase: lock the engine state read-only while painting, collect actions.
-        let (mut full_output, actions) = {
+        let (mut full_output, actions, window_menu_at) = {
             let state = self.engine.state();
             let local = &mut self.local;
             let full = ctx.run_ui(raw_input, |ui| crate::ui::ui(ui, &state, local));
             let actions = local.pending.take();
-            (full, actions)
+            let menu_at = local.pending_window_menu.take();
+            (full, actions, menu_at)
         };
+
+        // Native window menu (GNOME Wayland: right-click on the title bar).
+        #[cfg(target_os = "linux")]
+        if let Some((x, y)) = window_menu_at {
+            window.show_window_menu(winit::dpi::LogicalPosition::new(x as f64, y as f64));
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = window_menu_at;
 
         driver.handle_platform_output(window, full_output.platform_output.clone());
         // Apply window-level requests from the UI (drag, resize, minimize, maximize, …).

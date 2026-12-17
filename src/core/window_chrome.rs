@@ -34,11 +34,11 @@ impl WindowButton {
 /// Visual style of the window control buttons.
 ///
 /// * `Standard` — rectangular title-bar buttons with a line glyph (Windows / KDE / XFCE).
-/// * `TrafficLights` — GNOME/Adwaita-style round symbolic controls used automatically on
-///   GNOME sessions. On Linux Wayland GNOME they follow the behaviour of Chrome's
-///   client-side decorations: flat monochrome minimise/maximise/close glyphs at rest,
-///   a circular neutral background on hover/press and a red circle with a white cross
-///   when the close button is hovered or pressed.
+/// * `TrafficLights` — macOS/Chrome-style coloured circles used automatically on GNOME
+///   sessions (red close, yellow minimize, green maximize/restore). Matching Chrome on
+///   Linux Wayland GNOME under a GTK theme that draws coloured titlebar buttons, the
+///   circles have no glyph at rest, reveal their glyph on hover/press, brighten on
+///   hover, darken while pressed and turn neutral when the window is unfocused.
 ///
 /// Placement is still controlled by [`ButtonLayout`] (so GNOME's left/right button
 /// setting keeps working); `NOTEPADRS_BUTTON_STYLE=traffic|standard` overrides detection.

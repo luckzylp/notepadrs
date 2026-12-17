@@ -809,6 +809,32 @@ fn gnome_traffic_light_window_buttons_are_compact_and_clickable() {
 }
 
 #[test]
+fn right_click_title_bar_requests_native_window_menu() {
+    use egui::{Event, PointerButton, Pos2};
+    init_env();
+    let mut h = Headless::new(Palette::midnight(), 1280, 820);
+    h.frames(3);
+    let pos = Pos2::new(620.0, 19.0);
+    h.frame(vec![Event::PointerMoved(pos)]);
+    h.frame(vec![Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frame(vec![Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    assert!(
+        h.local.pending_window_menu.is_some(),
+        "right-clicking the title bar must request the native window menu"
+    );
+}
+
+#[test]
 fn title_bar_drag_and_maximize_emit_viewport_commands() {
     use egui::ViewportCommand as V;
     use egui::{Event, PointerButton, Pos2};

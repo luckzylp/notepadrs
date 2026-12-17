@@ -100,12 +100,13 @@ Engine worker thread — src/engine.rs + src/app.rs
   macOS left `close,minimize,maximize`. `NOTEPADRS_BUTTON_LAYOUT` or Settings → Window
   ("Title bar buttons") override detection. On GNOME sessions (`XDG_CURRENT_DESKTOP` /
   `XDG_SESSION_DESKTOP` / `DESKTOP_SESSION` contain gnome/ubuntu/unity/pantheon/budgie/
-  pop) the window controls follow **Chrome on Linux Wayland GNOME** (Adwaita-style):
-  flat monochrome minimise/maximise/restore/close glyphs at rest, a circular neutral
-  background on hover/press, and a red circle with a white cross when close is hovered
-  or pressed; buttons mute when the window is unfocused and their placement still
-  follows the GNOME layout. `NOTEPADRS_BUTTON_STYLE=traffic|standard` forces either
-  style.
+  pop) the window controls are drawn as **traffic-light circles matching Chrome on
+  Linux Wayland GNOME**: red close, yellow minimize, green maximize/restore (no glyph at
+  rest, glyph revealed on hover/press, brighter on hover, darker when pressed, neutral
+  grey when the window is unfocused), with placement still following the GNOME layout.
+  Right-clicking the empty title bar opens the desktop's native window menu (GNOME
+  `xdg_toplevel.show_window_menu`). `NOTEPADRS_BUTTON_STYLE=traffic|standard` forces
+  either style.
 - **Rounded corners** (`Settings::rounded_corners`): Windows 11 uses DWM
   (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`, border colour cleared). Linux
   (Wayland/X11) and macOS use a transparent composited window when available: the wgpu
@@ -114,7 +115,10 @@ Engine worker thread — src/engine.rs + src/app.rs
   a **12 px** radius like Chrome/GNOME (`10 px` elsewhere).
 - **GNOME Shell launcher icon**: on Linux the window sets its `app_id` / `WM_CLASS` to
   `notepadrs`, matching `notepadrs.desktop` and `StartupWMClass`, so GNOME Shell/Dock
-  shows the application icon instead of the generic fallback gear.
+  shows the application icon instead of the generic fallback gear. The desktop entry no
+  longer advertises `StartupNotify=true` (winit does not complete the startup-notification
+  handshake), so GNOME Shell resolves the running app immediately instead of waiting for
+  its startup timeout before showing the dash icon.
 - **No console window**: Windows release binaries use the GUI subsystem
   (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`).
 
