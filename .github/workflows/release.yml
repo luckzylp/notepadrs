@@ -164,6 +164,7 @@ jobs:
             -e VERSION="$VERSION" \
             -e OUT_DIR=/out \
             -e CARGO_TARGET_DIR=/target \
+            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             ubuntu:20.04 \
             bash scripts/deb-container-build.sh
 

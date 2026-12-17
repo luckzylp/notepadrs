@@ -128,7 +128,7 @@ jobs:
   deb:
     name: Linux packages (Ubuntu 20.04 container)
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
@@ -148,6 +148,7 @@ jobs:
             -e VERSION="$VERSION" \
             -e OUT_DIR=/out \
             -e CARGO_TARGET_DIR=/target \
+            -e CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
             ubuntu:20.04 \
             bash scripts/deb-container-build.sh
 

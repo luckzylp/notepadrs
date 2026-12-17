@@ -13,6 +13,8 @@ set -euo pipefail
 : "${VERSION:?VERSION must be set}"
 OUT_DIR="${OUT_DIR:-/out}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/target}"
+# Faster release builds inside the container (overridable).
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNITS:-16}"
 export DEBIAN_FRONTEND=noninteractive
 
 # Ubuntu 20.04 reached standard EOL in 2025; its packages may live on
