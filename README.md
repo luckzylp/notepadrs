@@ -115,10 +115,12 @@ Engine worker thread — src/engine.rs + src/app.rs
   a **12 px** radius like Chrome/GNOME (`10 px` elsewhere).
 - **GNOME Shell launcher icon**: on Linux the window sets its `app_id` / `WM_CLASS` to
   `notepadrs`, matching `notepadrs.desktop` and `StartupWMClass`, so GNOME Shell/Dock
-  shows the application icon instead of the generic fallback gear. The desktop entry no
-  longer advertises `StartupNotify=true` (winit does not complete the startup-notification
-  handshake), so GNOME Shell resolves the running app immediately instead of waiting for
-  its startup timeout before showing the dash icon.
+  shows the application icon instead of the generic fallback gear. The desktop entry
+  advertises `StartupNotify=true` and the window consumes the `XDG_ACTIVATION_TOKEN` /
+  `DESKTOP_STARTUP_ID` from the environment and passes it to winit's
+  `with_activation_token`, completing the startup-notification handshake so GNOME Shell
+  shows the Dash icon as soon as the app launches instead of waiting for the first mapped
+  frame or the startup timeout.
 - **No console window**: Windows release binaries use the GUI subsystem
   (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`).
 

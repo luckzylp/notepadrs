@@ -3969,7 +3969,13 @@ fn paint_window_button(
         },
     ));
     let resp = ui.interact(rect, id, Sense::click());
-    let hovered = resp.hovered();
+    // Follow the real pointer position even while another widget (or a stale native
+    // window-drag grab) has egui's pointer button state stuck down, and even when the
+    // window is inactive: Chrome's traffic lights still reveal their glyph on hover.
+    let hovered = resp.hovered()
+        || ui
+            .ctx()
+            .input(|i| i.pointer.hover_pos().is_some_and(|p| rect.contains(p)));
     let pressed = resp.is_pointer_button_down_on();
     let paint = ui.painter_at(rect);
     let c = rect.center();

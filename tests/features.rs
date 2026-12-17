@@ -809,6 +809,65 @@ fn gnome_traffic_light_window_buttons_are_compact_and_clickable() {
 }
 
 #[test]
+fn traffic_lights_hover_in_inactive_window_and_after_lost_button_release() {
+    use egui::{PointerButton, Pos2};
+    use notepadrs::core::window_chrome::WindowButton;
+    use notepadrs::core::window_chrome::WindowButtonStyle;
+    init_env();
+    let mut h = Headless::new(Palette::midnight(), 1280, 820);
+    h.local.button_style = WindowButtonStyle::TrafficLights;
+    h.local.chrome = ButtonLayout::parse(":minimize,maximize,close");
+    let key = h.state().settings.button_layout.clone();
+    h.local.chrome_key = key;
+    // The window is not focused, and egui's viewport reports it as inactive.
+    h.viewport_focused = false;
+    h.frames(3);
+    let slot = WindowButtonStyle::TrafficLights.slot_width();
+    let pos = h
+        .local
+        .chrome
+        .right
+        .iter()
+        .position(|b| *b == WindowButton::Maximize)
+        .expect("maximize button");
+    let n = h.local.chrome.right.len() as f32;
+    let x = 1280.0 - 6.0 - n * slot + slot * (pos as f32 + 0.5);
+    let y = 19.0f32;
+    let pixel = |h: &Headless, x: f32, y: f32| -> [u8; 4] {
+        let idx = ((y.round() as u32 * h.width + x.round() as u32) * 4) as usize;
+        let p = &h.framebuffer()[idx..idx + 4];
+        [p[0], p[1], p[2], p[3]]
+    };
+    let rest = pixel(&h, x, y);
+
+    // Hovering an unfocused window must still reveal the traffic-light glyph.
+    h.frame(vec![egui::Event::PointerMoved(Pos2::new(x, y))]);
+    h.frames(1);
+    let hovered = pixel(&h, x, y);
+    assert_ne!(
+        rest, hovered,
+        "inactive traffic lights must react to pointer hover"
+    );
+
+    // A window-drag grab can swallow the primary release. Even if egui still thinks
+    // the button is held, hovering the traffic lights must keep working.
+    h.frame(vec![egui::Event::PointerMoved(Pos2::new(620.0, y))]);
+    h.frame(vec![egui::Event::PointerButton {
+        pos: Pos2::new(620.0, y),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frame(vec![egui::Event::PointerMoved(Pos2::new(x, y))]);
+    h.frames(1);
+    let stuck_hover = pixel(&h, x, y);
+    assert_ne!(
+        rest, stuck_hover,
+        "traffic lights must not freeze after a native window drag"
+    );
+}
+
+#[test]
 fn right_click_title_bar_requests_native_window_menu() {
     use egui::{Event, PointerButton, Pos2};
     init_env();
@@ -922,8 +981,10 @@ fn title_bar_drag_and_maximize_emit_viewport_commands() {
 
     // Clicking the maximise button does the same. Its side follows the platform
     // button layout (right side on Windows/Linux, left side on macOS).
-    use notepadrs::core::window_chrome::WindowButton;
+    use notepadrs::core::window_chrome::{WindowButton, WindowButtonStyle};
     let mut h3 = Headless::new(Palette::midnight(), 1280, 820);
+    // Measure standard rectangular buttons regardless of the host desktop.
+    h3.local.button_style = WindowButtonStyle::Standard;
     h3.frames(3);
     let slot_w = 46.0f32;
     let clicked_x = if let Some(pos) = h3

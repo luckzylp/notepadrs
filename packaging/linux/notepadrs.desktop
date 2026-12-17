@@ -10,4 +10,5 @@ Terminal=false
 Categories=Utility;TextEditor;Development;
 Keywords=text;editor;notepad;code;rust;
 MimeType=text/plain;text/x-rust;text/x-python;application/json;text/markdown;
+StartupNotify=true
 StartupWMClass=notepadrs

@@ -36,6 +36,8 @@ pub struct Headless {
     pub viewport_log: Vec<egui::ViewportCommand>,
     /// Simulated OS window maximized state reported through egui's viewport info (for tests).
     pub viewport_maximized: Option<bool>,
+    /// Simulated OS window focus reported through egui's viewport info (for tests).
+    pub viewport_focused: bool,
     /// Per-phase timings of the last frame in milliseconds (UI layout+paint, tessellation,
     /// software rasterisation + texture upload).
     pub last_ui_ms: f64,
@@ -104,6 +106,7 @@ impl Headless {
             last_viewport_commands: Vec::new(),
             viewport_log: Vec::new(),
             viewport_maximized: None,
+            viewport_focused: true,
             last_ui_ms: 0.0,
             last_tess_ms: 0.0,
             last_paint_ms: 0.0,
@@ -188,15 +191,15 @@ impl Headless {
             )),
             time: Some(self.time),
             events,
-            focused: true,
+            focused: self.viewport_focused,
             hovered_files: self.hovered_overlay.clone(),
             dropped_files: std::mem::take(&mut self.pending_dropped),
             ..Default::default()
         };
-        if let Some(max) = self.viewport_maximized {
+        if self.viewport_maximized.is_some() || !self.viewport_focused {
             let vp = egui::ViewportInfo {
-                maximized: Some(max),
-                focused: Some(true),
+                maximized: self.viewport_maximized,
+                focused: Some(self.viewport_focused),
                 ..Default::default()
             };
             raw.viewports.insert(ViewportId::ROOT, vp);

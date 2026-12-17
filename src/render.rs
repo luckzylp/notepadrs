@@ -61,6 +61,61 @@ struct Runner {
     last_title: String,
     occluded: bool,
     last_window_logical: Option<(f32, f32)>,
+    /// Pointer button state reconciliation for egui. Wayland grabs used by
+    /// `xdg_toplevel.move` / resize can swallow the button release, leaving egui
+    /// convinced that a button is still held (which suppresses all hover feedback).
+    pointer: PointerReconcile,
+    last_pointer_pos: Option<egui::Pos2>,
+}
+
+/// Tracks winit mouse buttons and synthesizes the releases that the compositor does not
+/// deliver after an interactive window move/resize or when focus is lost mid-press.
+#[derive(Default)]
+struct PointerReconcile {
+    down: [bool; 3],
+    release: [bool; 3],
+}
+
+impl PointerReconcile {
+    fn index(button: winit::event::MouseButton) -> Option<usize> {
+        use winit::event::MouseButton;
+        match button {
+            MouseButton::Left => Some(0),
+            MouseButton::Right => Some(1),
+            MouseButton::Middle => Some(2),
+            _ => None,
+        }
+    }
+
+    fn on_mouse_input(&mut self, button: winit::event::MouseButton, pressed: bool) {
+        if let Some(i) = Self::index(button) {
+            self.down[i] = pressed;
+            if !pressed {
+                // The real release arrived, so no synthetic one is needed.
+                self.release[i] = false;
+            }
+        }
+    }
+
+    /// A native grab (window move/resize) took over the pointer; make sure egui
+    /// receives a release even if the compositor never forwards the real one.
+    fn release_after_native_grab(&mut self) {
+        self.down[0] = false;
+        self.release[0] = true;
+    }
+
+    fn on_focus_lost(&mut self) {
+        for i in 0..self.down.len() {
+            if self.down[i] {
+                self.down[i] = false;
+                self.release[i] = true;
+            }
+        }
+    }
+
+    fn take(&mut self) -> [bool; 3] {
+        std::mem::take(&mut self.release)
+    }
 }
 
 impl Runner {
@@ -103,7 +158,20 @@ impl Runner {
         // instead of the generic gear and groups windows with the launcher.
         #[cfg(target_os = "linux")]
         {
+            use winit::platform::startup_notify::{
+                reset_activation_token_env, EventLoopExtStartupNotify,
+                WindowAttributesExtStartupNotify,
+            };
             use winit::platform::wayland::WindowAttributesExtWayland;
+            // Complete the startup-notification / xdg_activation handshake advertised by
+            // `StartupNotify=true` in notepadrs.desktop. Without this GNOME Shell has no
+            // startup sequence to match and only discovers the app once the first frame
+            // is mapped, so the Dash icon appears late. Resetting the environment stops
+            // child processes from inheriting the one-shot token.
+            if let Some(token) = event_loop.read_token_from_env() {
+                attrs = attrs.with_activation_token(token);
+            }
+            reset_activation_token_env();
             attrs = attrs.with_name("notepadrs", "notepadrs");
         }
         let window = Arc::new(
@@ -190,6 +258,47 @@ impl Runner {
             return;
         };
         let mut raw_input = driver.take_egui_input(window);
+        // Recover from pointer state that winit/egui never saw released (Wayland
+        // window move/resize grabs and focus changes). Inject before the new pointer
+        // events so a fresh click in the same frame still wins.
+        let releases = self.pointer.take();
+        if releases.iter().any(|&r| r) {
+            let pos = self
+                .last_pointer_pos
+                .or_else(|| {
+                    raw_input.events.iter().find_map(|e| match e {
+                        egui::Event::PointerMoved(p) => Some(*p),
+                        egui::Event::PointerButton { pos, .. } => Some(*pos),
+                        _ => None,
+                    })
+                })
+                .unwrap_or(egui::Pos2::ZERO);
+            let buttons = [
+                egui::PointerButton::Primary,
+                egui::PointerButton::Secondary,
+                egui::PointerButton::Middle,
+            ];
+            for (i, button) in buttons.into_iter().enumerate() {
+                if releases[i] {
+                    raw_input.events.insert(
+                        0,
+                        egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed: false,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    );
+                }
+            }
+        }
+        for event in &raw_input.events {
+            match event {
+                egui::Event::PointerMoved(p) => self.last_pointer_pos = Some(*p),
+                egui::Event::PointerButton { pos, .. } => self.last_pointer_pos = Some(*pos),
+                _ => {}
+            }
+        }
         let ctx = self.ctx.clone();
         // Keep egui's viewport info (maximized, focused, monitor size, …) in sync with the real
         // window every frame. Without this `ViewportInfo::maximized` stays at its initial `false`,
@@ -222,10 +331,21 @@ impl Runner {
         driver.handle_platform_output(window, full_output.platform_output.clone());
         // Apply window-level requests from the UI (drag, resize, minimize, maximize, …).
         if let Some(vp) = full_output.viewport_output.get(&egui::ViewportId::ROOT) {
+            let native_grab = vp.commands.iter().any(|c| {
+                matches!(
+                    c,
+                    egui::ViewportCommand::StartDrag | egui::ViewportCommand::BeginResize(_)
+                )
+            });
             if apply_viewport_commands(window, &vp.commands) {
                 // Close request from the viewport goes through the normal quit flow
                 // (unsaved documents prompt first).
                 self.engine.send(Action::HandleCloseRequest);
+            }
+            if native_grab {
+                self.pointer.release_after_native_grab();
+                // Run the synthetic release frame even if no further input arrives.
+                window.request_redraw();
             }
         }
         self.engine.send_all(actions);
@@ -327,6 +447,15 @@ impl ApplicationHandler for Runner {
         let Some(window) = self.window.clone() else {
             return;
         };
+        // Track the raw pointer buttons before routing the event to egui-winit.
+        match &event {
+            WindowEvent::MouseInput { state, button, .. } => {
+                self.pointer
+                    .on_mouse_input(*button, *state == winit::event::ElementState::Pressed);
+            }
+            WindowEvent::Focused(false) => self.pointer.on_focus_lost(),
+            _ => {}
+        }
         match event {
             WindowEvent::CloseRequested => {
                 let can_exit = self.engine.state().handle_close_request();
@@ -427,6 +556,8 @@ pub fn run(
         last_title: String::new(),
         occluded: false,
         last_window_logical: Some(config.window_size),
+        pointer: PointerReconcile::default(),
+        last_pointer_pos: None,
     };
     let result = event_loop
         .run_app(&mut runner)
@@ -547,4 +678,27 @@ fn apply_viewport_commands(window: &Window, commands: &[egui::ViewportCommand]) 
         }
     }
     close
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PointerReconcile;
+    use winit::event::MouseButton;
+
+    #[test]
+    fn native_grab_and_focus_loss_schedule_synthetic_releases() {
+        let mut p = PointerReconcile::default();
+        p.release_after_native_grab();
+        assert_eq!(p.take(), [true, false, false]);
+        assert_eq!(p.take(), [false, false, false]);
+
+        p.on_mouse_input(MouseButton::Left, true);
+        p.on_focus_lost();
+        assert_eq!(p.take(), [true, false, false]);
+
+        // A real release clears the pending synthetic one.
+        p.release_after_native_grab();
+        p.on_mouse_input(MouseButton::Left, false);
+        assert_eq!(p.take(), [false, false, false]);
+    }
 }
