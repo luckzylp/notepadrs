@@ -464,6 +464,21 @@ mod tests {
     fn default_layout_has_three_buttons() {
         let l = ButtonLayout::default_for_platform();
         assert_eq!(l.count(), 3);
-        assert!(l.right.contains(&WindowButton::Close));
+        let all: Vec<_> = l.left.iter().chain(l.right.iter()).copied().collect();
+        assert!(all.contains(&WindowButton::Close));
+        assert!(all.contains(&WindowButton::Minimize));
+        assert!(all.contains(&WindowButton::Maximize));
+        // macOS keeps the traffic lights on the left; other platforms follow the
+        // Windows/Linux convention of putting window controls on the right.
+        #[cfg(target_os = "macos")]
+        {
+            assert!(l.right.is_empty());
+            assert_eq!(l.left[0], WindowButton::Close);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert!(l.left.is_empty());
+            assert!(l.right.contains(&WindowButton::Close));
+        }
     }
 }
