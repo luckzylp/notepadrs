@@ -344,6 +344,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+Alt+↑ / Ctrl+Alt+↓", "Add caret above / below"),
     ("Alt+Drag", "Rectangular (column) selection"),
     ("Ctrl+/", "Toggle line comment"),
+    ("Ctrl+J", "Join lines"),
     ("Tab / Shift+Tab", "Indent / outdent selection"),
     ("Ctrl+Shift+P", "Command palette"),
     ("Ctrl+Shift+V", "Toggle Markdown preview"),
@@ -571,6 +572,9 @@ impl UiFrame<'_> {
             }
             if consume(c, Key::Slash) {
                 cmds.push(Cmd::ToggleComment);
+            }
+            if consume(c, Key::J) {
+                cmds.push(Cmd::JoinLines);
             }
             let cmd_alt = Modifiers::COMMAND | Modifiers::ALT;
             if consume(cmd_alt, Key::ArrowUp) {

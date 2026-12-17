@@ -437,6 +437,48 @@ fn multi_caret_selection_move_and_commands() {
     assert!(h.state().active_tab().unwrap().doc.extra_carets.is_empty());
 }
 
+#[test]
+fn multi_caret_line_commands_and_new_line_tools() {
+    let h = app_with("lines.rs", "one\ntwo\nthree\n");
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
+        tab.doc.cursor = tab.doc.line_start(0) + 1;
+        tab.doc.extra_carets = vec![tab.doc.line_start(2) + 1];
+    });
+    run(&h, Cmd::DuplicateLine);
+    assert_eq!(text_of(&h), "one\none\ntwo\nthree\nthree\n");
+    run(&h, Cmd::Undo);
+    assert_eq!(text_of(&h), "one\ntwo\nthree\n");
+
+    run(&h, Cmd::ToggleComment);
+    assert_eq!(text_of(&h), "// one\ntwo\n// three\n");
+    run(&h, Cmd::Undo);
+    assert_eq!(text_of(&h), "one\ntwo\nthree\n");
+
+    run(&h, Cmd::ChangeCase(CaseMode::Upper));
+    assert_eq!(text_of(&h), "ONE\ntwo\nTHREE\n");
+
+    let h = app_with("empty.txt", "a\n\n\nb\n   \nc\n");
+    run(&h, Cmd::RemoveEmptyLines { blank_chars: false });
+    assert_eq!(text_of(&h), "a\nb\n   \nc\n");
+    run(&h, Cmd::Undo);
+    run(&h, Cmd::RemoveEmptyLines { blank_chars: true });
+    assert_eq!(text_of(&h), "a\nb\nc\n");
+
+    let h = app_with("dups.txt", "a\nb\na\nc\nb\n");
+    run(&h, Cmd::RemoveDuplicateLines);
+    assert_eq!(text_of(&h), "a\nb\nc\n");
+
+    let mut h = app_with("join.txt", "foo\n    bar\nbaz\n");
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
+        tab.doc.cursor = 0;
+    });
+    h.press_key(Key::J, Modifiers::COMMAND, None);
+    h.frames(1);
+    assert_eq!(text_of(&h), "foo bar\nbaz\n");
+}
+
 fn log_editor_rect(h: &mut Headless) {
     h.frames(1);
 }

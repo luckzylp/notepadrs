@@ -545,6 +545,11 @@ struct EditRecord {
     inserted: String,
     cursor_before: (usize, Option<usize>),
     cursor_after: (usize, Option<usize>),
+    /// Extra caret states (position, anchor) before the edit.
+    extras_before: Vec<(usize, Option<usize>)>,
+    /// Extra caret states after the edit, filled in when the batch edit stores
+    /// its remapped carets.
+    extras_after: Option<Vec<(usize, Option<usize>)>>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -978,6 +983,8 @@ impl Document {
                 inserted: text.to_string(),
                 cursor_before: (self.cursor, self.anchor),
                 cursor_after: (new_cursor, None),
+                extras_before: self.extra_states(),
+                extras_after: None,
             });
             if self.undo_stack.len() > 4000 {
                 self.undo_stack.remove(0);
@@ -1039,6 +1046,27 @@ impl Document {
         self.apply_edit(s, e, text, kind)
     }
 
+    /// Extra caret states `(position, anchor)` in sorted caret order.
+    fn extra_states(&self) -> Vec<(usize, Option<usize>)> {
+        self.extra_carets
+            .iter()
+            .enumerate()
+            .map(|(i, &pos)| (pos, self.extra_anchors.get(i).copied().flatten()))
+            .collect()
+    }
+
+    /// Restore extra carets (and their selections) to `extras`, keeping the
+    /// primary cursor as-is, with clamping and duplicate filtering.
+    fn restore_extra_states(&mut self, extras: &[(usize, Option<usize>)]) {
+        let len = self.len_chars();
+        let mut states = Vec::with_capacity(1 + extras.len());
+        states.push((self.cursor.min(len), self.anchor, self.goal_col));
+        for &(pos, anchor) in extras {
+            states.push((pos.min(len), anchor.map(|a| a.min(len)), None));
+        }
+        self.store_caret_states_full(&states);
+    }
+
     pub fn undo(&mut self) -> bool {
         let Some(mut rec) = self.undo_stack.pop() else {
             return false;
@@ -1057,6 +1085,8 @@ impl Document {
         self.cursor = rec.cursor_before.0.min(self.len_chars());
         self.anchor = rec.cursor_before.1.map(|a| a.min(self.len_chars()));
         self.goal_col = None;
+        let extras_before = rec.extras_before.clone();
+        self.restore_extra_states(&extras_before);
         self.version = self.version.wrapping_add(1);
         self.last_kind = None;
         self.dirty = true;
@@ -1089,6 +1119,8 @@ impl Document {
         self.cursor = rec.cursor_after.0.min(self.len_chars());
         self.anchor = rec.cursor_after.1.map(|a| a.min(self.len_chars()));
         self.goal_col = None;
+        let extras_after = rec.extras_after.clone().unwrap_or_default();
+        self.restore_extra_states(&extras_after);
         self.version = self.version.wrapping_add(1);
         self.last_kind = None;
         self.dirty = true;
@@ -1181,124 +1213,206 @@ impl Document {
         (l0, l1.min(self.len_lines() - 1))
     }
 
-    /// Indent or outdent the selected lines. Returns true when something changed.
+    /// Sorted unique line indices touched by the primary caret/selection, every
+    /// extra caret/selection, and an active block selection.
+    pub fn affected_lines(&self) -> Vec<usize> {
+        let len = self.len_chars();
+        let last_line = self.len_lines().saturating_sub(1);
+        let mut lines: Vec<usize> = Vec::new();
+        for (pos, anchor) in self.caret_states() {
+            let pos = pos.min(len);
+            let (s, e) = match anchor {
+                Some(a) if a.min(len) != pos => {
+                    let a = a.min(len);
+                    (a.min(pos), a.max(pos))
+                }
+                _ => (pos, pos),
+            };
+            let (l0, _) = self.line_col(s);
+            let (mut l1, c1) = self.line_col(e);
+            if c1 == 0 && e > s && l1 > l0 {
+                l1 -= 1;
+            }
+            for line in l0..=l1.min(last_line) {
+                lines.push(line);
+            }
+        }
+        if let Some(b) = self.active_block() {
+            let (l0, _, l1, _) = b.normalized();
+            for line in l0..=l1.min(last_line) {
+                lines.push(line);
+            }
+        }
+        lines.sort_unstable();
+        lines.dedup();
+        lines
+    }
+
+    /// Contiguous inclusive line ranges covered by [`Self::affected_lines`].
+    pub fn affected_line_ranges(&self) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        for line in self.affected_lines() {
+            if let Some(last) = out.last_mut() {
+                if line <= last.1 + 1 {
+                    last.1 = last.1.max(line);
+                    continue;
+                }
+            }
+            out.push((line, line));
+        }
+        out
+    }
+
+    /// Rewrite each line in `ranges` with `rewrite` while preserving the number of
+    /// lines, remapping carets and selections through the per-line column deltas.
+    /// `rewrite(line, text)` returns `(new_text, column_delta)`.
+    fn rewrite_line_ranges<F>(&mut self, ranges: &[(usize, usize)], mut rewrite: F) -> bool
+    where
+        F: FnMut(usize, &str) -> (String, isize),
+    {
+        if ranges.is_empty() {
+            return false;
+        }
+        let old_states = self.caret_states();
+        let old_info: Vec<((usize, usize), Option<(usize, usize)>)> = old_states
+            .iter()
+            .map(|&(pos, anchor)| {
+                let pc = self.line_col(pos.min(self.len_chars()));
+                let ac = anchor.map(|a| self.line_col(a.min(self.len_chars())));
+                (pc, ac)
+            })
+            .collect();
+        let mut deltas: Vec<isize> = vec![0; self.len_lines()];
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for &(a, b) in ranges {
+            let mut new_block = String::new();
+            for line in a..=b {
+                let text = self.line_text(line);
+                let ends_nl = self.line_end_with_newline(line) > self.line_end(line);
+                let (new_line, delta) = rewrite(line, &text);
+                let delta = if new_line == text { 0 } else { delta };
+                if line < deltas.len() {
+                    deltas[line] = delta;
+                }
+                new_block.push_str(&new_line);
+                if ends_nl {
+                    new_block.push('\n');
+                }
+            }
+            let start = self.line_start(a);
+            let end = self.line_end_with_newline(b);
+            let old_text = self.rope.slice(start..end).to_string();
+            if old_text != new_block {
+                edits.push((start, end, new_block));
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        self.apply_multi_edits(&edits);
+        let new_len = self.len_chars();
+        let out: Vec<(usize, Option<usize>)> = old_info
+            .iter()
+            .map(|&(pc, ac)| {
+                let map = |(line, col): (usize, usize)| -> usize {
+                    let delta = deltas.get(line).copied().unwrap_or(0);
+                    let col = ((col as isize) + delta).max(0) as usize;
+                    self.clamp_to_line(line, col).min(new_len)
+                };
+                (map(pc), ac.map(map))
+            })
+            .collect();
+        self.store_caret_states(&out);
+        true
+    }
+
+    /// Apply char-range `edits` and remap carets (and optionally anchors) through
+    /// them. Returns false when `edits` is empty.
+    fn apply_edits_and_remap(
+        &mut self,
+        edits: &[(usize, usize, String)],
+        old_states: &[(usize, Option<usize>)],
+        clear_anchors: bool,
+    ) -> bool {
+        if edits.is_empty() {
+            return false;
+        }
+        self.apply_multi_edits(edits);
+        let out: Vec<(usize, Option<usize>)> = old_states
+            .iter()
+            .map(|&(pos, anchor)| {
+                let p = map_pos_after_edits(pos, edits);
+                let a = if clear_anchors {
+                    None
+                } else {
+                    anchor.map(|a| map_pos_after_edits(a, edits))
+                };
+                (p, a)
+            })
+            .collect();
+        self.store_caret_states(&out);
+        true
+    }
+
+    /// Indent or outdent the lines touched by the carets / selections. Returns true
+    /// when something changed.
     pub fn indent_lines(&mut self, outdent: bool, tab_width: usize, use_tabs: bool) -> bool {
-        let (l0, l1) = self.selected_line_range();
+        let ranges = self.affected_line_ranges();
+        if ranges.is_empty() {
+            return false;
+        }
         let indent_unit: String = if use_tabs {
             "\t".to_string()
         } else {
             " ".repeat(tab_width.max(1))
         };
-        let mut new_block = String::new();
-        let mut deltas = Vec::with_capacity(l1 - l0 + 1);
-        for line in l0..=l1 {
-            let text = self.line_text(line);
-            let ends_nl = self.line_end_with_newline(line) > self.line_end(line);
-            let mut line_delta: isize = 0;
+        self.rewrite_line_ranges(&ranges, |_line, text| {
             if outdent {
                 let remove_count = if text.starts_with('\t') {
                     1
                 } else {
-                    let spaces = text.chars().take_while(|c| *c == ' ').count();
-                    spaces.min(tab_width.max(1))
+                    text.chars()
+                        .take_while(|c| *c == ' ')
+                        .count()
+                        .min(tab_width.max(1))
                 };
                 if remove_count > 0 {
-                    new_block.extend(text.chars().skip(remove_count));
-                    line_delta = -(remove_count as isize);
+                    let new_text: String = text.chars().skip(remove_count).collect();
+                    (new_text, -(remove_count as isize))
                 } else {
-                    new_block.push_str(&text);
+                    (text.to_string(), 0)
                 }
             } else {
-                new_block.push_str(&indent_unit);
-                new_block.push_str(&text);
-                line_delta = indent_unit.chars().count() as isize;
+                (
+                    format!("{indent_unit}{text}"),
+                    indent_unit.chars().count() as isize,
+                )
             }
-            if ends_nl {
-                new_block.push('\n');
-            }
-            deltas.push(line_delta);
-        }
-        let block_start = self.line_start(l0);
-        let block_end = self.line_end_with_newline(l1);
-        let old_block = self.rope.slice(block_start..block_end).to_string();
-        if old_block == new_block {
-            return true;
-        }
-        let cursor_info = self.line_col(self.cursor);
-        let anchor_info = self.anchor.map(|a| self.line_col(a));
-        let old_cursor = self.cursor;
-        let old_anchor = self.anchor;
-        self.apply_edit(block_start, block_end, &new_block, EditKind::Other);
-        let total_delta: isize = deltas.iter().sum();
-        let map = |pos: usize, info: (usize, usize)| -> usize {
-            self.remap_in_block(
-                pos,
-                info,
-                l0,
-                l1,
-                &deltas,
-                block_start,
-                block_end,
-                total_delta,
-            )
-        };
-        let new_cursor = map(old_cursor, cursor_info);
-        let new_anchor = old_anchor.map(|a| map(a, anchor_info.unwrap_or((0, 0))));
-        self.cursor = new_cursor.min(self.len_chars());
-        self.anchor = new_anchor.map(|a| a.min(self.len_chars()));
-        self.goal_col = None;
+        });
         true
     }
 
-    /// Remap a position after an edit that only changed prefixes of lines `l0..=l1`.
-    #[allow(clippy::too_many_arguments)]
-    fn remap_in_block(
-        &self,
-        pos: usize,
-        info: (usize, usize),
-        l0: usize,
-        l1: usize,
-        deltas: &[isize],
-        block_start: usize,
-        block_end: usize,
-        total_delta: isize,
-    ) -> usize {
-        if pos < block_start {
-            return pos;
-        }
-        if pos >= block_end {
-            return ((pos as isize) + total_delta).max(0) as usize;
-        }
-        let line = info.0.clamp(l0, l1);
-        let col = info.1 as isize + deltas[line - l0];
-        let col = col.max(0) as usize;
-        let line_len = self.line_chars(line);
-        self.line_start(line) + col.min(line_len)
-    }
-
-    /// Toggle line comments for the selected lines.
+    /// Toggle line comments for the lines touched by the carets / selections.
     pub fn toggle_comment(&mut self, prefix: &str) -> bool {
         let prefix = prefix.trim_end();
         if prefix.is_empty() {
             return false;
         }
-        let (l0, l1) = self.selected_line_range();
-        let texts: Vec<String> = (l0..=l1).map(|l| self.line_text(l)).collect();
+        let ranges = self.affected_line_ranges();
+        if ranges.is_empty() {
+            return false;
+        }
+        let lines = self.affected_lines();
+        let texts: Vec<String> = lines.iter().map(|&l| self.line_text(l)).collect();
         let non_empty: Vec<&String> = texts.iter().filter(|t| !t.trim().is_empty()).collect();
         let all_commented =
             !non_empty.is_empty() && non_empty.iter().all(|t| t.trim_start().starts_with(prefix));
-
-        let mut new_block = String::new();
-        let mut deltas = Vec::with_capacity(l1 - l0 + 1);
         let min_indent = non_empty
             .iter()
             .map(|t| t.chars().take_while(|c| *c == ' ' || *c == '\t').count())
             .min()
             .unwrap_or(0);
-
-        for (i, line) in (l0..=l1).enumerate() {
-            let text = &texts[i];
-            let ends_nl = self.line_end_with_newline(line) > self.line_end(line);
+        self.rewrite_line_ranges(&ranges, |_line, text| {
             let new_line: String = if all_commented {
                 let indent_len = text.chars().take_while(|c| *c == ' ' || *c == '\t').count();
                 let rest: String = text.chars().skip(indent_len).collect();
@@ -1309,7 +1423,7 @@ impl Document {
                 let indent: String = text.chars().take(indent_len).collect();
                 format!("{indent}{rest}")
             } else if text.trim().is_empty() {
-                text.clone()
+                text.to_string()
             } else {
                 let chars: Vec<char> = text.chars().collect();
                 let (before, after) = chars.split_at(min_indent.min(chars.len()));
@@ -1317,145 +1431,393 @@ impl Document {
                 let after: String = after.iter().collect();
                 format!("{before}{prefix} {after}")
             };
-            deltas.push(new_line.chars().count() as isize - text.chars().count() as isize);
-            new_block.push_str(&new_line);
-            if ends_nl {
-                new_block.push('\n');
-            }
-        }
-        let block_start = self.line_start(l0);
-        let block_end = self.line_end_with_newline(l1);
-        let old_block = self.rope.slice(block_start..block_end).to_string();
-        if old_block != new_block {
-            let cursor_info = self.line_col(self.cursor);
-            let anchor_info = self.anchor.map(|a| self.line_col(a));
-            let old_cursor = self.cursor;
-            let old_anchor = self.anchor;
-            self.apply_edit(block_start, block_end, &new_block, EditKind::Other);
-            let total_delta: isize = deltas.iter().sum();
-            let map = |pos: usize, info: (usize, usize)| -> usize {
-                self.remap_in_block(
-                    pos,
-                    info,
-                    l0,
-                    l1,
-                    &deltas,
-                    block_start,
-                    block_end,
-                    total_delta,
-                )
-            };
-            let new_cursor = map(old_cursor, cursor_info).min(self.len_chars());
-            let new_anchor =
-                old_anchor.map(|a| map(a, anchor_info.unwrap_or((0, 0))).min(self.len_chars()));
-            self.cursor = new_cursor;
-            self.anchor = new_anchor;
-            self.goal_col = None;
-        }
+            let delta = new_line.chars().count() as isize - text.chars().count() as isize;
+            (new_line, delta)
+        });
         true
     }
 
-    /// Duplicate the current line (or selected lines) below itself.
+    /// Duplicate the lines touched by the carets / selections below themselves.
     pub fn duplicate_lines(&mut self) -> bool {
-        let (l0, l1) = self.selected_line_range();
-        let block_start = self.line_start(l0);
-        let block_end = self.line_end_with_newline(l1);
-        let block = self.rope.slice(block_start..block_end).to_string();
-        let last_line_has_nl = self.line_end_with_newline(l1) > self.line_end(l1);
-        let (insert_at, text) = if last_line_has_nl {
-            (block_end, block.clone())
-        } else {
-            (block_end, format!("\n{block}"))
-        };
-        let _ = block_start;
-        let (cur_line, _cur_col) = self.line_col(self.cursor);
-        let cur_line = cur_line.clamp(l0, l1);
-        let offset_in_block = self.cursor - self.line_start(cur_line);
-        self.apply_edit(insert_at, insert_at, &text, EditKind::Other);
-        // Move the cursor to the duplicated block.
-        let new_line = cur_line + (l1 - l0 + 1);
-        self.cursor = (self.line_start(new_line) + offset_in_block).min(self.len_chars());
-        self.anchor = None;
-        true
-    }
-
-    /// Delete all selected lines (or the current line).
-    pub fn delete_lines(&mut self) -> bool {
-        let (l0, l1) = self.selected_line_range();
-        let start = self.line_start(l0);
-        let end = self.line_end_with_newline(l1);
-        if start == end {
+        let ranges = self.affected_line_ranges();
+        if ranges.is_empty() {
             return false;
         }
-        self.apply_edit(start, end, "", EditKind::Other);
-        self.cursor = start.min(self.len_chars());
-        self.anchor = None;
+        let old_states = self.caret_states();
+        let old_info: Vec<(usize, usize)> = old_states
+            .iter()
+            .map(|&(pos, _)| self.line_col(pos.min(self.len_chars())))
+            .collect();
+        let mut range_info: Vec<(usize, usize, usize, usize)> = Vec::new();
+        let mut total_added = 0usize;
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for &(a, b) in &ranges {
+            let len = b - a + 1;
+            range_info.push((a, b, len, total_added));
+            let block_start = self.line_start(a);
+            let block_end = self.line_end_with_newline(b);
+            let block = self.rope.slice(block_start..block_end).to_string();
+            let last_line_has_nl = self.line_end_with_newline(b) > self.line_end(b);
+            let text = if last_line_has_nl {
+                block
+            } else {
+                format!("\n{block}")
+            };
+            edits.push((block_end, block_end, text));
+            total_added += len;
+        }
+        self.apply_multi_edits(&edits);
+        let new_len = self.len_chars();
+        let out: Vec<(usize, Option<usize>)> = old_info
+            .iter()
+            .map(|&(line, col)| {
+                let mut added_before = 0usize;
+                let mut target = None;
+                for &(a, b, len, before) in &range_info {
+                    if line >= a && line <= b {
+                        target = Some(line + before + len);
+                        break;
+                    }
+                    if b < line {
+                        added_before += len;
+                    }
+                }
+                let new_line = target.unwrap_or(line + added_before);
+                self.clamp_to_line(new_line, col).min(new_len)
+            })
+            .map(|p| (p, None))
+            .collect();
+        self.store_caret_states(&out);
         true
     }
 
-    /// Move the selected lines up or down by one line.
+    /// Delete all lines touched by the carets / selections.
+    pub fn delete_lines(&mut self) -> bool {
+        let ranges = self.affected_line_ranges();
+        if ranges.is_empty() {
+            return false;
+        }
+        let old_states = self.caret_states();
+        let old_info: Vec<((usize, usize), Option<(usize, usize)>)> = old_states
+            .iter()
+            .map(|&(pos, anchor)| {
+                (
+                    self.line_col(pos.min(self.len_chars())),
+                    anchor.map(|a| self.line_col(a.min(self.len_chars()))),
+                )
+            })
+            .collect();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for &(a, b) in &ranges {
+            let start = self.line_start(a);
+            let end = self.line_end_with_newline(b);
+            if start < end {
+                edits.push((start, end, String::new()));
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        self.apply_multi_edits(&edits);
+        let new_len = self.len_chars();
+        let map = |(line, col): (usize, usize)| -> usize {
+            let mut removed = 0usize;
+            for &(a, b) in &ranges {
+                if line < a {
+                    break;
+                }
+                if line <= b {
+                    let target = a.saturating_sub(removed);
+                    return self.clamp_to_line(target, 0).min(new_len);
+                }
+                removed += b - a + 1;
+            }
+            let target = line.saturating_sub(removed);
+            self.clamp_to_line(target, col).min(new_len)
+        };
+        let out: Vec<(usize, Option<usize>)> =
+            old_info.iter().map(|&(pc, _)| (map(pc), None)).collect();
+        self.store_caret_states(&out);
+        true
+    }
+
+    /// Move the lines touched by the carets / selections up or down by one line.
     pub fn move_lines(&mut self, up: bool) -> bool {
-        let (l0, l1) = self.selected_line_range();
-        let (_, col_before) = self.line_col(self.cursor);
-        let (block_end, new_block): (usize, String);
-        if up {
-            if l0 == 0 {
-                return false;
-            }
-            let prev_start = self.line_start(l0 - 1);
-            let prev_text = self.rope.slice(prev_start..self.line_start(l0)).to_string();
-            let block = self
-                .rope
-                .slice(self.line_start(l0)..self.line_end_with_newline(l1))
-                .to_string();
-            if block.ends_with('\n') {
-                new_block = format!("{}{}", block, prev_text);
-            } else {
-                let prev_trimmed = prev_text.strip_suffix('\n').unwrap_or(&prev_text);
-                new_block = format!("{block}\n{prev_trimmed}");
-            }
-            block_end = self.line_end_with_newline(l1);
-            let block_start = prev_start;
-            self.apply_edit(block_start, block_end, &new_block, EditKind::Other);
-        } else {
-            if l1 + 1 >= self.len_lines() {
-                return false;
-            }
-            let next_start = self.line_start(l1 + 1);
-            let next_end = self.line_end_with_newline(l1 + 1);
-            let next_text = self.rope.slice(next_start..next_end).to_string();
-            let block = self
-                .rope
-                .slice(self.line_start(l0)..self.line_end_with_newline(l1))
-                .to_string();
-            let next_has_nl = next_text.ends_with('\n');
-            let new_text = if next_has_nl {
-                format!("{}{}", next_text, block)
-            } else {
-                let trimmed = block.strip_suffix('\n').unwrap_or(&block);
-                let next_trimmed = next_text.strip_suffix('\n').unwrap_or(&next_text);
-                format!("{next_trimmed}\n{trimmed}")
-            };
-            let block_start = self.line_start(l0);
-            block_end = next_end;
-            new_block = new_text;
-            self.apply_edit(block_start, block_end, &new_block, EditKind::Other);
+        let ranges = self.affected_line_ranges();
+        if ranges.is_empty() {
+            return false;
         }
-        let _ = block_end;
-        // Restore a selection covering the moved block at its new position.
         let total_lines = self.len_lines();
-        let new_l0 = if up { l0 - 1 } else { l0 + 1 };
-        let new_l1 = (new_l0 + (l1 - l0)).min(total_lines - 1);
-        if l0 != l1 {
-            let start = self.line_start(new_l0);
-            let end = self.line_end(new_l1);
-            self.anchor = Some(start);
-            self.cursor = end;
-        } else {
-            self.anchor = None;
-            self.cursor = self.clamp_to_line(new_l0, col_before);
+        let mut movable: Vec<(usize, usize)> = Vec::new();
+        for &(a, b) in &ranges {
+            if up {
+                if a > 0 {
+                    movable.push((a, b));
+                }
+            } else if b + 1 < total_lines {
+                movable.push((a, b));
+            }
         }
-        self.goal_col = None;
+        if movable.is_empty() {
+            return false;
+        }
+        let old_states = self.caret_states();
+        let old_info: Vec<((usize, usize), Option<(usize, usize)>)> = old_states
+            .iter()
+            .map(|&(pos, anchor)| {
+                (
+                    self.line_col(pos.min(self.len_chars())),
+                    anchor.map(|a| self.line_col(a.min(self.len_chars()))),
+                )
+            })
+            .collect();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for &(a, b) in &movable {
+            if up {
+                let prev_start = self.line_start(a - 1);
+                let block_start = self.line_start(a);
+                let block_end = self.line_end_with_newline(b);
+                let prev_text = self.rope.slice(prev_start..block_start).to_string();
+                let block = self.rope.slice(block_start..block_end).to_string();
+                let new_block = if block.ends_with('\n') {
+                    format!("{block}{prev_text}")
+                } else {
+                    let prev_trimmed = prev_text.strip_suffix('\n').unwrap_or(&prev_text);
+                    format!("{block}\n{prev_trimmed}")
+                };
+                edits.push((prev_start, block_end, new_block));
+            } else {
+                let block_start = self.line_start(a);
+                let block_end = self.line_end_with_newline(b);
+                let next_start = self.line_start(b + 1);
+                let next_end = self.line_end_with_newline(b + 1);
+                let block = self.rope.slice(block_start..block_end).to_string();
+                let next_text = self.rope.slice(next_start..next_end).to_string();
+                let new_block = if next_text.ends_with('\n') {
+                    format!("{next_text}{block}")
+                } else {
+                    let trimmed = block.strip_suffix('\n').unwrap_or(&block);
+                    let next_trimmed = next_text.strip_suffix('\n').unwrap_or(&next_text);
+                    format!("{next_trimmed}\n{trimmed}")
+                };
+                edits.push((block_start, next_end, new_block));
+            }
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        self.apply_multi_edits(&edits);
+        let new_len = self.len_chars();
+        let map = |(line, col): (usize, usize)| -> usize {
+            let mut new_line = line;
+            for &(a, b) in &movable {
+                if up {
+                    if line == a - 1 {
+                        new_line = b;
+                        break;
+                    }
+                    if line >= a && line <= b {
+                        new_line = line - 1;
+                        break;
+                    }
+                } else if line == b + 1 {
+                    new_line = a;
+                    break;
+                } else if line >= a && line <= b {
+                    new_line = line + 1;
+                    break;
+                }
+            }
+            self.clamp_to_line(new_line, col).min(new_len)
+        };
+        let out: Vec<(usize, Option<usize>)> = old_info
+            .iter()
+            .map(|&(pc, ac)| (map(pc), ac.map(map)))
+            .collect();
+        self.store_caret_states(&out);
+        true
+    }
+
+    /// Remove empty lines (or whitespace-only lines when `blank_chars` is true) from
+    /// the line ranges touched by selections / carets, or from the whole document
+    /// when nothing is selected. Returns the number of lines removed.
+    pub fn remove_empty_lines(&mut self, blank_chars: bool) -> usize {
+        let scoped =
+            self.has_any_selection() || !self.extra_carets.is_empty() || self.block.is_some();
+        let candidates: Vec<usize> = if scoped {
+            let mut lines = self.affected_lines();
+            if let Some((a, b)) = lines.first().copied().zip(lines.last().copied()) {
+                lines = (a..=b).collect();
+            }
+            lines
+        } else {
+            (0..self.len_lines()).collect()
+        };
+        let old_states = self.caret_states();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut removed = 0usize;
+        for line in candidates {
+            let text = self.line_text(line);
+            let is_empty = if blank_chars {
+                text.trim().is_empty()
+            } else {
+                text.is_empty()
+            };
+            if !is_empty {
+                continue;
+            }
+            let start = self.line_start(line);
+            let end = self.line_end_with_newline(line);
+            if start < end {
+                edits.push((start, end, String::new()));
+                removed += 1;
+            }
+        }
+        if edits.is_empty() {
+            return 0;
+        }
+        self.apply_edits_and_remap(&edits, &old_states, false);
+        removed
+    }
+
+    /// Remove duplicate lines (keeping the first occurrence) from the line ranges
+    /// touched by selections / carets, or from the whole document when nothing is
+    /// selected. Returns the number of lines removed.
+    pub fn remove_duplicate_lines(&mut self) -> usize {
+        let scoped =
+            self.has_any_selection() || !self.extra_carets.is_empty() || self.block.is_some();
+        let candidates: Vec<usize> = if scoped {
+            let mut lines = self.affected_lines();
+            if let Some((a, b)) = lines.first().copied().zip(lines.last().copied()) {
+                lines = (a..=b).collect();
+            }
+            lines
+        } else {
+            (0..self.len_lines()).collect()
+        };
+        let old_states = self.caret_states();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut removed = 0usize;
+        for line in candidates {
+            let text = self.line_text(line);
+            if !seen.insert(text) {
+                let start = self.line_start(line);
+                let end = self.line_end_with_newline(line);
+                if start < end {
+                    edits.push((start, end, String::new()));
+                    removed += 1;
+                }
+            }
+        }
+        if edits.is_empty() {
+            return 0;
+        }
+        self.apply_edits_and_remap(&edits, &old_states, false);
+        removed
+    }
+
+    /// Join the lines touched by selections / carets into single lines, separated by
+    /// a single space. With only a caret, joins the current line with the next one.
+    /// Returns true when lines were joined.
+    pub fn join_lines(&mut self) -> bool {
+        let last_line = self.len_lines().saturating_sub(1);
+        let virtual_last =
+            self.line_start(last_line) == self.len_chars() && self.line_text(last_line).is_empty();
+        let has_multi =
+            self.has_any_selection() || !self.extra_carets.is_empty() || self.block.is_some();
+        let mut ranges: Vec<(usize, usize)> = if has_multi {
+            self.affected_line_ranges()
+        } else {
+            let (line, _) = self.line_col(self.cursor.min(self.len_chars()));
+            vec![(line, line)]
+        };
+        let mut joinable: Vec<(usize, usize)> = Vec::new();
+        for (a, b) in ranges.drain(..) {
+            let mut b = b;
+            if b == a {
+                let next = b + 1;
+                if next <= last_line && !(next == last_line && virtual_last) {
+                    b = next;
+                }
+            }
+            if b == last_line && virtual_last {
+                b = b.saturating_sub(1);
+            }
+            if b > a {
+                joinable.push((a, b));
+            }
+        }
+        if joinable.is_empty() {
+            return false;
+        }
+        let old_states = self.caret_states();
+        let old_info: Vec<(usize, (usize, usize))> = old_states
+            .iter()
+            .map(|&(pos, _)| {
+                let pos = pos.min(self.len_chars());
+                (pos, self.line_col(pos))
+            })
+            .collect();
+        let mut infos: Vec<(usize, usize, usize, usize, usize, usize)> = Vec::new();
+        let mut removed_before = 0usize;
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for &(a, b) in &joinable {
+            let mut joined = String::new();
+            for (i, line) in (a..=b).enumerate() {
+                let text = self.line_text(line);
+                if i == 0 {
+                    joined.push_str(text.trim_end());
+                } else {
+                    let t = text.trim();
+                    if !t.is_empty() {
+                        if !joined.is_empty() {
+                            joined.push(' ');
+                        }
+                        joined.push_str(t);
+                    }
+                }
+            }
+            let joined_len = joined.chars().count();
+            let start = self.line_start(a);
+            let end = self.line_end_with_newline(b);
+            let ends_nl = end > self.line_end(b);
+            let old_text = self.rope.slice(start..end).to_string();
+            let new_block = if ends_nl {
+                format!("{joined}\n")
+            } else {
+                joined
+            };
+            if old_text != new_block {
+                edits.push((start, end, new_block));
+            }
+            infos.push((a, b, joined_len, removed_before, start, end));
+            removed_before += b - a;
+        }
+        if edits.is_empty() {
+            return false;
+        }
+        self.apply_multi_edits(&edits);
+        let new_len = self.len_chars();
+        let out: Vec<(usize, Option<usize>)> = old_info
+            .iter()
+            .map(|&(pos, (line, col))| {
+                let mut removed = 0usize;
+                for &(a, b, joined_len, before, span_start, span_end) in &infos {
+                    if pos >= span_start && pos <= span_end {
+                        let target = a.saturating_sub(before);
+                        return self.clamp_to_line(target, joined_len).min(new_len);
+                    }
+                    if pos > span_end {
+                        removed += b - a;
+                    }
+                }
+                let target = line.saturating_sub(removed);
+                self.clamp_to_line(target, col).min(new_len)
+            })
+            .map(|p| (p, None))
+            .collect();
+        self.store_caret_states(&out);
         true
     }
 
@@ -1656,6 +2018,18 @@ impl Document {
         self.extra_carets = extras.iter().map(|(pos, _, _)| *pos).collect();
         self.extra_anchors = extras.iter().map(|(_, anchor, _)| *anchor).collect();
         self.extra_goal_cols = extras.iter().map(|(_, _, goal)| *goal).collect();
+        // Remember the post-edit caret layout on the most recent edit record so
+        // undo / redo can restore multi-caret state.
+        if self
+            .undo_stack
+            .last()
+            .is_some_and(|r| r.extras_after.is_none())
+        {
+            let states = self.extra_states();
+            if let Some(rec) = self.undo_stack.last_mut() {
+                rec.extras_after = Some(states);
+            }
+        }
     }
 
     fn store_caret_states(&mut self, states: &[(usize, Option<usize>)]) {
@@ -2278,31 +2652,65 @@ impl Document {
         true
     }
 
-    /// Convert the case of the selection, or of the word under the caret when nothing
-    /// is selected. Returns true when the text changed.
+    /// Convert the case of every selection, or of the word under each caret when
+    /// there is no selection. Returns true when the text changed.
     pub fn change_case(&mut self, mode: CaseMode) -> bool {
-        let (start, end) = match self.selection() {
-            Some((s, e)) => (s, e),
-            None => word_range(&self.rope, self.cursor),
-        };
-        if start >= end {
-            return false;
-        }
-        let src = self.rope.slice(start..end).to_string();
-        let out = apply_case_mode(&src, mode);
-        if out == src {
-            // Select the word/selection anyway so repeated invocations are visible.
-            if self.anchor.is_none() {
-                self.anchor = Some(start);
-                self.cursor = end;
+        let len = self.len_chars();
+        let states = self.caret_states();
+        let mut plans: Vec<Option<(usize, usize)>> = Vec::with_capacity(states.len());
+        let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        for &(pos, anchor) in &states {
+            let pos = pos.min(len);
+            let (start, end) = match anchor {
+                Some(a) if a.min(len) != pos => {
+                    let a = a.min(len);
+                    (a.min(pos), a.max(pos))
+                }
+                _ => word_range(&self.rope, pos),
+            };
+            if start >= end {
+                plans.push(None);
+                continue;
             }
+            let src = self.rope.slice(start..end).to_string();
+            let out = apply_case_mode(&src, mode);
+            let changed = out != src;
+            let new_len = out.chars().count();
+            if changed && !edits.iter().any(|(s, _, _)| *s == start) {
+                edits.push((start, end, out));
+            }
+            plans.push(Some((start, new_len)));
+        }
+        if plans.iter().all(|p| p.is_none()) {
             return false;
         }
-        let new_len = out.chars().count();
-        self.apply_edit(start, end, &out, EditKind::Other);
-        self.anchor = Some(start);
-        self.cursor = start + new_len;
-        true
+        edits.sort_by_key(|e| e.0);
+        let mut kept: Vec<(usize, usize, String)> = Vec::new();
+        for edit in edits {
+            if let Some(last) = kept.last() {
+                if edit.0 < last.1 {
+                    continue;
+                }
+            }
+            kept.push(edit);
+        }
+        let changed = !kept.is_empty();
+        if changed {
+            self.apply_multi_edits(&kept);
+        }
+        let out: Vec<(usize, Option<usize>)> = states
+            .iter()
+            .zip(plans.iter())
+            .map(|(&(pos, _), plan)| match plan {
+                Some((start, new_len)) => {
+                    let new_start = map_pos_after_edits(*start, &kept);
+                    (new_start + *new_len, Some(new_start))
+                }
+                None => (pos.min(len), None),
+            })
+            .collect();
+        self.store_caret_states(&out);
+        changed
     }
 
     /// Convert tabs to spaces (`to_spaces = true`) or leading spaces to tabs.
@@ -3208,5 +3616,103 @@ mod parity_tests {
         // Typing after the auto-indented newlines inserts at both carets.
         assert!(doc.insert_text_smart("x", EditKind::Typing));
         assert_eq!(doc.text(), "    one\n    x\n    two\n    x");
+    }
+
+    #[test]
+    fn multi_caret_line_operations_duplicate_delete_move() {
+        // Duplicate disjoint caret lines.
+        let mut doc = Document::from_text("t", "one\ntwo\nthree");
+        doc.cursor = 1;
+        doc.extra_carets = vec![doc.line_start(2) + 1];
+        assert!(doc.duplicate_lines());
+        assert_eq!(doc.text(), "one\none\ntwo\nthree\nthree");
+        assert_eq!(doc.line_col(doc.cursor), (1, 1));
+        assert_eq!(doc.line_col(doc.extra_carets[0]), (4, 1));
+
+        // Delete disjoint caret lines.
+        let mut doc = Document::from_text("t", "a\nb\nc\nd");
+        doc.cursor = 0;
+        doc.extra_carets = vec![doc.line_start(2)];
+        assert!(doc.delete_lines());
+        assert_eq!(doc.text(), "b\nd");
+        assert_eq!(doc.line_col(doc.cursor), (0, 0));
+        assert_eq!(doc.line_col(doc.extra_carets[0]), (1, 0));
+
+        // Move disjoint caret lines up/down.
+        let mut doc = Document::from_text("t", "a\nb\nc\nd");
+        doc.cursor = 0;
+        doc.extra_carets = vec![doc.line_start(2)];
+        assert!(doc.move_lines(false));
+        assert_eq!(doc.text(), "b\na\nd\nc");
+        assert_eq!(doc.line_col(doc.cursor), (1, 0));
+        assert_eq!(doc.line_col(doc.extra_carets[0]), (3, 0));
+        assert!(doc.move_lines(true));
+        assert_eq!(doc.text(), "a\nb\nc\nd");
+        assert_eq!(doc.line_col(doc.cursor), (0, 0));
+        assert_eq!(doc.line_col(doc.extra_carets[0]), (2, 0));
+
+        // A caret on the first line cannot move up; the other line still can.
+        doc.cursor = 0;
+        doc.extra_carets = vec![doc.line_start(2)];
+        assert!(doc.move_lines(true));
+        assert_eq!(doc.text(), "a\nc\nb\nd");
+    }
+
+    #[test]
+    fn multi_caret_comment_indent_and_case() {
+        let mut doc = Document::from_text("t", "  a\n  b\n  c");
+        doc.cursor = 0;
+        doc.extra_carets = vec![doc.line_start(2)];
+        assert!(doc.toggle_comment("//"));
+        assert_eq!(doc.text(), "  // a\n  b\n  // c");
+        assert!(doc.toggle_comment("//"));
+        assert_eq!(doc.text(), "  a\n  b\n  c");
+
+        assert!(doc.indent_lines(true, 2, false));
+        assert_eq!(doc.text(), "a\n  b\nc");
+        assert_eq!(doc.line_col(doc.cursor), (0, 0));
+        assert_eq!(doc.line_col(doc.extra_carets[0]), (2, 0));
+        assert!(doc.indent_lines(false, 2, false));
+        assert_eq!(doc.text(), "  a\n  b\n  c");
+        assert_eq!(doc.line_col(doc.cursor), (0, 2));
+        assert_eq!(doc.line_col(doc.extra_carets[0]), (2, 2));
+
+        // Case conversion converts the word under every caret.
+        let mut doc = Document::from_text("t", "one two three");
+        doc.cursor = 1;
+        doc.extra_carets = vec![9];
+        assert!(doc.change_case(CaseMode::Upper));
+        assert_eq!(doc.text(), "ONE two THREE");
+        assert_eq!(doc.all_selections(), vec![(0, 3), (8, 13)]);
+        assert_eq!(doc.clipboard_text(), "ONE\nTHREE");
+    }
+
+    #[test]
+    fn line_operations_remove_and_join() {
+        let mut doc = Document::from_text("t", "a\n\nb\n\n\nc\n");
+        assert_eq!(doc.remove_empty_lines(false), 3);
+        assert_eq!(doc.text(), "a\nb\nc\n");
+
+        let mut doc = Document::from_text("t", "a\n   \nb\n\t\n");
+        assert_eq!(doc.remove_empty_lines(true), 2);
+        assert_eq!(doc.text(), "a\nb\n");
+
+        let mut doc = Document::from_text("t", "a\nb\na\nc\nb\n");
+        assert_eq!(doc.remove_duplicate_lines(), 2);
+        assert_eq!(doc.text(), "a\nb\nc\n");
+
+        // Join with only a caret joins the current line with the next one.
+        let mut doc = Document::from_text("t", "foo\n    bar\nbaz\n");
+        doc.cursor = 0;
+        assert!(doc.join_lines());
+        assert_eq!(doc.text(), "foo bar\nbaz\n");
+        assert_eq!(doc.line_col(doc.cursor), (0, 7));
+
+        // Join selected lines into one line.
+        let mut doc = Document::from_text("t", "foo\nbar\nbaz\n");
+        doc.select_all();
+        assert!(doc.join_lines());
+        assert_eq!(doc.text(), "foo bar baz\n");
+        assert_eq!(doc.line_col(doc.cursor), (0, 11));
     }
 }

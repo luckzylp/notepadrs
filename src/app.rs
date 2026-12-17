@@ -129,6 +129,11 @@ pub enum Cmd {
     DeleteLine,
     MoveLineUp,
     MoveLineDown,
+    RemoveEmptyLines {
+        blank_chars: bool,
+    },
+    RemoveDuplicateLines,
+    JoinLines,
     TrimTrailing,
     ToggleSidebar,
     ToggleWordWrap,
@@ -1214,6 +1219,25 @@ impl EditorApp {
             push("Edit", "Move Line Up", "Alt+↑", Cmd::MoveLineUp);
             push("Edit", "Move Line Down", "Alt+↓", Cmd::MoveLineDown);
             push("Edit", "Toggle Comment", "Ctrl+/", Cmd::ToggleComment);
+            push(
+                "Edit",
+                "Remove Empty Lines",
+                "",
+                Cmd::RemoveEmptyLines { blank_chars: false },
+            );
+            push(
+                "Edit",
+                "Remove Empty Lines (Including Blank Characters)",
+                "",
+                Cmd::RemoveEmptyLines { blank_chars: true },
+            );
+            push(
+                "Edit",
+                "Remove Duplicate Lines",
+                "",
+                Cmd::RemoveDuplicateLines,
+            );
+            push("Edit", "Join Lines", "Ctrl+J", Cmd::JoinLines);
             push("Edit", "Trim Trailing Whitespace", "", Cmd::TrimTrailing);
             push(
                 "Edit",
@@ -1493,6 +1517,11 @@ impl EditorApp {
                     | Cmd::DeleteLine
                     | Cmd::MoveLineUp
                     | Cmd::MoveLineDown
+                    | Cmd::RemoveEmptyLines { .. }
+                    | Cmd::RemoveDuplicateLines
+                    | Cmd::JoinLines
+                    | Cmd::AddCaretAbove
+                    | Cmd::AddCaretBelow
                     | Cmd::TrimTrailing
                     | Cmd::SortLines { .. }
                     | Cmd::ChangeCase(_)
@@ -1749,6 +1778,56 @@ impl EditorApp {
             Cmd::MoveLineDown => {
                 if let Some(tab) = self.active_tab_mut() {
                     if tab.doc.move_lines(false) {
+                        tab.doc.break_coalescing();
+                        tab.reveal();
+                    }
+                }
+            }
+            Cmd::RemoveEmptyLines { blank_chars } => {
+                let mut removed = 0usize;
+                if let Some(tab) = self.active_tab_mut() {
+                    removed = tab.doc.remove_empty_lines(blank_chars);
+                    if removed > 0 {
+                        tab.doc.break_coalescing();
+                        tab.reveal();
+                    }
+                }
+                if removed == 0 {
+                    self.toast("No empty lines found", ToastKind::Info);
+                } else {
+                    self.toast(
+                        format!(
+                            "Removed {removed} empty line{}",
+                            if removed == 1 { "" } else { "s" }
+                        ),
+                        ToastKind::Success,
+                    );
+                }
+            }
+            Cmd::RemoveDuplicateLines => {
+                let mut removed = 0usize;
+                if let Some(tab) = self.active_tab_mut() {
+                    removed = tab.doc.remove_duplicate_lines();
+                    if removed > 0 {
+                        tab.doc.break_coalescing();
+                        tab.reveal();
+                    }
+                }
+                if removed == 0 {
+                    self.toast("No duplicate lines found", ToastKind::Info);
+                } else {
+                    self.toast(
+                        format!(
+                            "Removed {removed} duplicate line{}",
+                            if removed == 1 { "" } else { "s" }
+                        ),
+                        ToastKind::Success,
+                    );
+                }
+            }
+            Cmd::JoinLines => {
+                if let Some(tab) = self.active_tab_mut() {
+                    if tab.doc.join_lines() {
                         tab.doc.break_coalescing();
                         tab.reveal();
                     }
@@ -2879,11 +2958,8 @@ impl EditorApp {
             }
             EditorOp::Tab { outdent } => {
                 if outdent {
-                    tab.doc.clear_extras();
                     tab.doc.indent_lines(true, tab_width, false);
-                } else if tab.doc.block.is_some() {
-                    tab.doc.block = None;
-                } else if tab.doc.has_selection() && tab.doc.extra_carets.is_empty() {
+                } else if tab.doc.has_any_selection() {
                     tab.doc.indent_lines(false, tab_width, !insert_spaces);
                 } else {
                     let text = if insert_spaces {

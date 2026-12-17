@@ -15,9 +15,9 @@ the built-in software renderer; override it with `--renderer auto|gpu|cpu` or
 
 | Area | What you get |
 |---|---|
-| **Editing** | Multi-tab documents, rope-backed buffers (`ropey`), undo/redo with typing coalescing, auto-indent, tab/outdent, duplicate/delete/move lines, comment toggle, trim whitespace, go-to-line, command palette |
+| **Editing** | Multi-tab documents, rope-backed buffers (`ropey`), undo/redo with typing coalescing, auto-indent, tab/outdent, duplicate/delete/move lines, comment toggle, line tools (remove empty lines, remove duplicate lines, join lines), trim whitespace, go-to-line, command palette |
 | **Text tools** | Sort lines (ascending/descending, ignore case, unique), convert case (UPPER/lower/Title/iNVERT), tabs ↔ spaces, Convert to Encoding, Reload with Encoding, LF/CRLF/CR conversion |
-| **Column & multi-caret** | `Alt+drag` rectangular column/block selection (typing replaces the rectangle on every covered line, Backspace/Delete removes it, copy/cut work on the block); `Ctrl+click` adds carets, typing/Backspace/Delete apply at every caret, `←/→` move all carets, `Esc` clears |
+| **Column & multi-caret** | `Alt+drag` rectangular column/block selection (typing replaces the rectangle on every covered line, Backspace/Delete removes it, copy/cut work on the block); `Ctrl+click` adds/removes carets, `Ctrl+Alt+↑/↓` adds carets above/below, every caret has its own selection and preferred column, typing/Backspace/Delete/Cut/Copy apply at every caret, arrows/Home/End/word movement move all carets, `Esc` clears; line operations (duplicate, delete, move, indent, comment, case, duplicate/delete/move lines) apply to every caret/selection/block and undo as one step |
 | **Code folding** | Indentation-based folds with bracket-aware closing lines, gutter triangle markers (click to toggle), Fold All / Unfold All, fold-aware row mapping, caret clamping and scrolling |
 | **Print** | Paginated print preview window (line numbers, header, wrapped long lines, multi-page) and OS printing (`notepad /p` on Windows, `lp`/`lpr` on Linux/macOS) |
 | **Hex mode** | Byte-level hex editor with offset/hex/ASCII panes, nibble editing, keyboard navigation; `Ctrl+S` writes raw bytes and re-syncs the text model; binary files open directly in hex mode (16 MiB cap) |
@@ -271,7 +271,9 @@ cargo build --release
 | `Ctrl+Shift+V` | Toggle Markdown preview |
 | `F3` `Shift+F3` | Find next / previous |
 | `Ctrl+G` `Ctrl+P` | Go to line / print preview |
-| `Ctrl+D` `Ctrl+Shift+K` `Alt+↑/↓` | Duplicate / delete / move line |
+| `Ctrl+D` `Ctrl+Shift+K` `Alt+↑/↓` | Duplicate / delete / move line (one step for every caret/selection) |
+| `Ctrl+Alt+↑/↓` | Add caret above / below (multi-caret) |
+| `Ctrl+J` | Join lines (joins each caret line / selection) |
 | `Ctrl+/` `Tab` `Shift+Tab` | Comment toggle / indent / outdent |
 | `Ctrl+Shift+H` | Toggle hex mode |
 | `Ctrl+F2` `F2` `Shift+F2` | Toggle / next / previous bookmark |
@@ -299,9 +301,9 @@ cargo run --release --bin notepadrs-bench -- --only render   # startup|io|highli
 ## Testing
 
 ```bash
-cargo test                                   # 107 unit + 19 interaction + 14 feature + large-file + 14 screenshot tests
+cargo test                                   # 111 unit + 19 interaction + 16 feature + large-file + 14 screenshot tests
 cargo test --test screenshots                # writes PNGs to target/screenshots/
-cargo test --test features                   # block/multi-caret/fold/print/encoding/fonts/hex/Find in Files/Replace in Files
+cargo test --test features                   # block/multi-caret/multi-line/fold/print/encoding/fonts/hex/Find in Files/Replace in Files
 ```
 
 CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, all 155 tests on
@@ -323,8 +325,11 @@ double-click / maximise-button viewport-command tests, and the Inno Setup instal
   unsaved bytes to the text document).
 - Rounded corners outside Windows 11 need a composited window surface.
 - IME pre-edit underline is not painted (committed text inserts correctly); regex engine
-  lacks look-behind; multi-caret vertical movement/selection is basic.
+  lacks look-behind/back-references; multi-caret editing covers carets, selections and line
+  operations, but has no per-caret clipboard history or column-edit nibble mode.
 
 ## License
 
-MIT
+This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
+
+Copyright (c) 2026 notepadrs contributors
