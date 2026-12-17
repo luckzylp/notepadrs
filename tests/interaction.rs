@@ -570,8 +570,20 @@ fn dialogs_have_self_drawn_draggable_resizable_chrome() {
         r2.height() < r1.height() - 20.0,
         "corner drag should shrink the dialog: {r1:?} -> {r2:?}"
     );
-    // The self-drawn header close button (standard style: right side, 46 px slot).
-    h.click(r2.right() - 23.0, r2.top() + 17.0);
+    // The self-drawn header close button (standard style: 46 px slot). It follows the
+    // platform button layout: right side on Windows/Linux, left side on macOS.
+    let close_x = if h
+        .local
+        .chrome
+        .left
+        .contains(&notepadrs::core::window_chrome::WindowButton::Close)
+        || h.local.chrome.right.is_empty()
+    {
+        r2.left() + 23.0
+    } else {
+        r2.right() - 23.0
+    };
+    h.click(close_x, r2.top() + 17.0);
     h.frames(2);
     assert!(
         matches!(h.local.modal, notepadrs::app::Modal::None),
