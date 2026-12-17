@@ -1,20 +1,13 @@
 # NotepadRS
 
-A modern, cross-platform, **native** text editor written in Rust, with a rich set of
-power-editor features for large files, multi-caret editing, hex editing, folder-wide
-search and replace, and live Markdown preview. The UI is immediate-mode **egui** (no
-Electron, no WebView, no HTML/CSS/JS) with a strict **UI / engine split**: the UI thread only paints
-and sends actions, while a dedicated engine worker thread owns all state and executes
-every piece of logic (file I/O, search, encoding, folding, printing, …). It ships with
-**two renderers sharing the exact same UI**:
-
-- **GPU renderer** — hardware accelerated through `wgpu` (Vulkan / Metal / DirectX 12)
-- **CPU renderer** — a pure software rasterizer built into this crate, presented with
-  `softbuffer`; it needs no GPU or graphics driver
-
-The default rendering mode is **Auto**: it tries the GPU backend first and falls back to
-the CPU rasterizer (with a toast) when no usable adapter is available. Set Auto / GPU /
-CPU in *Settings → Rendering* (restart applies the change) or `--renderer auto|gpu|cpu`.
+A modern, cross-platform, **native** text editor written in Rust with a fast
+immediate-mode **egui** UI (no Electron, no WebView, no HTML/CSS/JS). A strict
+**UI / engine split** keeps painting and input on the UI thread while a dedicated
+engine worker thread owns all state and executes every operation (file I/O,
+search, replace, encoding, folding, printing and background jobs). Automatic
+renderer selection uses hardware acceleration when available and falls back to
+the built-in software renderer; override it with `--renderer auto|gpu|cpu` or
+*Settings → Rendering*.
 
 ![NotepadRS: self-drawn title bar, find/replace, folding gutter markers and explorer sidebar](docs/screenshots/editor-find-sidebar.png)
 
@@ -35,11 +28,10 @@ CPU in *Settings → Rendering* (restart applies the change) or `--renderer auto
 | **Syntax highlighting** | tree-sitter (incremental re-parse on edits) for Rust, Python, JavaScript, TypeScript, JSON, C, C++, Go, Java, Bash, CSS, HTML, Ruby, PHP, C#, YAML, TOML, Lua, Zig; syntect fallback for other languages |
 | **Encodings** | Auto-detection: BOM → UTF-16 NUL sniffing → strict streaming UTF-8 → `chardetng` legacy detection; convert/reload with a comprehensive encoding set: ANSI, UTF-8 / UTF-8-BOM / UTF-16 LE/BE (with or without BOM) / UCS-2, GBK, GB18030, Big5, Shift-JIS, EUC-JP, ISO-2022-JP, EUC-KR, Windows-1250…1258 & 874, ISO-8859-2…16, KOI8-R/U, IBM866, Macintosh, X-Mac-Cyrillic (Encoding menu or status-bar picker) |
 | **Fonts** | `fontdb` enumerates installed families; Settings → Fonts picks any UI font and any editor monospace font (applied live, persisted) with a CJK fallback |
-| **UI** | Self-drawn frameless title bar on every platform, conventional menu bar (File / Edit / Search / View / Encoding / Tools / Help; Settings lives under Tools), Find in Files dialog, print preview, font-aware Settings, welcome screen, command palette, shortcuts reference, explorer sidebar, minimap, status bar, toasts, procedural vector icons |
-| **Window chrome** | Title bar drag (`StartDrag`), double-click maximise, minimise / maximise-restore / close, 8-way border resize grips (`BeginResize`) via egui viewport commands; GNOME `button-layout` aware window buttons (Wayland & X11) drawn as **traffic-light circles** on GNOME sessions (standard rectangles elsewhere, `NOTEPADRS_BUTTON_STYLE=traffic` or `standard` overrides); rounded corners (Windows 11 DWM, transparent composited GPU surfaces elsewhere); **no console window** in Windows release builds |
+| **UI** | Self-drawn frameless title bar on every platform, conventional menu bar (File / Edit / Search / View / Encoding / Tools / Help; Settings lives under Tools), compact self-drawn dialog headers (draggable, resizable, GNOME-aware), Find in Files dialog, print preview, font-aware Settings, welcome screen, command palette, shortcuts reference, explorer sidebar, minimap, status bar, toasts, procedural vector icons |
+| **Window chrome** | Title bar drag (`StartDrag`), double-click maximise, minimise / maximise-restore / close, 8-way border resize grips (`BeginResize`) via egui viewport commands; GNOME `button-layout` aware window buttons (Wayland & X11) drawn as **traffic-light circles** on GNOME sessions (standard rectangles elsewhere, `NOTEPADRS_BUTTON_STYLE=traffic` or `standard` overrides); rounded corners (native DWM on Windows 11, composited surfaces elsewhere); **no console window** in Windows release builds |
 | **Themes** | Midnight, Eighties, Solarized Dark, Daylight, Solarized Light — each pairing a syntect colour scheme with matching chrome |
 | **Large files** | 64 KiB chunked streaming read/write, chunked literal and regex search over the rope, large-file mode (no syntax highlight or wrap) above 2,000,000 characters |
-| **Rendering** | Auto (GPU first, CPU fallback) / GPU (`wgpu`) / CPU (optimized software rasterizer) selectable in Settings → Rendering or `--renderer auto|gpu|cpu` |
 
 | Welcome | Command palette | Hex mode |
 |---|---|---|
@@ -56,31 +48,33 @@ CPU in *Settings → Rendering* (restart applies the change) or `--renderer auto
 ## Architecture: UI / logic separation
 
 ```
-UI thread — src/ui/mod.rs (egui only)
+UI thread — src/ui.rs (egui only)
   • paints from `&EditorApp` behind the engine mutex (read-only)
   • keeps ephemeral drafts/scroll/layout caches in `UiLocal`
   • turns input into `Action` / `EditorOp` values; never opens files, searches,
     sorts, prints or mutates a document itself
         │  Action (UI → engine)                 ▲  &EditorApp (read lock while painting)
         ▼                                        │
-Engine worker thread — src/engine.rs + src/app/mod.rs
+Engine worker thread — src/engine.rs + src/app.rs
   • owns `EditorApp` and applies every Action: commands, editor ops, find/replace,
-    file open/save, streaming encode/decode, hex edits, folders, sorting/case,
-    folding, printing, settings/fonts, background job results
+    Find/Replace in Files, file open/save, streaming encode/decode, hex edits,
+    folders, sorting/case, folding, printing, settings/fonts, background results
   • calls `ctx.request_repaint()` when state changed
         │
-        ├── background threads: Find in Files scans, font-family enumeration
+        ├── background threads: Find/Replace in Files, font-family enumeration
         └── native file dialogs: engine raises DialogRequest → UI thread shows rfd
             dialog → DialogResult action (keeps native dialogs on the main thread)
 ```
 
-- `Action` (`src/app/mod.rs`): `Cmd`, batched `EditorOp`s, `SetFind` drafts, `GotoLine`,
+- `Action` (`src/app.rs`): `Cmd`, batched `EditorOp`s, `SetFind` drafts, `GotoLine`,
   `DialogResult`, `DropPaths`, `ToggleSidebarDir`, `ApplySettings`, `FindFilesRun`,
-  `FindFilesDone`, `Sync` (test barrier), …
+  `FindFilesDone`, `ReplaceFilesRun`, `ReplaceFilesDone`, `Sync` (test barrier), …
 - `EditorOp` (`src/core/ops.rs`): clicks/drags, caret movement, insert/delete, cut, fold
   toggles, hex nibble edits — the editor canvas only emits these; the engine applies them.
 - The headless harness and all tests run the **real** engine thread and synchronise per
   frame, so the production threading model is exercised by every test.
+- **Rust 2024 module layout**: parent modules live in `src/foo.rs` with submodules in
+  `src/foo/` (for example `src/ui.rs` + `src/ui/markdown.rs`); there are no `mod.rs` files.
 
 ## Self-drawn title bar & window chrome
 
@@ -111,10 +105,9 @@ Engine worker thread — src/engine.rs + src/app/mod.rs
   hover and mute when the window is unfocused; placement still follows the GNOME layout.
   `NOTEPADRS_BUTTON_STYLE=traffic|standard` forces either style.
 - **Rounded corners** (`Settings::rounded_corners`): Windows 11 uses DWM
-  (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`, border colour cleared) for both
-  backends; Linux (Wayland/X11) and macOS with the GPU backend use a transparent window,
-  `PreMultiplied` alpha surface and rounded title/status bar frames (CPU/softbuffer stays
-  opaque). Linux is a first-class target for this.
+  (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`, border colour cleared). Linux
+  (Wayland/X11) and macOS use a transparent composited window when available. Linux is a
+  first-class target for this.
 - **No console window**: Windows release binaries use the GUI subsystem
   (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`).
 
@@ -157,28 +150,10 @@ Engine worker thread — src/engine.rs + src/app/mod.rs
 
 ![Large file mode](docs/screenshots/large-file.png)
 
-## Rendering: GPU and CPU
-
-```
-src/render/
-  software.rs   CPU rasterizer: triangles → RGBA8 framebuffer (top-left fill rule,
-                bilinear sampling with clamp-to-edge, premultiplied alpha)
-  cpu.rs        winit + softbuffer presentation
-  gpu.rs        winit + wgpu presentation through egui-wgpu's Painter
-  mod.rs        winit ApplicationHandler: frameless/transparent window, viewport
-                command translation, repaint scheduling, GPU → CPU fallback
-```
-
-The default mode is **Auto**: the app tries the GPU backend, and if initialisation fails
-it logs, toasts and falls back to the CPU rasterizer for that session. Settings → Rendering
-(Auto / GPU / CPU) persists the choice and asks for a restart; `--renderer auto|gpu|cpu`
-overrides it for one run. The status bar shows `Auto · <backend>` or the forced backend.
-The software rasterizer is also used by `--screenshot` and every test; it parallelizes
-scanline bands across cores and fast-paths solid-colour triangles.
-
 ## Build & run
 
-Requirements: Rust 1.85+, a C linker, and on Linux the windowing development packages:
+Requirements: Rust 1.95+ (see `rust-version` in `Cargo.toml`), a C linker, and on Linux
+the windowing development packages:
 
 ```bash
 sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
@@ -188,12 +163,45 @@ sudo apt-get install -y libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev \
 ```bash
 cargo run --release                                              # welcome screen
 cargo run --release -- samples/rust_demo.rs                      # open files
-cargo run --release -- --renderer cpu --theme Daylight samples/notes.md
+cargo run --release -- --theme Daylight samples/notes.md
 ./target/release/notepadrs --screenshot shot.png samples/rust_demo.rs   # headless PNG
 ```
 
 CLI options: `--renderer auto|gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `--smoke-test`,
 `--frames <N>`, `--screenshot <FILE>`, `--headless`, `--width`, `--height`, `-h`, `-V`.
+
+### Packaging & installers
+
+`packaging/` holds the platform templates and `scripts/` the packagers (used by
+`release.yml` and runnable locally after building):
+
+| Output | Built by | Notes |
+|---|---|---|
+| `notepadrs-<ver>-linux-x86_64.tar.gz` / `.zip` | `scripts/package-archives.sh` | Built in the Ubuntu 20.04 container alongside the `.deb`; binary, README, samples, desktop entry, copyright, SVG + PNG icons |
+| `notepadrs_<ver>_amd64.deb` | `scripts/package-deb.sh` / `scripts/package-deb-docker.sh` | Debian 13 (trixie) and Ubuntu 20.04+; built in an **Ubuntu 20.04 container** (glibc 2.31 baseline, verified with `objdump`), installs `/usr/bin/notepadrs`, `.desktop`, hicolor icons, docs and maintainer scripts |
+| `notepadrs-<ver>-windows-x86_64-setup.exe` | `packaging/windows/notepadrs.iss` (Inno Setup 6/7) | Per-user or all-users install, Start Menu + optional desktop shortcut, uninstaller, app icon |
+| `notepadrs-<ver>-windows-x86_64.tar.gz` / `.zip` | `scripts/package-archives.sh` | Portable unpackaged build |
+| `notepadrs-<ver>-macos-universal.dmg` | `scripts/package-macos.sh` | macOS 15 universal (`x86_64` + `arm64`) `NotepadRS.app`, ad-hoc signed, Applications drop target |
+| `notepadrs-<ver>-macos-universal.pkg` | `scripts/package-macos.sh` | Component installer that copies the app to `/Applications` |
+| `notepadrs-<ver>-macos-universal.tar.gz` / `.zip` | `scripts/package-archives.sh` | Portable unpackaged build |
+
+```bash
+# Linux: Ubuntu 20.04 container builds the binary, the .deb and the tar.gz/zip archives
+bash scripts/package-deb-docker.sh 0.1.0 dist target-linux
+# (or, on a Debian/Ubuntu host: bash scripts/package-deb.sh 0.1.0 target/release/notepadrs dist)
+bash scripts/package-archives.sh 0.1.0 linux-x86_64 target/release/notepadrs dist
+# Windows (Git Bash; Inno Setup 6/7 on PATH or installed per-user by the workflow)
+bash scripts/package-archives.sh 0.1.0 windows-x86_64 target/release/notepadrs.exe dist
+iscc packaging/windows/notepadrs.iss /DAppVersion=0.1.0
+# macOS 15: build a universal binary with lipo, then package
+bash scripts/package-archives.sh 0.1.0 macos-universal target/notepadrs-universal dist
+bash scripts/package-macos.sh 0.1.0 target/notepadrs-universal dist universal
+```
+
+Icons come from `scripts/gen-icons.py` (pure Python, no dependencies) into
+`packaging/icons/` (SVG, PNG 16–1024, `.ico`, `.icns`). Windows and macOS packages are
+unsigned/ad-hoc signed; see `packaging/macos/INSTALL.txt` for the Gatekeeper first-launch
+note.
 
 ### Configuration
 
@@ -205,14 +213,23 @@ tab width, recent files, window size, `button_layout`, `rounded_corners`, `ui_fo
 
 ## CI/CD (GitHub Actions)
 
-- **`ci.yml`** — on push to `main`, PRs, tags, manual dispatch: `lint` job (fmt check +
-  `cargo clippy --all-targets -- -D warnings` on ubuntu) and a 3-OS `test` matrix
-  (ubuntu/windows/macos): `cargo test --all-targets`, `cargo build --release`, real-window
-  smoke test with the CPU rasterizer (`xvfb-run` on Linux), screenshot artifacts.
-- **`release.yml`** — on `v*` tags: builds Linux x86_64, Windows x86_64 and macOS arm64
-  release binaries, packages `notepadrs-<version>-<platform>.{tar.gz,zip}` with README,
-  samples and `packaging/linux/notepadrs.desktop`, uploads artifacts and publishes a
-  GitHub Release with generated notes.
+- **`ci.yml`** — on push to `main`, PRs, tags and manual dispatch:
+  - `lint`: `cargo fmt --all -- --check` + `cargo clippy --all-targets -- -D warnings`.
+  - `test` matrix (`ubuntu-latest`, `windows-latest`, `macos-15-intel`): `cargo test
+    --all-targets`, `cargo build --release`, packaging smoke test for the `tar.gz` + `zip`
+    archives on every OS, bounded best-effort window smoke tests, screenshot artifacts.
+  - `deb`: builds the Linux binary, the `.deb` and the `tar.gz` + `zip` archives inside
+    an **Ubuntu 20.04 container** with `scripts/deb-container-build.sh` (fail-fast glibc
+    symbol check against 2.31) and uploads them as an artifact.
+- **`release.yml`** — on `v*` tags or manual dispatch:
+  - Windows: release binary, `tar.gz` + `zip` archives, Inno Setup
+    `notepadrs-<version>-windows-x86_64-setup.exe`.
+  - macOS 15 (`macos-15-intel`): universal `x86_64` + `arm64` binary via `lipo`,
+    `tar.gz` + `zip` archives, `.dmg` and `.pkg` installers.
+  - Linux: `tar.gz` + `zip` archives and the Debian 13 compatible `.deb`, all built in
+    the Ubuntu 20.04 container.
+  - A final job downloads all artifacts and publishes a GitHub Release with generated
+    notes.
 
 Reproduce locally:
 
@@ -221,7 +238,6 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test --all-targets
 cargo build --release
-./target/release/notepadrs --renderer cpu --smoke-test --frames 6 samples/rust_demo.rs
 ```
 
 ## Keyboard & mouse
@@ -253,10 +269,9 @@ window border drag to resize.
 
 `src/bin/notepadrs-bench.rs` (also `cargo bench --bench performance`) measures startup,
 file open/save (UTF-8, UTF-16, GBK), allocation peaks, editing latency, tree-sitter vs
-syntect highlighting, search and CPU-renderer frame cost. Output uses `check.*` lines
-(deterministic checksums) and `measure.*` lines (timings). See
-[`docs/benchmarks.md`](docs/benchmarks.md) for results, bottleneck analysis and the
-fast-anything before/after comparison.
+syntect highlighting, search and frame timing. Output uses `check.*` lines (deterministic
+checksums) and `measure.*` lines (timings). See [`docs/benchmarks.md`](docs/benchmarks.md)
+for results, bottleneck analysis and the fast-anything before/after comparison.
 
 ```bash
 cargo run --release --bin notepadrs-bench
@@ -271,10 +286,11 @@ cargo test --test screenshots                # writes PNGs to target/screenshots
 cargo test --test features                   # block/multi-caret/fold/print/encoding/fonts/hex/Find in Files/Replace in Files
 ```
 
-Verified locally on Windows 11: `cargo fmt --check`, `cargo clippy --all-targets -D
-warnings`, all 155 tests, debug/release GPU + CPU real-window smoke tests, release GUI
-subsystem (no console, PE subsystem = 2), title-bar drag / double-click / maximise-button
-viewport-command tests, Linux and macOS target `cargo check`.
+CI runs `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, all 155 tests on
+Linux, Windows and macOS 15, release builds, archive packaging smoke tests, and the
+Ubuntu 20.04 container `.deb` build. Verified locally on Windows 11: all 155 tests,
+clippy, release build, GUI subsystem (no console, PE subsystem = 2), title-bar drag /
+double-click / maximise-button viewport-command tests, and the Inno Setup installer.
 
 ## Known limitations
 
@@ -287,8 +303,7 @@ viewport-command tests, Linux and macOS target `cargo check`.
   print command; paper size/margins are fixed in the preview.
 - Hex mode is capped at 16 MiB with no undo stack of its own (leaving hex mode applies
   unsaved bytes to the text document).
-- Rounded corners on non-Windows need the GPU backend; CPU/softbuffer draws square
-  corners there. Windows uses DWM for both.
+- Rounded corners outside Windows 11 need a composited window surface.
 - IME pre-edit underline is not painted (committed text inserts correctly); regex engine
   lacks look-behind; multi-caret vertical movement/selection is basic.
 
