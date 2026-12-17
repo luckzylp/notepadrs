@@ -95,5 +95,24 @@ cp "$REPO_ROOT/packaging/macos/INSTALL.txt" "$DMG_STAGE/Read Me.txt"
 
 DMG_FILE="$OUT_DIR/notepadrs-${VERSION}-macos15-${ARCH}.dmg"
 rm -f "$DMG_FILE"
-hdiutil create -volname "$APP_NAME" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_FILE" >/dev/null
+
+# hdiutil's own size guess for -srcfolder can come up short on recent macOS
+# releases, which surfaces as "hdiutil: create failed - No space left on
+# device" even when the host disk has plenty of free space (the error refers
+# to the temporary image, not the runner). Measure the staging folder and
+# reserve 25% plus 64 MiB of headroom; also pin the image to HFS+ to avoid
+# the APFS sizing quirks.
+DMG_STAGE_KB="$(du -sk "$DMG_STAGE" | awk '{print $1}')"
+DMG_SIZE_KB=$(( DMG_STAGE_KB + DMG_STAGE_KB / 4 + 65536 ))
+echo "dmg staging size: ${DMG_STAGE_KB} KiB, image size: ${DMG_SIZE_KB} KiB"
+echo "free space on $(dirname "$DMG_FILE"): $(df -Pk "$OUT_DIR" | awk 'NR==2 {print $4 " KiB"}')"
+
+hdiutil create \
+  -volname "$APP_NAME" \
+  -srcfolder "$DMG_STAGE" \
+  -size "${DMG_SIZE_KB}k" \
+  -fs HFS+ \
+  -ov \
+  -format UDZO \
+  "$DMG_FILE" >/dev/null
 echo "created $DMG_FILE"

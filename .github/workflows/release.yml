@@ -4,6 +4,16 @@ on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0); used as the package version and release tag"
+        required: false
+        type: string
+      publish_release:
+        description: "Publish a GitHub Release after the builds succeed (off = build artifacts only)"
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -46,10 +56,14 @@ jobs:
       - name: Resolve version
         id: version
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
+          elif [ -n "${RELEASE_TAG:-}" ]; then
+            VERSION="${RELEASE_TAG#v}"
           else
             VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           fi
@@ -77,9 +91,9 @@ jobs:
             target/notepadrs-arm64 \
             -output target/notepadrs-universal
           lipo -info target/notepadrs-x86_64 target/notepadrs-arm64 target/notepadrs-universal
-          # The macOS runners have a small system volume; drop the multi-GB
-          # Cargo target directory before building the disk images so hdiutil
-          # has room for its temporary files.
+          # Drop the multi-GB Cargo target directory before packaging so the
+          # disk images and pkgbuild have plenty of scratch space and the
+          # artifact upload / cache stay small.
           mkdir -p packaging-bin
           mv target/notepadrs-x86_64 target/notepadrs-arm64 target/notepadrs-universal packaging-bin/
           rm -rf target
@@ -179,10 +193,14 @@ jobs:
       - name: Resolve version
         id: version
         shell: bash
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           set -euo pipefail
           if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
             VERSION="${GITHUB_REF_NAME#v}"
+          elif [ -n "${RELEASE_TAG:-}" ]; then
+            VERSION="${RELEASE_TAG#v}"
           else
             VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
           fi
@@ -218,9 +236,34 @@ jobs:
   release:
     name: Publish GitHub release
     needs: [build, deb]
-    if: startsWith(github.ref, 'refs/tags/v')
+    # Tag pushes (v*) publish automatically; manual runs publish only when
+    # `publish_release` is checked (with a `tag` input or by running from a tag).
+    if: github.ref_type == 'tag' || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            TAG="${INPUT_TAG:-}"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "error: set the 'tag' input (e.g. v0.1.0) or run this workflow from a tag ref" >&2
+            exit 1
+          fi
+          case "$TAG" in
+            v*) ;;
+            *) echo "error: release tag must start with 'v' (got: $TAG)" >&2; exit 1 ;;
+          esac
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Publishing release $TAG"
+
       - name: Download all packaged artifacts
         uses: actions/download-artifact@v4
         with:
@@ -233,5 +276,6 @@ jobs:
       - name: Publish GitHub release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tag.outputs.tag }}
           generate_release_notes: true
           files: release-assets/*
