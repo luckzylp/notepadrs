@@ -1,6 +1,6 @@
 [package]
 name = "notepadrs"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.95"
 description = "NotepadRS - a modern, cross-platform native text editor written in Rust with CPU and GPU rendering backends"
