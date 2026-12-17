@@ -50,7 +50,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-15-intel]
+        include:
+          - os: ubuntu-latest
+            arch: x86_64
+          - os: ubuntu-24.04-arm
+            arch: arm64
+          - os: windows-latest
+            arch: x86_64
+          - os: windows-11-arm
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -88,16 +98,18 @@ jobs:
 
       - name: Packaging smoke test — tar.gz + zip archives
         shell: bash
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           set -euo pipefail
           if [ "$RUNNER_OS" = "Windows" ]; then
-            bash scripts/package-archives.sh "0.0.0-ci" windows-x86_64 target/release/notepadrs.exe dist-ci
+            bash scripts/package-archives.sh "0.0.0-ci" "windows-$TARGET_ARCH" target/release/notepadrs.exe dist-ci
           elif [ "$RUNNER_OS" = "macOS" ]; then
             for arch in x86_64 arm64 universal; do
               bash scripts/package-archives.sh "0.0.0-ci" "macos15-$arch" "target/notepadrs-$arch" dist-ci
             done
           else
-            bash scripts/package-archives.sh "0.0.0-ci" linux-x86_64 target/release/notepadrs dist-ci
+            bash scripts/package-archives.sh "0.0.0-ci" "linux-$TARGET_ARCH" target/release/notepadrs dist-ci
           fi
 
       - name: Packaging smoke test — macOS .dmg + .pkg (macOS)
@@ -140,13 +152,21 @@ jobs:
         if: runner.os == 'Linux'
         uses: actions/upload-artifact@v4
         with:
-          name: screenshots-linux
+          name: screenshots-${{ matrix.os }}
           path: target/screenshots/*.png
           if-no-files-found: ignore
 
   deb:
-    name: Linux packages (Ubuntu 20.04 container)
-    runs-on: ubuntu-latest
+    name: Linux packages (${{ matrix.platform }}, Ubuntu 20.04 container)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -174,6 +194,6 @@ jobs:
       - name: Upload Linux packages
         uses: actions/upload-artifact@v4
         with:
-          name: notepadrs-linux-packages-ci
+          name: notepadrs-${{ matrix.platform }}-packages-ci
           path: dist-deb/*
           if-no-files-found: error

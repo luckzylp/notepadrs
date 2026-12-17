@@ -18,12 +18,16 @@ export CARGO_PROFILE_RELEASE_CODEGEN_UNITS="${CARGO_PROFILE_RELEASE_CODEGEN_UNIT
 export DEBIAN_FRONTEND=noninteractive
 
 # Ubuntu 20.04 reached standard EOL in 2025; its packages may live on
-# old-releases.ubuntu.com. Keep the existing sources if they still work.
+# old-releases.ubuntu.com (amd64) or old-releases.ubuntu.com/ubuntu-ports
+# (arm64). Keep the existing sources if they still work.
 if ! apt-get update -qq; then
   echo "apt-get update failed, switching to old-releases.ubuntu.com"
   for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
     [ -f "$f" ] || continue
-    sed -i -E 's|https?://(archive|security)\.ubuntu\.com/ubuntu|http://old-releases.ubuntu.com/ubuntu|g' "$f"
+    sed -i -E \
+      -e 's|https?://(archive|security)\.ubuntu\.com/ubuntu|http://old-releases.ubuntu.com/ubuntu|g' \
+      -e 's|https?://ports\.ubuntu\.com/ubuntu-ports|http://old-releases.ubuntu.com/ubuntu-ports|g' \
+      "$f"
   done
   apt-get update -qq
 fi
@@ -59,13 +63,23 @@ fi
 echo "==> dynamic dependencies"
 ldd "$BIN" || true
 
+ARCH="$(dpkg --print-architecture)"
+case "$ARCH" in
+  amd64) PLATFORM="linux-x86_64" ;;
+  arm64) PLATFORM="linux-arm64" ;;
+  *)
+    echo "error: unsupported Debian architecture in container: $ARCH" >&2
+    exit 1
+    ;;
+esac
+
 mkdir -p "$OUT_DIR"
-bash scripts/package-deb.sh "$VERSION" "$BIN" "$OUT_DIR"
-bash scripts/package-archives.sh "$VERSION" linux-x86_64 "$BIN" "$OUT_DIR"
+bash scripts/package-deb.sh "$VERSION" "$BIN" "$OUT_DIR" "$ARCH"
+bash scripts/package-archives.sh "$VERSION" "$PLATFORM" "$BIN" "$OUT_DIR"
 
 echo "==> package contents"
-dpkg-deb --info "$OUT_DIR/notepadrs_${VERSION}_amd64.deb"
-dpkg-deb --contents "$OUT_DIR/notepadrs_${VERSION}_amd64.deb"
+dpkg-deb --info "$OUT_DIR/notepadrs_${VERSION}_${ARCH}.deb"
+dpkg-deb --contents "$OUT_DIR/notepadrs_${VERSION}_${ARCH}.deb"
 ls -lh "$OUT_DIR"
 
 # Output directories are host bind mounts; hand them back to the host user.

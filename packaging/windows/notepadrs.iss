@@ -9,6 +9,9 @@
 ;   SourceDir    directory containing notepadrs.exe (default ..\..\target\release)
 ;   OutputDir    directory for the setup .exe (default ..\..\dist)
 ;   RepoRoot     repository root with README.md / samples / packaging (default ..\..)
+;   ArchSuffix   architecture suffix in the setup file name (default x86_64)
+;   AllowedArch  Inno Setup architecture expression (default x64compatible;
+;                use arm64 for the native Windows on ARM build)
 ; Paths are resolved relative to this script when not overridden.
 
 #define MyAppName "NotepadRS"
@@ -31,6 +34,12 @@
 #ifndef OutputDir
   #define OutputDir "..\..\dist"
 #endif
+#ifndef ArchSuffix
+  #define ArchSuffix "x86_64"
+#endif
+#ifndef AllowedArch
+  #define AllowedArch "x64compatible"
+#endif
 
 [Setup]
 AppId={{8E4B7D3A-6C42-4F0B-9E2A-5D3B7C1F9A64}
@@ -52,15 +61,15 @@ DisableWelcomePage=no
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir={#OutputDir}
-OutputBaseFilename=notepadrs-{#AppVersion}-windows-x86_64-setup
+OutputBaseFilename=notepadrs-{#AppVersion}-windows-{#ArchSuffix}-setup
 SetupIconFile={#RepoRoot}\packaging\icons\notepadrs.ico
 UninstallDisplayIcon={app}\notepadrs.ico
 UninstallDisplayName={#MyAppName}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesAllowed=x64compatible
-ArchitecturesInstallIn64BitMode=x64compatible
+ArchitecturesAllowed={#AllowedArch}
+ArchitecturesInstallIn64BitMode={#AllowedArch}
 MinVersion=10.0.17763
 ChangesAssociations=no
 

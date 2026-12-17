@@ -44,13 +44,15 @@ cp "$BINARY" "$STAGE/"
 cp "$REPO_ROOT/README.md" "$STAGE/"
 cp -R "$REPO_ROOT/samples/." "$STAGE/samples/"
 
-if [ "$PLATFORM" = "linux-x86_64" ]; then
-  cp "$REPO_ROOT/packaging/linux/notepadrs.desktop" "$STAGE/"
-  cp "$REPO_ROOT/packaging/linux/copyright" "$STAGE/"
-  mkdir -p "$STAGE/icons"
-  cp "$REPO_ROOT/packaging/icons/notepadrs.svg" "$STAGE/icons/"
-  cp "$REPO_ROOT/packaging/icons/notepadrs-256.png" "$STAGE/icons/"
-fi
+case "$PLATFORM" in
+  linux-*)
+    cp "$REPO_ROOT/packaging/linux/notepadrs.desktop" "$STAGE/"
+    cp "$REPO_ROOT/packaging/linux/copyright" "$STAGE/"
+    mkdir -p "$STAGE/icons"
+    cp "$REPO_ROOT/packaging/icons/notepadrs.svg" "$STAGE/icons/"
+    cp "$REPO_ROOT/packaging/icons/notepadrs-256.png" "$STAGE/icons/"
+    ;;
+esac
 
 tar -C "$WORK" -czf "$OUT_DIR/$STAGE_NAME.tar.gz" "$STAGE_NAME"
 echo "created $OUT_DIR/$STAGE_NAME.tar.gz"

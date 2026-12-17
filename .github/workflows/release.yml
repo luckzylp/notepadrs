@@ -23,6 +23,13 @@ jobs:
           - os: windows-latest
             platform: windows-x86_64
             binary: target/release/notepadrs.exe
+            inno_suffix: x86_64
+            inno_arch: x64compatible
+          - os: windows-11-arm
+            platform: windows-arm64
+            binary: target/release/notepadrs.exe
+            inno_suffix: arm64
+            inno_arch: arm64
           - os: macos-15-intel
             platform: macos15
             binary: target/notepadrs-universal
@@ -123,7 +130,9 @@ jobs:
             "/DVersionNum=$VERSION_NUM" \
             "/DSourceDir=$SRC_WIN" \
             "/DOutputDir=$OUT_WIN" \
-            "/DRepoRoot=$REPO_WIN"
+            "/DRepoRoot=$REPO_WIN" \
+            "/DArchSuffix=${{ matrix.inno_suffix }}" \
+            "/DAllowedArch=${{ matrix.inno_arch }}"
 
       - name: Build macOS installers (.dmg + .pkg for arm64, x86_64 and universal)
         if: runner.os == 'macOS'
@@ -146,8 +155,16 @@ jobs:
           if-no-files-found: error
 
   deb:
-    name: Linux packages (Ubuntu 20.04 container)
-    runs-on: ubuntu-latest
+    name: Linux packages (${{ matrix.platform }}, Ubuntu 20.04 container)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            platform: linux-x86_64
+          - runner: ubuntu-24.04-arm
+            platform: linux-arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
 
@@ -186,7 +203,7 @@ jobs:
       - name: Upload Linux packages
         uses: actions/upload-artifact@v4
         with:
-          name: notepadrs-${{ steps.version.outputs.version }}-linux-x86_64
+          name: notepadrs-${{ steps.version.outputs.version }}-${{ matrix.platform }}
           path: dist-deb/*
           if-no-files-found: error
 

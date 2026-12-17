@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Build the Debian 13 compatible package (amd64).
+# Build the Debian 13 compatible package (amd64 or arm64).
 #
-# Usage: scripts/package-deb.sh <version> <binary> <out-dir>
-# Example: scripts/package-deb.sh 0.1.0 target/release/notepadrs dist
+# Usage: scripts/package-deb.sh <version> <binary> <out-dir> [arch]
+# Example: scripts/package-deb.sh 0.1.0 target/release/notepadrs dist amd64
 #
-# Produces <out-dir>/notepadrs_<version>_amd64.deb containing:
+# `arch` is a Debian architecture name (amd64 or arm64). When omitted it is
+# detected from dpkg (the build host's architecture), which is correct when the
+# binary was built natively or inside an Ubuntu 20.04 container of that arch.
+#
+# Produces <out-dir>/notepadrs_<version>_<arch>.deb containing:
 #   /usr/bin/notepadrs
 #   /usr/share/applications/notepadrs.desktop
 #   /usr/share/icons/hicolor/{scalable,256x256,512x512}/apps/notepadrs.*
@@ -15,8 +19,8 @@
 # so the package installs and runs on Debian 13 (trixie) and newer.
 set -euo pipefail
 
-if [ "$#" -ne 3 ]; then
-  echo "usage: $0 <version> <binary> <out-dir>" >&2
+if [ "$#" -lt 3 ] || [ "$#" -gt 4 ]; then
+  echo "usage: $0 <version> <binary> <out-dir> [amd64|arm64]" >&2
   exit 2
 fi
 
@@ -28,6 +32,19 @@ if ! command -v dpkg-deb >/dev/null 2>&1; then
   echo "error: dpkg-deb not found; run this script on Debian/Ubuntu (or use scripts/package-deb-docker.sh)" >&2
   exit 1
 fi
+
+if [ "$#" -eq 4 ]; then
+  ARCH="$4"
+else
+  ARCH="$(dpkg --print-architecture)"
+fi
+case "$ARCH" in
+  amd64 | arm64) ;;
+  *)
+    echo "error: unsupported Debian architecture: $ARCH (expected amd64 or arm64)" >&2
+    exit 1
+    ;;
+esac
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if [ ! -f "$BINARY" ]; then
@@ -44,7 +61,6 @@ OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 
 PKG="notepadrs"
 DEB_VERSION="${VERSION}-1"
-ARCH="amd64"
 
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT

@@ -178,9 +178,12 @@ CLI options: `--renderer auto|gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `-
 | Output | Built by | Notes |
 |---|---|---|
 | `notepadrs-<ver>-linux-x86_64.tar.gz` / `.zip` | `scripts/package-archives.sh` | Built in the Ubuntu 20.04 container alongside the `.deb`; binary, README, samples, desktop entry, copyright, SVG + PNG icons |
+| `notepadrs-<ver>-linux-arm64.tar.gz` / `.zip` | `scripts/package-archives.sh` | Linux ARM64 build (Ubuntu 20.04 arm64 container on `ubuntu-24.04-arm`); same contents as the x86_64 archive |
 | `notepadrs_<ver>_amd64.deb` | `scripts/package-deb.sh` / `scripts/package-deb-docker.sh` | Debian 13 (trixie) and Ubuntu 20.04+; built in an **Ubuntu 20.04 container** (glibc 2.31 baseline, verified with `objdump`), installs `/usr/bin/notepadrs`, `.desktop`, hicolor icons, docs and maintainer scripts |
+| `notepadrs_<ver>_arm64.deb` | `scripts/package-deb.sh` | Same package for ARM64, built in an Ubuntu 20.04 arm64 container (glibc 2.31 baseline) |
 | `notepadrs-<ver>-windows-x86_64-setup.exe` | `packaging/windows/notepadrs.iss` (Inno Setup 6/7) | Per-user or all-users install, Start Menu + optional desktop shortcut, uninstaller, app icon |
-| `notepadrs-<ver>-windows-x86_64.tar.gz` / `.zip` | `scripts/package-archives.sh` | Portable unpackaged build |
+| `notepadrs-<ver>-windows-arm64-setup.exe` | `packaging/windows/notepadrs.iss` (Inno Setup 6/7) | Native Windows on ARM installer (`ArchitecturesAllowed=arm64`), built on the `windows-11-arm` runner |
+| `notepadrs-<ver>-windows-{x86_64,arm64}.tar.gz` / `.zip` | `scripts/package-archives.sh` | Portable unpackaged builds |
 | `notepadrs-<ver>-macos15-arm64.dmg` / `.pkg` | `scripts/package-macos.sh` | macOS 15 Apple Silicon (`arm64`) `NotepadRS.app`, ad-hoc signed, Applications drop target |
 | `notepadrs-<ver>-macos15-x86_64.dmg` / `.pkg` | `scripts/package-macos.sh` | macOS 15 Intel (`x86_64`) `NotepadRS.app`, ad-hoc signed, Applications drop target |
 | `notepadrs-<ver>-macos15-universal.dmg` / `.pkg` | `scripts/package-macos.sh` | macOS 15 universal (`arm64` + `x86_64`) `NotepadRS.app`, ad-hoc signed, Applications drop target |
@@ -189,11 +192,14 @@ CLI options: `--renderer auto|gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `-
 ```bash
 # Linux: Ubuntu 20.04 container builds the binary, the .deb and the tar.gz/zip archives
 bash scripts/package-deb-docker.sh 0.1.0 dist target-linux
-# (or, on a Debian/Ubuntu host: bash scripts/package-deb.sh 0.1.0 target/release/notepadrs dist)
+# (or, on a Debian/Ubuntu host: bash scripts/package-deb.sh 0.1.0 target/release/notepadrs dist amd64)
 bash scripts/package-archives.sh 0.1.0 linux-x86_64 target/release/notepadrs dist
+# Linux ARM64: run the same container build on an arm64 host (arm64 Ubuntu 20.04 image)
 # Windows (Git Bash; Inno Setup 6/7 on PATH or installed per-user by the workflow)
 bash scripts/package-archives.sh 0.1.0 windows-x86_64 target/release/notepadrs.exe dist
 iscc packaging/windows/notepadrs.iss /DAppVersion=0.1.0
+# Windows on ARM: same steps on an arm64 Windows host with
+# /DArchSuffix=arm64 /DAllowedArch=arm64
 # macOS 15: build x86_64, arm64 and universal binaries, then package each
 MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release --locked --target x86_64-apple-darwin
 MACOSX_DEPLOYMENT_TARGET=15.0 cargo build --release --locked --target aarch64-apple-darwin
@@ -223,20 +229,23 @@ tab width, recent files, window size, `button_layout`, `rounded_corners`, `ui_fo
 
 - **`ci.yml`** — on push to `main`, PRs, tags and manual dispatch:
   - `lint`: `cargo fmt --all -- --check` + `cargo clippy --all-targets -- -D warnings`.
-  - `test` matrix (`ubuntu-latest`, `windows-latest`, `macos-15-intel`): `cargo test
+  - `test` matrix (`ubuntu-latest`, `ubuntu-24.04-arm`, `windows-latest`, `windows-11-arm`,
+    `macos-15-intel`): `cargo test
     --all-targets`, `cargo build --release`, packaging smoke test for the `tar.gz` + `zip`
     archives on every OS, bounded best-effort window smoke tests, screenshot artifacts.
   - `deb`: builds the Linux binary, the `.deb` and the `tar.gz` + `zip` archives inside
     an **Ubuntu 20.04 container** with `scripts/deb-container-build.sh` (fail-fast glibc
-    symbol check against 2.31) and uploads them as an artifact.
+    symbol check against 2.31) on both `linux-x86_64` and `linux-arm64`, and uploads
+    them as artifacts.
 - **`release.yml`** — on `v*` tags or manual dispatch:
-  - Windows: release binary, `tar.gz` + `zip` archives, Inno Setup
-    `notepadrs-<version>-windows-x86_64-setup.exe`.
+  - Windows: release binaries for `x86_64` and `arm64`, `tar.gz` + `zip` archives, and
+    Inno Setup installers `notepadrs-<version>-windows-{x86_64,arm64}-setup.exe`.
   - macOS 15 (`macos-15-intel` runner builds both targets): `arm64` (Apple Silicon) and
     `x86_64` (Intel) release binaries plus a `lipo` universal binary; each gets its own
     `tar.gz` + `zip` archives, `.dmg` and `.pkg` installer.
-  - Linux: `tar.gz` + `zip` archives and the Debian 13 compatible `.deb`, all built in
-    the Ubuntu 20.04 container.
+  - Linux: `tar.gz` + `zip` archives and Debian 13 compatible `.deb` packages for both
+    `x86_64` and `arm64`, all built in the Ubuntu 20.04 container on the matching
+    architecture runner.
   - A final job downloads all artifacts and publishes a GitHub Release with generated
     notes.
 
