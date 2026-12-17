@@ -287,9 +287,6 @@ pub fn parse_gsettings_layout(stdout: &str) -> Option<ButtonLayout> {
     let layout = ButtonLayout::parse(trimmed);
     // A layout with no recognised buttons (e.g. schema error text) is not usable.
     if layout.is_empty() {
-        if trimmed.contains(':') || trimmed.contains("close") || trimmed.contains("minimize") {
-            return None;
-        }
         return None;
     }
     Some(layout)
