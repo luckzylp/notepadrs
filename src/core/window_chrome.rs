@@ -208,7 +208,7 @@ impl ButtonLayout {
                 // GNOME's own default when gsettings is unavailable.
                 return Self::parse("appmenu:close");
             }
-            return Self::default_for_platform();
+            Self::default_for_platform()
         }
         #[cfg(not(target_os = "linux"))]
         {
