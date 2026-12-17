@@ -767,13 +767,30 @@ fn title_bar_drag_and_maximize_emit_viewport_commands() {
         h2.viewport_log
     );
 
-    // Clicking the maximise button (middle of three right-side buttons) does the same.
+    // Clicking the maximise button does the same. Its side follows the platform
+    // button layout (right side on Windows/Linux, left side on macOS).
+    use notepadrs::core::window_chrome::WindowButton;
     let mut h3 = Headless::new(Palette::midnight(), 1280, 820);
     h3.frames(3);
-    let clicked_x = if h3.local.chrome.left.is_empty() {
-        1280.0 - 46.0 * 1.5
+    let slot_w = 46.0f32;
+    let clicked_x = if let Some(pos) = h3
+        .local
+        .chrome
+        .left
+        .iter()
+        .position(|b| *b == WindowButton::Maximize)
+    {
+        slot_w * (pos as f32 + 0.5)
     } else {
-        46.0 * 1.5
+        let n = h3.local.chrome.right.len() as f32;
+        let pos = h3
+            .local
+            .chrome
+            .right
+            .iter()
+            .position(|b| *b == WindowButton::Maximize)
+            .unwrap_or(1) as f32;
+        1280.0 - slot_w * (n - pos - 0.5)
     };
     h3.click(clicked_x, 19.0);
     h3.frames(1);
