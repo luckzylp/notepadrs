@@ -202,6 +202,21 @@ CLI options: `--renderer auto|gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `-
 | `notepadrs-<ver>-macos15-universal.dmg` / `.pkg` | `scripts/package-macos.sh` | macOS 15 universal (`arm64` + `x86_64`) `NotepadRS.app`, ad-hoc signed, Applications drop target |
 | `notepadrs-<ver>-macos15-{arm64,x86_64,universal}.tar.gz` / `.zip` | `scripts/package-archives.sh` | Portable unpackaged builds (one archive per architecture) |
 
+**File-manager "Open with" integration** is wired into each platform package:
+
+- **Linux**: `notepadrs.desktop` registers NotepadRS for plain text, Markdown, common
+  source/config formats and generic `application/octet-stream` files, so it appears in
+  the file manager's right-click **Open With** menu. The `.deb` post-install hook
+  refreshes the desktop/MIME database.
+- **Windows**: the Inno Setup installer has a default-checked **Add 'Open with NotepadRS'
+  to the file context menu** task. It writes per-user `HKCU\Software\Classes\*\shell\NotepadRS`
+  entries (uninstaller removes them) and launches `notepadrs.exe "%1"`.
+- **macOS**: `Info.plist` declares text/source types plus `public.data` with
+  `LSHandlerRank=Alternate`, so Finder's right-click **Open With** lists NotepadRS for any
+  file. `src/render/macos_open.rs` handles the `application:openURLs:` Apple event and
+  opens the chosen files in the running app (or at launch) via the engine's `DropPaths`
+  action.
+
 ```bash
 # Linux: Ubuntu 20.04 container builds the binary, the .deb and the tar.gz/zip archives
 bash scripts/package-deb-docker.sh 0.1.0 dist target-linux

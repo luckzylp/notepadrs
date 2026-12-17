@@ -868,6 +868,27 @@ fn traffic_lights_hover_in_inactive_window_and_after_lost_button_release() {
 }
 
 #[test]
+fn packaging_registers_file_open_context_menus_for_all_platforms() {
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let desktop = std::fs::read_to_string(root.join("packaging/linux/notepadrs.desktop"))
+        .expect("linux desktop entry");
+    assert!(desktop.contains("Exec=notepadrs %F"));
+    assert!(desktop.contains("MimeType=text/plain;"));
+    assert!(desktop.contains("application/octet-stream;"));
+
+    let iss = std::fs::read_to_string(root.join("packaging/windows/notepadrs.iss"))
+        .expect("windows installer script");
+    assert!(iss.contains(r"Software\Classes\*\shell\NotepadRS"));
+    assert!(iss.contains(r#""""{app}\notepadrs.exe"" ""%1""""#));
+    assert!(iss.contains("Tasks: filecontextmenu"));
+
+    let plist =
+        std::fs::read_to_string(root.join("packaging/macos/Info.plist")).expect("macOS Info.plist");
+    assert!(plist.contains("public.plain-text"));
+    assert!(plist.contains("public.data"));
+}
+
+#[test]
 fn right_click_title_bar_requests_native_window_menu() {
     use egui::{Event, PointerButton, Pos2};
     init_env();

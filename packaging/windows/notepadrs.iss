@@ -78,6 +78,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "filecontextmenu"; Description: "Add 'Open with NotepadRS' to the file context menu"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 Source: "{#SourceDir}\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -89,6 +90,11 @@ Source: "{#RepoRoot}\samples\*"; DestDir: "{app}\samples"; Flags: ignoreversion 
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\notepadrs.ico"
 Name: "{group}\{cm:UninstallProgram,{#MyAppName}}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\notepadrs.ico"; Tasks: desktopicon
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\*\shell\NotepadRS"; ValueType: string; ValueData: "Open with NotepadRS"; Flags: uninsdeletekey; Tasks: filecontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\NotepadRS"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\notepadrs.exe,0"; Flags: uninsdeletevalue; Tasks: filecontextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\NotepadRS\command"; ValueType: string; ValueData: """{app}\notepadrs.exe"" ""%1"""; Flags: uninsdeletekey; Tasks: filecontextmenu
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent

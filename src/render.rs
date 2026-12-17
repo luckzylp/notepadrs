@@ -9,6 +9,8 @@
 
 pub mod cpu;
 pub mod gpu;
+#[cfg(target_os = "macos")]
+mod macos_open;
 pub mod software;
 
 use crate::app::Action;
@@ -16,6 +18,7 @@ use crate::core::settings::RendererKind;
 use crate::engine::Engine;
 use crate::ui::UiLocal;
 use egui::epaint::ClippedPrimitive;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
@@ -427,7 +430,7 @@ impl Runner {
     }
 }
 
-impl ApplicationHandler for Runner {
+impl ApplicationHandler<Vec<PathBuf>> for Runner {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -435,6 +438,14 @@ impl ApplicationHandler for Runner {
         if let Err(err) = self.create_window(event_loop) {
             eprintln!("notepadrs: {err}");
             event_loop.exit();
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, paths: Vec<PathBuf>) {
+        if !paths.is_empty() {
+            // Finder's "Open With NotepadRS" / double-click documents arrive as Apple
+            // events on macOS and are forwarded here through the event loop proxy.
+            self.engine.send(Action::DropPaths(paths));
         }
     }
 
@@ -537,7 +548,11 @@ pub fn run(
     mode: RendererKind,
     config: RunConfig,
 ) -> Result<(), String> {
-    let event_loop = EventLoop::new().map_err(|e| format!("cannot create event loop: {e}"))?;
+    let event_loop = EventLoop::<Vec<PathBuf>>::with_user_event()
+        .build()
+        .map_err(|e| format!("cannot create event loop: {e}"))?;
+    #[cfg(target_os = "macos")]
+    macos_open::install(event_loop.create_proxy());
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut local = UiLocal::default();
     local.chrome =

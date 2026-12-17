@@ -4,6 +4,9 @@ NotepadRS for macOS 15 (Apple Silicon arm64, Intel x86_64 and universal)
 1. Drag "NotepadRS" into the Applications folder (or run the .pkg installer,
    which copies it to /Applications).
 2. Launch it from Applications (or Spotlight).
+3. Right-click any file in Finder and choose "Open With" → "NotepadRS" (or
+   "Other..." → NotepadRS). Files open in the running NotepadRS window, or
+   launch the app with those files.
 
 Use the matching download for your Mac:
   - macOS 15 arm64      — Apple Silicon (M1/M2/M3/M4)
