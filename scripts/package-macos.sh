@@ -47,10 +47,16 @@ BUNDLE_ID="io.github.luckzylp.notepadrs"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
+NUM_VERSION="$(printf '%s' "$VERSION" | grep -oE '^[0-9]+(\.[0-9]+)*' || true)"
+if [ -z "$NUM_VERSION" ]; then
+  NUM_VERSION="0.0.0"
+fi
+
 APP="$WORK/${APP_NAME}.app"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/samples"
 install -m 0755 "$BINARY" "$APP/Contents/MacOS/notepadrs"
-sed "s/__VERSION__/${VERSION}/g" "$REPO_ROOT/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
+sed -e "s/__VERSION__/${VERSION}/g" -e "s/__BUILD__/${NUM_VERSION}/g" \
+  "$REPO_ROOT/packaging/macos/Info.plist" > "$APP/Contents/Info.plist"
 install -m 0644 "$REPO_ROOT/packaging/icons/notepadrs.icns" "$APP/Contents/Resources/notepadrs.icns"
 install -m 0644 "$REPO_ROOT/README.md" "$APP/Contents/Resources/README.md"
 cp -R "$REPO_ROOT/samples/." "$APP/Contents/Resources/samples/"
@@ -75,7 +81,7 @@ if command -v pkgbuild >/dev/null 2>&1; then
     --component "$APP" \
     --install-location /Applications \
     --identifier "$BUNDLE_ID" \
-    --version "$VERSION" \
+    --version "$NUM_VERSION" \
     "$PKG_FILE"
   echo "created $PKG_FILE"
 fi

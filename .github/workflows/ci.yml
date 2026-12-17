@@ -116,7 +116,16 @@ jobs:
         if: runner.os == 'macOS'
         timeout-minutes: 5
         shell: bash
-        run: bash scripts/package-macos.sh "0.0.0-ci" target/notepadrs-universal dist-ci universal
+        run: |
+          set -euo pipefail
+          LOG="$RUNNER_TEMP/package-macos.log"
+          if ! bash -x scripts/package-macos.sh "0.0.0" target/notepadrs-universal dist-ci universal >"$LOG" 2>&1; then
+            tail -n 25 "$LOG" | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+          tail -n 10 "$LOG"
 
       - name: Window smoke test — Xvfb (Linux, best effort)
         if: runner.os == 'Linux'
