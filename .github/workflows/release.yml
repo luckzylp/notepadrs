@@ -77,6 +77,13 @@ jobs:
             target/notepadrs-arm64 \
             -output target/notepadrs-universal
           lipo -info target/notepadrs-x86_64 target/notepadrs-arm64 target/notepadrs-universal
+          # The macOS runners have a small system volume; drop the multi-GB
+          # Cargo target directory before building the disk images so hdiutil
+          # has room for its temporary files.
+          mkdir -p packaging-bin
+          mv target/notepadrs-x86_64 target/notepadrs-arm64 target/notepadrs-universal packaging-bin/
+          rm -rf target
+          df -h / || true
 
       - name: Package archives (tar.gz + zip)
         shell: bash
@@ -84,7 +91,7 @@ jobs:
           set -euo pipefail
           if [ "$RUNNER_OS" = "macOS" ]; then
             for arch in x86_64 arm64 universal; do
-              bash scripts/package-archives.sh "$VERSION" "macos15-$arch" "target/notepadrs-$arch" dist
+              bash scripts/package-archives.sh "$VERSION" "macos15-$arch" "packaging-bin/notepadrs-$arch" dist
             done
           else
             bash scripts/package-archives.sh "$VERSION" "${{ matrix.platform }}" "${{ matrix.binary }}" dist
@@ -139,8 +146,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          df -h / || true
           for arch in x86_64 arm64 universal; do
-            bash scripts/package-macos.sh "$VERSION" "target/notepadrs-$arch" dist "$arch"
+            bash scripts/package-macos.sh "$VERSION" "packaging-bin/notepadrs-$arch" dist "$arch"
           done
 
       - name: List release files
