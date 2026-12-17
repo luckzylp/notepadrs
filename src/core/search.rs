@@ -81,7 +81,9 @@ impl SearchEngine {
         })
     }
 
-    /// All non-empty matches in `text`, converted to char indices.
+    /// All matches in `text`, converted to char indices. Zero-length matches (for
+    /// example `^`, `$` or `\b`) are included so regex replacements can insert text
+    /// at those positions.
     pub fn find_all(&self, text: &str, limit: usize) -> Vec<Match> {
         let mut out = Vec::new();
         if text.is_empty() {
@@ -89,9 +91,6 @@ impl SearchEngine {
         }
         let map = char_to_byte_map(text);
         for m in self.re.find_iter(text) {
-            if m.start() == m.end() {
-                continue;
-            }
             out.push(Match {
                 start: byte_to_char(&map, m.start()),
                 end: byte_to_char(&map, m.end()),
@@ -109,9 +108,10 @@ impl SearchEngine {
     // Streaming (chunked) search over a `Rope` for large documents
     // ------------------------------------------------------------------
 
-    /// Find all non-empty matches in a rope without materializing the whole text.
-    /// Literal queries are matched exactly across chunk boundaries; regex queries are
-    /// scanned in large overlapping blocks (8 MiB+ ropes) so memory stays bounded.
+    /// Find all matches in a rope without materializing the whole text (zero-length
+    /// matches are included). Literal queries are matched exactly across chunk
+    /// boundaries; regex queries are scanned in large overlapping blocks (8 MiB+ ropes)
+    /// so memory stays bounded.
     pub fn find_all_rope(&self, rope: &Rope, limit: usize) -> Vec<Match> {
         let mut out = Vec::new();
         self.scan_rope(rope, None, limit, &mut |m, _| out.push(m));
@@ -143,8 +143,9 @@ impl SearchEngine {
         if let Some(caps) = self.re.captures(&slice) {
             if let Some(g0) = caps.get(0) {
                 if g0.start() == 0 && g0.end() == slice.len() {
+                    let template = unescape_replacement(replacement);
                     let mut out = String::new();
-                    caps.expand(replacement, &mut out);
+                    caps.expand(&template, &mut out);
                     return out;
                 }
             }
@@ -154,7 +155,8 @@ impl SearchEngine {
 
     fn expand_for_caps(&self, caps: &Captures<'_>, replacement: &str) -> String {
         if self.regex_mode {
-            expand_caps(caps, replacement)
+            let template = unescape_replacement(replacement);
+            expand_caps(caps, &template)
         } else {
             replacement.to_string()
         }
@@ -279,7 +281,8 @@ impl SearchEngine {
         let mut window = String::new();
         let mut win_start_byte = 0usize;
         let mut win_start_char = 0usize;
-        let mut last_end_byte = 0usize;
+        // Global byte offset: the next accepted match must start at or after it.
+        let mut min_start_byte = 0usize;
         let mut eof = false;
         let mut force_pull = false;
         let mut count = 0usize;
@@ -311,17 +314,12 @@ impl SearchEngine {
             let mut drop_local = boundary;
             let mut char_cursor_local = 0usize;
             let mut char_cursor = win_start_char;
-            let mut skip_local = last_end_byte
-                .saturating_sub(win_start_byte)
-                .min(window.len());
-            while skip_local < window.len() && !window.is_char_boundary(skip_local) {
-                skip_local += 1;
-            }
             for caps in self.re.captures_iter(&window) {
                 let Some(m) = caps.get(0) else { continue };
                 let ls = m.start();
                 let le = m.end();
-                if ls == le || ls < skip_local {
+                let g_start = win_start_byte + ls;
+                if g_start < min_start_byte {
                     continue;
                 }
                 if le > boundary && !eof {
@@ -334,12 +332,13 @@ impl SearchEngine {
                 let matched_chars = m.as_str().chars().count();
                 char_cursor_local = ls;
                 char_cursor = start_char;
-                let g_start = win_start_byte + ls;
                 let g_end = win_start_byte + le;
                 let rep = replacement
                     .map(|r| self.expand_for_caps(&caps, r))
                     .unwrap_or_default();
-                last_end_byte = g_end;
+                // A zero-length match must advance by at least one byte so the next
+                // window does not accept the same empty match again.
+                min_start_byte = if ls == le { g_end + 1 } else { g_end };
                 on(
                     Match {
                         start: start_char,
@@ -356,6 +355,12 @@ impl SearchEngine {
             }
             if eof {
                 break;
+            }
+            // Start the next window on a line boundary so `^`, `$` and `\b` see the
+            // same context as they do in the full text (the local haystack start must
+            // not act as an extra anchor).
+            if let Some(rel) = window[..drop_local.min(window.len())].rfind('\n') {
+                drop_local = rel + 1;
             }
             if drop_local == 0 {
                 force_pull = true;
@@ -379,9 +384,6 @@ impl SearchEngine {
         let mut char_cursor = 0usize;
         for caps in self.re.captures_iter(text) {
             let Some(m) = caps.get(0) else { continue };
-            if m.start() == m.end() {
-                continue;
-            }
             char_cursor += text[char_cursor_byte..m.start()].chars().count();
             let start_char = char_cursor;
             let matched_chars = m.as_str().chars().count();
@@ -412,11 +414,12 @@ impl SearchEngine {
         if !self.regex_mode {
             return replacement.to_string();
         }
+        let template = unescape_replacement(replacement);
         for caps in self.re.captures_iter(text) {
             if let Some(g) = caps.get(0) {
                 if g.start() == m.start_byte && g.end() == m.end_byte {
                     let mut out = String::new();
-                    caps.expand(replacement, &mut out);
+                    caps.expand(&template, &mut out);
                     return out;
                 }
             }
@@ -436,15 +439,13 @@ impl SearchEngine {
             return out;
         }
         let map = char_to_byte_map(text);
+        let template = unescape_replacement(replacement);
         let mut buf = String::new();
         for caps in self.re.captures_iter(text) {
             let Some(m) = caps.get(0) else { continue };
-            if m.start() == m.end() {
-                continue;
-            }
             let new_text = if self.regex_mode {
                 buf.clear();
-                caps.expand(replacement, &mut buf);
+                caps.expand(&template, &mut buf);
                 buf.clone()
             } else {
                 replacement.to_string()
@@ -464,6 +465,103 @@ impl SearchEngine {
         }
         out
     }
+}
+
+/// Expand backslash escapes in a regex replacement template.
+///
+/// `\n`, `\r`, `\t`, `\0`, `\\`, `\xHH`, `\uHHHH` and `\u{...}` become their
+/// characters; `\$` becomes a literal `$`; any other `\x` sequence is kept verbatim.
+/// Runs on the template before capture groups are expanded, so backslashes that come
+/// from captured text are never rewritten.
+fn unescape_replacement(src: &str) -> String {
+    if !src.contains('\\') {
+        return src.to_string();
+    }
+    let chars: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\\' || i + 1 >= chars.len() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        match chars[i + 1] {
+            'n' => {
+                out.push('\n');
+                i += 2;
+            }
+            'r' => {
+                out.push('\r');
+                i += 2;
+            }
+            't' => {
+                out.push('\t');
+                i += 2;
+            }
+            '0' => {
+                out.push('\0');
+                i += 2;
+            }
+            '\\' => {
+                out.push('\\');
+                i += 2;
+            }
+            '$' => {
+                // The regex crate writes a literal `$` as `$$` in expansions.
+                out.push_str("$$");
+                i += 2;
+            }
+            'x' => {
+                if let Some((ch, used)) = parse_hex_escape(&chars[i + 2..], 2) {
+                    out.push(ch);
+                    i += 2 + used;
+                } else {
+                    out.push('\\');
+                    i += 1;
+                }
+            }
+            'u' => {
+                if i + 2 < chars.len() && chars[i + 2] == '{' {
+                    let closed = chars[i + 3..].iter().position(|&ch| ch == '}');
+                    let parsed = closed.and_then(|end| {
+                        let hex: String = chars[i + 3..i + 3 + end].iter().collect();
+                        let value = u32::from_str_radix(&hex, 16).ok()?;
+                        let ch = char::from_u32(value)?;
+                        Some((ch, end + 2))
+                    });
+                    if let Some((ch, used)) = parsed {
+                        out.push(ch);
+                        i += 2 + used;
+                    } else {
+                        out.push('\\');
+                        i += 1;
+                    }
+                } else if let Some((ch, used)) = parse_hex_escape(&chars[i + 2..], 4) {
+                    out.push(ch);
+                    i += 2 + used;
+                } else {
+                    out.push('\\');
+                    i += 1;
+                }
+            }
+            _ => {
+                out.push('\\');
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn parse_hex_escape(chars: &[char], digits: usize) -> Option<(char, usize)> {
+    if chars.len() < digits || !chars[..digits].iter().all(|c| c.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex: String = chars[..digits].iter().collect();
+    let value = u32::from_str_radix(&hex, 16).ok()?;
+    char::from_u32(value).map(|ch| (ch, digits))
 }
 
 fn expand_caps(caps: &Captures<'_>, replacement: &str) -> String {
@@ -741,13 +839,99 @@ mod tests {
     }
 
     #[test]
-    fn zero_length_matches_are_ignored() {
+    fn zero_length_matches_are_supported() {
         let opts = SearchOptions {
             regex: true,
-            ..Default::default()
+            case_sensitive: true,
+            whole_word: false,
         };
-        let eng = SearchEngine::new(r"a*", opts).unwrap();
-        let ms = eng.find_all("bbb", MATCH_LIMIT);
-        assert!(ms.is_empty());
+        let eng = SearchEngine::new(r"^", opts).unwrap();
+        let text = "one\ntwo\nthree";
+        let ms = eng.find_all(text, MATCH_LIMIT);
+        let spans: Vec<(usize, usize)> = ms.iter().map(|m| (m.start, m.end)).collect();
+        assert_eq!(spans, vec![(0, 0), (4, 4), (8, 8)]);
+        let reps = eng.replacements(text, "> ", MATCH_LIMIT);
+        assert_eq!(reps.len(), 3);
+        assert!(reps.iter().all(|(m, r)| m.start == m.end && r == "> "));
+        assert_eq!(
+            eng.expand_at(text, &ms[1], "> "),
+            "> ",
+            "empty matches expand their replacement too"
+        );
+
+        // A pattern that matches empty at every position is found at each boundary.
+        let eng = SearchEngine::new(r"x*", opts).unwrap();
+        let ms = eng.find_all("ab", MATCH_LIMIT);
+        assert_eq!(ms.len(), 3);
+        assert_eq!(
+            ms.iter().map(|m| m.start).collect::<Vec<_>>(),
+            vec![0, 1, 2]
+        );
+
+        // Word boundaries are zero-length too.
+        let eng = SearchEngine::new(r"\b", opts).unwrap();
+        let ms = eng.find_all("hi there", MATCH_LIMIT);
+        assert_eq!(ms.len(), 4);
+    }
+
+    #[test]
+    fn regex_replacement_escapes_and_literal_dollar() {
+        let opts = SearchOptions {
+            regex: true,
+            case_sensitive: true,
+            whole_word: false,
+        };
+        let eng = SearchEngine::new(r"(\w+)", opts).unwrap();
+        let text = "ab cd";
+        let reps = eng.replacements(text, r"[$1]\n\t", MATCH_LIMIT);
+        assert_eq!(reps.len(), 2);
+        assert_eq!(reps[0].1, "[ab]\n\t");
+        assert_eq!(reps[1].1, "[cd]\n\t");
+        // `\$` yields a literal dollar; `$$` works as well.
+        assert_eq!(eng.replacements(text, r"\$1", MATCH_LIMIT)[0].1, "$1");
+        assert_eq!(eng.replacements(text, r"$$1", MATCH_LIMIT)[0].1, "$1");
+        // `\\` before a group keeps a literal backslash before the expansion.
+        assert_eq!(eng.replacements(text, r"\\$1", MATCH_LIMIT)[0].1, "\\ab");
+        // Escaped backslash followed by `n` stays literal.
+        assert_eq!(eng.replacements(text, r"\\n", MATCH_LIMIT)[0].1, "\\n");
+        // Hex and unicode escapes.
+        let one = SearchEngine::new("a", opts).unwrap();
+        assert_eq!(
+            one.replacements("a", r"\x41\u0042\u{43}", MATCH_LIMIT)[0].1,
+            "ABC"
+        );
+        // Unknown escapes are kept verbatim.
+        assert_eq!(one.replacements("a", r"\q", MATCH_LIMIT)[0].1, r"\q");
+        // Backslashes produced by captured text are not rewritten.
+        let cap = SearchEngine::new(r"(a)", opts).unwrap();
+        assert_eq!(cap.replacements("a", r"<$1\n>", MATCH_LIMIT)[0].1, "<a\n>");
+        // Literal mode leaves escapes and dollars untouched.
+        let lit = SearchEngine::new("a", SearchOptions::default()).unwrap();
+        assert_eq!(lit.replacements("a", r"\n$1", MATCH_LIMIT)[0].1, r"\n$1");
+    }
+
+    #[test]
+    fn rope_regex_zero_length_matches_across_chunks() {
+        let mut text = String::new();
+        let mut rows = 0usize;
+        while text.len() < 4_300_000 {
+            text.push_str("0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789\n");
+            rows += 1;
+        }
+        let rope = Rope::from_str(&text);
+        let opts = SearchOptions {
+            regex: true,
+            case_sensitive: true,
+            whole_word: false,
+        };
+        let eng = SearchEngine::new(r"^", opts).unwrap();
+        let via_rope = eng.find_all_rope(&rope, MATCH_LIMIT);
+        let naive = eng.find_all(&text, MATCH_LIMIT);
+        assert!(rows > 1000);
+        assert_eq!(via_rope.len(), rows + 1, "one match per line start");
+        assert_eq!(via_rope, naive);
+        let reps = eng.replacements_in_rope(&rope, "> ", 10);
+        assert_eq!(reps.len(), 10);
+        assert!(reps.iter().all(|(_, r)| r == "> "));
     }
 }

@@ -22,7 +22,7 @@ the built-in software renderer; override it with `--renderer auto|gpu|cpu` or
 | **Print** | Paginated print preview window (line numbers, header, wrapped long lines, multi-page) and OS printing (`notepad /p` on Windows, `lp`/`lpr` on Linux/macOS) |
 | **Hex mode** | Byte-level hex editor with offset/hex/ASCII panes, nibble editing, keyboard navigation; `Ctrl+S` writes raw bytes and re-syncs the text model; binary files open directly in hex mode (16 MiB cap) |
 | **Bookmarks** | `Ctrl+F2` toggle, `F2`/`Shift+F2` next/previous (wrap-around), clear all, accent ribbon markers in the gutter |
-| **Search** | Find/replace bar with `Aa`, `W`, `.*` toggles, capture-group replacement (`$1`, `${name}`), live counter, wrap-around navigation (`Enter`/`F3`/`Shift+F3`); Replace All is one undo step. **Search Results window** (`Ctrl+Shift+L` or the list icon in the Find bar / Search menu) lists every matching line with line number and highlighted match; clicking a row jumps to and selects that match |
+| **Search** | Find/replace bar with `Aa`, `W`, `.*` toggles (`Alt+R` toggles regex), full regular expressions including zero-length matches (`^`, `$`, `\b`), capture-group replacement (`$1`, `${name}`) and replacement escapes (`\n`, `\t`, `\r`, `\0`, `\\`, `\$`, `\xHH`, `\uHHHH`, `\u{...}`), live counter, wrap-around navigation (`Enter`/`F3`/`Shift+F3`); Replace All is one undo step. **Search Results window** (`Ctrl+Shift+L` or the list icon in the Find bar / Search menu) lists every matching line with line number and highlighted match; clicking a row jumps to and selects that match |
 | **Markdown preview** | Side-by-side live preview for `.md` / `.markdown` files (`Ctrl+Shift+V`, eye icon in the toolbar, or View → Markdown Preview): headings, paragraphs, emphasis/strong/strikethrough, inline code, fenced code blocks, block quotes, nested ordered/unordered/task lists, tables, horizontal rules and links, rendered with the active theme and re-parsed only when the document changes |
 | **Find in Files** | `Ctrl+Shift+F` dialog: folder + extension filter, background worker scan, `file:line:col` + preview results, click to open with the match selected. **Replace in Files**: replacement field + Replace All rewrites every matching file on a background thread (regex captures `$1` / `${name}` supported), preserving each file's encoding, BOM and line endings, and reloads clean open tabs afterwards |
 | **Syntax highlighting** | tree-sitter (incremental re-parse on edits) for Rust, Python, JavaScript, TypeScript, JSON, C, C++, Go, Java, Bash, CSS, HTML, Ruby, PHP, C#, YAML, TOML, Lua, Zig; syntect fallback for other languages |
@@ -267,6 +267,7 @@ cargo build --release
 | `Ctrl+Z` `Ctrl+Y` `Ctrl+Shift+Z` | Undo / redo |
 | `Ctrl+X` `Ctrl+C` `Ctrl+V` `Ctrl+A` | Cut / copy / paste / select all |
 | `Ctrl+F` `Ctrl+H` `Ctrl+Shift+F` | Find / replace / Find in Files |
+| `Alt+R` | Toggle regular expression in the Find bar / Find in Files |
 | `Ctrl+Shift+L` | Show all matching lines window |
 | `Ctrl+Shift+V` | Toggle Markdown preview |
 | `F3` `Shift+F3` | Find next / previous |
@@ -301,7 +302,7 @@ cargo run --release --bin notepadrs-bench -- --only render   # startup|io|highli
 ## Testing
 
 ```bash
-cargo test                                   # 111 unit + 19 interaction + 16 feature + large-file + 14 screenshot tests
+cargo test                                   # 117 unit + 20 interaction + 16 feature + large-file + 14 screenshot tests
 cargo test --test screenshots                # writes PNGs to target/screenshots/
 cargo test --test features                   # block/multi-caret/multi-line/fold/print/encoding/fonts/hex/Find in Files/Replace in Files
 ```

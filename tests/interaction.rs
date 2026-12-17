@@ -261,6 +261,69 @@ fn regex_replace_all_with_capture_groups() {
 }
 
 #[test]
+fn regex_zero_length_replace_escapes_and_alt_r() {
+    let opts = notepadrs::core::search::SearchOptions {
+        regex: true,
+        case_sensitive: true,
+        whole_word: false,
+    };
+    // `^` matches at every line start and Replace All prefixes every line.
+    let mut h = boot_with_text("regex_zero.txt", "one\ntwo");
+    cmd(&h, Cmd::Replace);
+    h.frames(2);
+    set_find(&h, "^", "> ", opts);
+    h.frames(2);
+    assert_eq!(h.state().find.error, None);
+    assert_eq!(h.state().find.matches.len(), 2);
+    assert!(h.state().find.matches.iter().all(|m| m.start == m.end));
+    cmd(&h, Cmd::ReplaceAll);
+    h.frames(1);
+    assert_eq!(active_text(&h), "> one\n> two");
+
+    // Replace One steps through zero-length matches instead of sticking.
+    let mut h = boot_with_text("regex_step.txt", "a\nb");
+    cmd(&h, Cmd::Replace);
+    h.frames(2);
+    set_find(&h, "^", "// ", opts);
+    h.frames(2);
+    cmd(&h, Cmd::ReplaceOne);
+    h.frames(1);
+    assert_eq!(
+        active_text(&h),
+        "a\nb",
+        "first Replace One selects the match"
+    );
+    cmd(&h, Cmd::ReplaceOne);
+    h.frames(1);
+    assert_eq!(active_text(&h), "// a\nb");
+    cmd(&h, Cmd::ReplaceOne);
+    h.frames(1);
+    assert_eq!(active_text(&h), "// a\n// b");
+
+    // `\n` / `\t` escapes and capture groups expand in regex replacements.
+    let mut h = boot_with_text("regex_esc.txt", "foo bar");
+    cmd(&h, Cmd::Replace);
+    h.frames(2);
+    set_find(&h, r"(\w+)", r"<$1>\n", opts);
+    h.frames(2);
+    cmd(&h, Cmd::ReplaceAll);
+    h.frames(1);
+    assert_eq!(active_text(&h), "<foo>\n <bar>\n");
+
+    // Alt+R toggles regex mode from the Find bar.
+    let mut h = boot_with_text("regex_key.txt", "a1 b22");
+    cmd(&h, Cmd::Find);
+    h.frames(2);
+    assert!(!h.state().find.opts.regex);
+    h.press_key(Key::R, Modifiers::ALT, None);
+    h.frames(2);
+    assert!(h.state().find.opts.regex);
+    h.press_key(Key::R, Modifiers::ALT, None);
+    h.frames(2);
+    assert!(!h.state().find.opts.regex);
+}
+
+#[test]
 fn goto_line_overlay_jumps_to_line() {
     let mut h = boot_with_text("goto.txt", "one\ntwo\nthree\nfour\nfive");
     h.press_key(Key::G, Modifiers::COMMAND, None);

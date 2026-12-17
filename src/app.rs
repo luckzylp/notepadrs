@@ -1023,45 +1023,51 @@ impl EditorApp {
             let tab = &self.tabs[self.active];
             (tab.doc.cursor, tab.doc.selection())
         };
-        let mut from = match sel {
-            Some((s, e)) => {
-                if let Some(cur) = self.find.current {
-                    if let Some(m) = self.find.matches.get(cur) {
-                        if m.start == s && m.end == e {
-                            if forward {
-                                e
-                            } else {
-                                s
-                            }
-                        } else if forward {
-                            s
-                        } else {
-                            e
-                        }
-                    } else if forward {
-                        s
-                    } else {
-                        e
-                    }
-                } else if forward {
+        let current = self
+            .find
+            .current
+            .and_then(|i| self.find.matches.get(i).cloned());
+        let sel_pair = sel.unwrap_or((cursor, cursor));
+        let at_current = current
+            .as_ref()
+            .is_some_and(|m| m.start == sel_pair.0 && m.end == sel_pair.1);
+        let zero_current = at_current && current.as_ref().is_some_and(|m| m.start == m.end);
+        let (idx, wrapped) = if zero_current {
+            // A zero-length match leaves no selection behind, so advance by index.
+            let len = self.find.matches.len();
+            let cur = self.find.current.unwrap_or(0).min(len - 1);
+            let idx = if forward {
+                (cur + 1) % len
+            } else {
+                (cur + len - 1) % len
+            };
+            let wrapped = if forward { idx <= cur } else { idx >= cur };
+            (idx, wrapped)
+        } else {
+            let from = if at_current {
+                current
+                    .as_ref()
+                    .map(|m| if forward { m.end } else { m.start })
+                    .unwrap_or(cursor)
+            } else if let Some((s, e)) = sel {
+                if forward {
                     s
                 } else {
                     e
                 }
-            }
-            None => cursor,
-        };
-        if !forward && sel.is_none() {
-            from = cursor;
-        }
-        let Some(idx) = next_match(&self.find.matches, from, forward, true) else {
-            return;
-        };
-        let m = self.find.matches[idx].clone();
-        let wrapped = if forward {
-            m.start < from
-        } else {
-            m.end > from
+            } else {
+                cursor
+            };
+            let Some(idx) = next_match(&self.find.matches, from, forward, true) else {
+                return;
+            };
+            let m = &self.find.matches[idx];
+            let wrapped = if forward {
+                m.start < from
+            } else {
+                m.end > from
+            };
+            (idx, wrapped)
         };
         self.select_match(idx);
         if wrapped {
@@ -1089,14 +1095,18 @@ impl EditorApp {
         }
         let matched_now = {
             let tab = &self.tabs[self.active];
-            match (self.find.current, tab.doc.selection()) {
-                (Some(i), Some((s, e))) => self
+            let (s, e) = tab
+                .doc
+                .selection()
+                .unwrap_or((tab.doc.cursor, tab.doc.cursor));
+            match self.find.current {
+                Some(i) => self
                     .find
                     .matches
                     .get(i)
                     .map(|m| m.start == s && m.end == e)
                     .unwrap_or(false),
-                _ => false,
+                None => false,
             }
         };
         if !matched_now {
@@ -1122,7 +1132,19 @@ impl EditorApp {
         self.find.cache_key = None;
         self.refresh_find();
         let from = m.start + inserted_chars;
-        if let Some(j) = next_match(&self.find.matches, from, true, true) {
+        let next_idx = if m.start == m.end && inserted_chars == 0 {
+            // Replacing an empty match with nothing leaves it in place: move on.
+            self.find.matches.iter().position(|x| x.start > m.start).or(
+                if self.find.matches.is_empty() {
+                    None
+                } else {
+                    Some(0)
+                },
+            )
+        } else {
+            next_match(&self.find.matches, from, true, true)
+        };
+        if let Some(j) = next_idx {
             self.select_match(j);
         } else {
             self.find.current = None;

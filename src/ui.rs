@@ -335,6 +335,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Ctrl+A", "Select all"),
     ("Ctrl+F", "Find"),
     ("Ctrl+H", "Find and replace"),
+    ("Alt+R", "Toggle regular expression in the Find bar"),
     ("F3 / Shift+F3", "Find next / previous"),
     ("Ctrl+G", "Go to line"),
     ("Ctrl+D", "Duplicate line"),
@@ -1759,6 +1760,11 @@ impl UiFrame<'_> {
             )
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(6.0, 5.0);
+                let mut changed_opts = false;
+                if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::R)) {
+                    opts.regex = !opts.regex;
+                    changed_opts = true;
+                }
                 ui.horizontal(|ui| {
                     let (r, _) = ui.allocate_exact_size(vec2(20.0, 26.0), Sense::hover());
                     icons::draw_icon(
@@ -1850,7 +1856,6 @@ impl UiFrame<'_> {
                     }
 
                     ui.add_space(4.0);
-                    let mut changed_opts = false;
                     if toggle_chip(ui, "Aa", opts.case_sensitive, "Match case", &palette) {
                         opts.case_sensitive = !opts.case_sensitive;
                         changed_opts = true;
@@ -1859,7 +1864,7 @@ impl UiFrame<'_> {
                         opts.whole_word = !opts.whole_word;
                         changed_opts = true;
                     }
-                    if toggle_chip(ui, ".*", opts.regex, "Regular expression", &palette) {
+                    if toggle_chip(ui, ".*", opts.regex, "Regular expression (Alt+R)", &palette) {
                         opts.regex = !opts.regex;
                         changed_opts = true;
                     }
@@ -1908,7 +1913,7 @@ impl UiFrame<'_> {
                             pending.push(Cmd::ReplaceAll);
                         }
                         ui.label(
-                            RichText::new("Use $1, ${name} for capture groups in regex mode")
+                            RichText::new("Regex: $1 / ${name} groups, \\n \\t \\xHH escapes")
                                 .size(11.0)
                                 .color(palette.text_faint),
                         );
@@ -2846,6 +2851,9 @@ impl UiFrame<'_> {
                 |ui| {
                     let body_w = ui.available_width();
                     ui.spacing_mut().item_spacing = vec2(8.0, 7.0);
+                    if ui.input_mut(|i| i.consume_key(Modifiers::ALT, Key::R)) {
+                        fif.regex = !fif.regex;
+                    }
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Find").size(12.0).color(palette.text_dim));
                         let resp = ui.add(
@@ -2868,7 +2876,8 @@ impl UiFrame<'_> {
                         if toggle_chip(ui, "W", fif.whole_word, "Whole word", &palette) {
                             fif.whole_word = !fif.whole_word;
                         }
-                        if toggle_chip(ui, ".*", fif.regex, "Regular expression", &palette) {
+                        if toggle_chip(ui, ".*", fif.regex, "Regular expression (Alt+R)", &palette)
+                        {
                             fif.regex = !fif.regex;
                         }
                     });
@@ -2877,7 +2886,9 @@ impl UiFrame<'_> {
                         ui.add(
                             egui::TextEdit::singleline(&mut fif.replacement)
                                 .id_salt("fif_replacement")
-                                .hint_text("Replacement text ($1 / ${name} for capture groups)")
+                                .hint_text(
+                                    "Replacement text ($1 / ${name} groups, \\n \\t escapes)",
+                                )
                                 .desired_width((body_w - 66.0).max(160.0))
                                 .margin(Margin::symmetric(8, 6)),
                         );

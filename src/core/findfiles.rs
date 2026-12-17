@@ -219,9 +219,6 @@ pub fn search_folder(req: &FindFilesRequest) -> Result<FindFilesResult, String> 
         let found = engine.find_all_rope(&rope, budget);
         budget = budget.saturating_sub(found.len());
         for m in found {
-            if m.end <= m.start {
-                continue;
-            }
             let line = rope.char_to_line(m.start.min(rope.len_chars()));
             let line_start = rope.line_to_char(line);
             let line_text = rope.line(line).to_string();
@@ -314,7 +311,6 @@ pub fn replace_folder(req: &ReplaceFilesRequest) -> Result<ReplaceFilesResult, S
         let edits: Vec<(usize, usize, String)> = engine
             .replacements_in_rope(&loaded.rope, &req.replacement, limit)
             .into_iter()
-            .filter(|(m, _)| m.end > m.start)
             .map(|(m, text)| (m.start, m.end, text))
             .collect();
         if edits.is_empty() {
@@ -548,6 +544,44 @@ mod tests {
             replacement: "y".into()
         })
         .is_err());
+    }
+
+    #[test]
+    fn replace_folder_regex_zero_length_and_escapes() {
+        let dir = temp_dir("replace_zero");
+        std::fs::write(dir.join("a.txt"), "one\ntwo").unwrap();
+        let opts = SearchOptions {
+            regex: true,
+            case_sensitive: true,
+            whole_word: false,
+        };
+        let req = FindFilesRequest::new(&dir, "^", opts);
+        let res = replace_folder(&ReplaceFilesRequest {
+            find: req,
+            replacement: "> ".into(),
+        })
+        .unwrap();
+        assert_eq!(res.files_changed, 1);
+        assert_eq!(res.replacements, 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "> one\n> two"
+        );
+
+        // Replacement escapes and capture groups work in folder-wide replace too.
+        std::fs::write(dir.join("a.txt"), "foo bar").unwrap();
+        let req = FindFilesRequest::new(&dir, r"(\w+)", opts);
+        let res = replace_folder(&ReplaceFilesRequest {
+            find: req,
+            replacement: r"<$1>\n".into(),
+        })
+        .unwrap();
+        assert_eq!(res.replacements, 2);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "<foo>\n <bar>\n"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

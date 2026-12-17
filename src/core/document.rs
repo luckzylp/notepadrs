@@ -558,6 +558,9 @@ pub struct LineStats {
     pub words: usize,
 }
 
+/// `(caret line/col, anchor line/col)` pair used when remapping through line ops.
+type CaretLineCols = ((usize, usize), Option<(usize, usize)>);
+
 /// Rectangular selection in (line, column) coordinates (column / block mode).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BlockSel {
@@ -1274,7 +1277,7 @@ impl Document {
             return false;
         }
         let old_states = self.caret_states();
-        let old_info: Vec<((usize, usize), Option<(usize, usize)>)> = old_states
+        let old_info: Vec<CaretLineCols> = old_states
             .iter()
             .map(|&(pos, anchor)| {
                 let pc = self.line_col(pos.min(self.len_chars()));
@@ -1498,7 +1501,7 @@ impl Document {
             return false;
         }
         let old_states = self.caret_states();
-        let old_info: Vec<((usize, usize), Option<(usize, usize)>)> = old_states
+        let old_info: Vec<CaretLineCols> = old_states
             .iter()
             .map(|&(pos, anchor)| {
                 (
@@ -1562,7 +1565,7 @@ impl Document {
             return false;
         }
         let old_states = self.caret_states();
-        let old_info: Vec<((usize, usize), Option<(usize, usize)>)> = old_states
+        let old_info: Vec<CaretLineCols> = old_states
             .iter()
             .map(|&(pos, anchor)| {
                 (
