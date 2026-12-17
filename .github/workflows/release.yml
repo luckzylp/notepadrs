@@ -11,104 +11,186 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
 jobs:
   build:
-    name: Build (${{ matrix.target }})
+    name: Build & package (${{ matrix.platform }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
-            target: x86_64-unknown-linux-gnu
-            archive: notepadrs-linux-x86_64.tar.gz
-            binary: target/release/notepadrs
           - os: windows-latest
-            target: x86_64-pc-windows-msvc
-            archive: notepadrs-windows-x86_64.zip
+            platform: windows-x86_64
             binary: target/release/notepadrs.exe
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            archive: notepadrs-macos-arm64.zip
-            binary: target/release/notepadrs
+          - os: macos-15-intel
+            platform: macos-universal
+            binary: target/notepadrs-universal
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux build dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev
-
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.target }}
+          key: ${{ matrix.platform }}
 
-      - name: Build release binary
-        run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Resolve version
+        id: version
         shell: bash
-
-      - name: Package (Linux)
-        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          STAGE="notepadrs-${VERSION}-linux-x86_64"
-          mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/notepadrs" "$STAGE/"
-          cp README.md "$STAGE/"
-          cp packaging/linux/notepadrs.desktop "$STAGE/"
-          cp -r samples "$STAGE/samples"
-          tar -czf "${{ matrix.archive }}" "$STAGE"
-        env:
-          TARGET: ${{ matrix.target }}
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "Packaging NotepadRS $VERSION for ${{ matrix.platform }}"
 
-      - name: Package (Windows)
+      - name: Build release binary (Windows)
         if: runner.os == 'Windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          STAGE="notepadrs-${VERSION}-windows-x86_64"
-          mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/notepadrs.exe" "$STAGE/"
-          cp README.md "$STAGE/"
-          cp -r samples "$STAGE/samples"
-          7z a "${{ matrix.archive }}" "$STAGE"
-        env:
-          TARGET: ${{ matrix.target }}
+        run: cargo build --release --locked
 
-      - name: Package (macOS)
+      - name: Build universal release binary (macOS 15, x86_64 + arm64)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          STAGE="notepadrs-${VERSION}-macos-arm64"
-          mkdir -p "$STAGE"
-          cp "target/${TARGET}/release/notepadrs" "$STAGE/"
-          cp README.md "$STAGE/"
-          cp -r samples "$STAGE/samples"
-          zip -r "${{ matrix.archive }}" "$STAGE"
-        env:
-          TARGET: ${{ matrix.target }}
+          rustup target add x86_64-apple-darwin aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          lipo -create \
+            target/x86_64-apple-darwin/release/notepadrs \
+            target/aarch64-apple-darwin/release/notepadrs \
+            -output target/notepadrs-universal
+          lipo -info target/notepadrs-universal
 
-      - name: Upload build artifact
+      - name: Package archives (tar.gz + zip)
+        shell: bash
+        run: bash scripts/package-archives.sh "$VERSION" "${{ matrix.platform }}" "${{ matrix.binary }}" dist
+
+      - name: Build Windows installer (Inno Setup)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ISCC=""
+          for candidate in \
+            "/c/Program Files (x86)/Inno Setup 7/ISCC.exe" \
+            "/c/Program Files/Inno Setup 7/ISCC.exe" \
+            "/c/Program Files (x86)/Inno Setup 6/ISCC.exe" \
+            "/c/Program Files/Inno Setup 6/ISCC.exe"; do
+            if [ -x "$candidate" ]; then
+              ISCC="$candidate"
+              break
+            fi
+          done
+          if [ -z "$ISCC" ] && command -v iscc >/dev/null 2>&1; then
+            ISCC="$(command -v iscc)"
+          fi
+          if [ -z "$ISCC" ]; then
+            echo "Inno Setup not found, installing Inno Setup 6.7.4 into the workspace"
+            INNO_HOME="$PWD/target/inno-setup"
+            mkdir -p "$INNO_HOME"
+            curl -fsSL -o "$PWD/target/innosetup-setup.exe" \
+              "https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe"
+            SETUP_WIN="$(cygpath -w "$PWD/target/innosetup-setup.exe")"
+            MSYS_NO_PATHCONV=1 "$SETUP_WIN" \
+              /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /SP- \
+              "/DIR=$(cygpath -w "$INNO_HOME")"
+            ISCC="$INNO_HOME/ISCC.exe"
+          fi
+          VERSION_NUM="$(printf '%s' "$VERSION" | grep -oE '^[0-9]+(\.[0-9]+)*' || echo 0.0.0)"
+          REPO_WIN="$(cygpath -w "$PWD")"
+          SRC_WIN="$(cygpath -w "$PWD/target/release")"
+          OUT_WIN="$(cygpath -w "$PWD/dist")"
+          MSYS_NO_PATHCONV=1 "$ISCC" packaging/windows/notepadrs.iss \
+            "/DAppVersion=$VERSION" \
+            "/DVersionNum=$VERSION_NUM" \
+            "/DSourceDir=$SRC_WIN" \
+            "/DOutputDir=$OUT_WIN" \
+            "/DRepoRoot=$REPO_WIN"
+
+      - name: Build macOS installer (.dmg + .pkg)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: bash scripts/package-macos.sh "$VERSION" "${{ matrix.binary }}" dist universal
+
+      - name: List release files
+        shell: bash
+        run: ls -lh dist
+
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.archive }}
-          path: ${{ matrix.archive }}
+          name: notepadrs-${{ steps.version.outputs.version }}-${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+
+  deb:
+    name: Linux packages (Ubuntu 20.04 container)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          else
+            VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Build Linux binary, .deb and archives in Ubuntu 20.04 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() { sudo chown -R "$(id -u):$(id -g)" dist-deb target-linux 2>/dev/null || true; }
+          trap cleanup EXIT
+          mkdir -p dist-deb target-linux
+          docker run --rm \
+            -v "$PWD":/src \
+            -w /src \
+            -v "$PWD/dist-deb":/out \
+            -v "$PWD/target-linux":/target \
+            -e VERSION="$VERSION" \
+            -e OUT_DIR=/out \
+            -e CARGO_TARGET_DIR=/target \
+            ubuntu:20.04 \
+            bash scripts/deb-container-build.sh
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: notepadrs-${{ steps.version.outputs.version }}-linux-x86_64
+          path: dist-deb/*
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [build, deb]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: List release assets
+        run: ls -lh release-assets
 
       - name: Publish GitHub release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
-          files: ${{ matrix.archive }}
+          files: release-assets/*

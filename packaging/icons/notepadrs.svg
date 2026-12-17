@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" role="img" aria-label="NotepadRS">
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3B82F6"/>
+      <stop offset="1" stop-color="#1E40AF"/>
+    </linearGradient>
+  </defs>
+  <rect x="10.24" y="10.24" width="235.52" height="235.52" rx="52.48" fill="url(#tile)"/>
+  <g fill="#FFFFFF">
+    <path d="M69.12 58.88h29.44v138.24H69.12z"/>
+    <path d="M157.44 58.88h29.44v138.24h-29.44z"/>
+    <path d="M76.8 58.88h29.44l65.28 138.24h-29.44z"/>
+  </g>
+</svg>

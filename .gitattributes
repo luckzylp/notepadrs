@@ -1,0 +1,13 @@
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.plist text eol=lf
+*.iss text eol=lf
+packaging/linux/* text eol=lf
+packaging/macos/* text eol=lf
+packaging/windows/* text eol=lf
+packaging/icons/*.svg text eol=lf
+*.png binary
+*.ico binary
+*.icns binary

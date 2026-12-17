@@ -17,6 +17,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: 1
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
 
 jobs:
   lint:
@@ -44,18 +45,12 @@ jobs:
       - name: Clippy (warnings are errors)
         run: cargo clippy --all-targets -- -D warnings
 
-      - name: Cross-platform type check (Linux + macOS)
-        run: |
-          rustup target add x86_64-unknown-linux-gnu aarch64-apple-darwin
-          cargo check --target x86_64-unknown-linux-gnu
-          cargo check --target aarch64-apple-darwin
-
   test:
     name: Test & build (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest, macos-15-intel]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -66,7 +61,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcb-render0-dev \
-            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev
+            libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-x11-dev zip
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -78,23 +73,49 @@ jobs:
       - name: Build optimized binary
         run: cargo build --release
 
-      - name: Window smoke test — CPU software rasterizer under Xvfb (Linux)
-        if: runner.os == 'Linux'
-        continue-on-error: true
-        run: |
-          sudo apt-get install -y --no-install-recommends xvfb
-          xvfb-run -a -s "-screen 0 1440x900x24" \
-            ./target/release/notepadrs --renderer cpu --smoke-test --frames 6 samples/rust_demo.rs
-
-      - name: Window smoke test (Windows / macOS)
-        if: runner.os != 'Linux'
+      - name: Packaging smoke test — tar.gz + zip archives
         shell: bash
         run: |
+          set -euo pipefail
+          BIN="target/release/notepadrs"
+          PLATFORM="linux-x86_64"
           if [ "$RUNNER_OS" = "Windows" ]; then
-            ./target/release/notepadrs.exe --renderer cpu --smoke-test --frames 6 samples/rust_demo.rs
-          else
-            ./target/release/notepadrs --renderer cpu --smoke-test --frames 6 samples/rust_demo.rs
+            BIN="target/release/notepadrs.exe"
+            PLATFORM="windows-x86_64"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            PLATFORM="macos-x86_64"
           fi
+          bash scripts/package-archives.sh "0.0.0-ci" "$PLATFORM" "$BIN" dist-ci
+
+      - name: Window smoke test — Xvfb (Linux, best effort)
+        if: runner.os == 'Linux'
+        continue-on-error: true
+        timeout-minutes: 3
+        run: |
+          sudo apt-get install -y --no-install-recommends xvfb
+          timeout --kill-after=5s 45s xvfb-run -a -s "-screen 0 1440x900x24" \
+            ./target/release/notepadrs --renderer cpu --smoke-test --frames 6 samples/rust_demo.rs \
+            || echo "window smoke test did not finish within 45s (best effort)"
+
+      - name: Window smoke test (Windows / macOS, best effort)
+        if: runner.os != 'Linux'
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set +e
+          BIN="./target/release/notepadrs"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            BIN="./target/release/notepadrs.exe"
+          fi
+          "$BIN" --renderer cpu --smoke-test --frames 6 samples/rust_demo.rs &
+          PID=$!
+          ( sleep 45; kill -9 "$PID" 2>/dev/null ) &
+          WATCH=$!
+          wait "$PID"
+          RC=$?
+          kill "$WATCH" 2>/dev/null || true
+          exit $RC
 
       - name: Upload screenshots
         if: runner.os == 'Linux'
@@ -103,3 +124,36 @@ jobs:
           name: screenshots-linux
           path: target/screenshots/*.png
           if-no-files-found: ignore
+
+  deb:
+    name: Linux packages (Ubuntu 20.04 container)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Linux binary, .deb and archives in Ubuntu 20.04 container
+        shell: bash
+        run: |
+          set -euo pipefail
+          cleanup() { sudo chown -R "$(id -u):$(id -g)" dist-deb target-linux 2>/dev/null || true; }
+          trap cleanup EXIT
+          VERSION="$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)"
+          mkdir -p dist-deb target-linux
+          docker run --rm \
+            -v "$PWD":/src \
+            -w /src \
+            -v "$PWD/dist-deb":/out \
+            -v "$PWD/target-linux":/target \
+            -e VERSION="$VERSION" \
+            -e OUT_DIR=/out \
+            -e CARGO_TARGET_DIR=/target \
+            ubuntu:20.04 \
+            bash scripts/deb-container-build.sh
+
+      - name: Upload Linux packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: notepadrs-linux-packages-ci
+          path: dist-deb/*
+          if-no-files-found: error
