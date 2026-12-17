@@ -47,6 +47,7 @@ cp -R "$REPO_ROOT/samples/." "$STAGE/samples/"
 case "$PLATFORM" in
   linux-*)
     cp "$REPO_ROOT/packaging/linux/notepadrs.desktop" "$STAGE/"
+    cp "$REPO_ROOT/packaging/linux/notepadrs-nautilus.py" "$STAGE/"
     cp "$REPO_ROOT/packaging/linux/copyright" "$STAGE/"
     mkdir -p "$STAGE/icons"
     cp "$REPO_ROOT/packaging/icons/notepadrs.svg" "$STAGE/icons/"

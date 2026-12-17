@@ -876,6 +876,17 @@ fn packaging_registers_file_open_context_menus_for_all_platforms() {
     assert!(desktop.contains("MimeType=text/plain;"));
     assert!(desktop.contains("application/octet-stream;"));
 
+    let nautilus = std::fs::read_to_string(root.join("packaging/linux/notepadrs-nautilus.py"))
+        .expect("nautilus extension");
+    assert!(nautilus.contains("Nautilus.MenuProvider"));
+    assert!(nautilus.contains("\"Open with NotepadRS\""));
+    assert!(nautilus.contains("Nautilus.MenuItem"));
+    assert!(nautilus.contains("Gio.Subprocess.new"));
+    let deb =
+        std::fs::read_to_string(root.join("scripts/package-deb.sh")).expect("debian packager");
+    assert!(deb.contains("nautilus-python/extensions/notepadrs.py"));
+    assert!(deb.contains("python3-nautilus"));
+
     let iss = std::fs::read_to_string(root.join("packaging/windows/notepadrs.iss"))
         .expect("windows installer script");
     assert!(iss.contains(r"Software\Classes\*\shell\NotepadRS"));

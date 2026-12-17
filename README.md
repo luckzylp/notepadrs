@@ -207,7 +207,10 @@ CLI options: `--renderer auto|gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `-
 - **Linux**: `notepadrs.desktop` registers NotepadRS for plain text, Markdown, common
   source/config formats and generic `application/octet-stream` files, so it appears in
   the file manager's right-click **Open With** menu. The `.deb` post-install hook
-  refreshes the desktop/MIME database.
+  refreshes the desktop/MIME database. GNOME Files (Nautilus 3.x/4.x) additionally gets a
+  top-level **Open with NotepadRS** context-menu item for common text MIME types and text
+  extensions through the bundled `nautilus-python` extension; restart Files after
+  installing/upgrading to load it.
 - **Windows**: the Inno Setup installer has a default-checked **Add 'Open with NotepadRS'
   to the file context menu** task. It writes per-user `HKCU\Software\Classes\*\shell\NotepadRS`
   entries (uninstaller removes them) and launches `notepadrs.exe "%1"`.
