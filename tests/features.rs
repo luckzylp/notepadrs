@@ -882,10 +882,37 @@ fn packaging_registers_file_open_context_menus_for_all_platforms() {
     assert!(nautilus.contains("\"Open with NotepadRS\""));
     assert!(nautilus.contains("Nautilus.MenuItem"));
     assert!(nautilus.contains("Gio.Subprocess.new"));
+    assert!(nautilus.contains("application/sql"));
+    assert!(nautilus.contains("application/x-php"));
+
+    let helper = std::fs::read_to_string(root.join("packaging/linux/notepadrs-mime-defaults.py"))
+        .expect("mime defaults helper");
+    for mime in [
+        "text/plain",
+        "text/markdown",
+        "text/x-c++src",
+        "text/rust",
+        "text/x-python",
+        "application/sql",
+        "notepadrs.desktop",
+    ] {
+        assert!(helper.contains(mime), "missing default MIME: {mime}");
+    }
+    let postinst =
+        std::fs::read_to_string(root.join("packaging/linux/postinst")).expect("postinst");
+    let prerm = std::fs::read_to_string(root.join("packaging/linux/prerm")).expect("prerm");
+    assert!(postinst.contains("mimeapps.list"));
+    assert!(postinst.contains("SUDO_USER"));
+    assert!(prerm.contains("mime-defaults.py"));
+    assert!(desktop.contains("text/rust"));
+    assert!(desktop.contains("text/x-cmake"));
+
     let deb =
         std::fs::read_to_string(root.join("scripts/package-deb.sh")).expect("debian packager");
     assert!(deb.contains("nautilus-python/extensions/notepadrs.py"));
     assert!(deb.contains("python3-nautilus"));
+    assert!(deb.contains("usr/lib/notepadrs/mime-defaults.py"));
+    assert!(deb.contains("DEBIAN/prerm"));
 
     let iss = std::fs::read_to_string(root.join("packaging/windows/notepadrs.iss"))
         .expect("windows installer script");

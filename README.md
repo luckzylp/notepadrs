@@ -211,6 +211,11 @@ CLI options: `--renderer auto|gpu|cpu`, `--theme <NAME>`, `--font-size <PT>`, `-
   top-level **Open with NotepadRS** context-menu item for common text MIME types and text
   extensions through the bundled `nautilus-python` extension; restart Files after
   installing/upgrading to load it.
+  The `.deb` also makes NotepadRS the default handler for common text types (`.txt`,
+  `.c`, `.cpp`/`.c++`, `.h`, `.md`, `.rs`, `.py`, `.json`, `.yaml`, `.toml`, `.sh`, …)
+  through `/etc/xdg/mimeapps.list` and the installing user's `~/.config/mimeapps.list`.
+  Nautilus therefore shows **Open With NotepadRS** as its first item and double-click
+  opens text files with NotepadRS; uninstalling removes those entries again.
 - **Windows**: the Inno Setup installer has a default-checked **Add 'Open with NotepadRS'
   to the file context menu** task. It writes per-user `HKCU\Software\Classes\*\shell\NotepadRS`
   entries (uninstaller removes them) and launches `notepadrs.exe "%1"`.

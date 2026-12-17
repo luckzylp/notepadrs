@@ -12,6 +12,7 @@
 #   /usr/bin/notepadrs
 #   /usr/share/applications/notepadrs.desktop
 #   /usr/share/nautilus-python/extensions/notepadrs.py
+#   /usr/lib/notepadrs/mime-defaults.py
 #   /usr/share/icons/hicolor/{scalable,256x256,512x512}/apps/notepadrs.*
 #   /usr/share/doc/notepadrs/{README.md,copyright}
 #
@@ -70,6 +71,7 @@ ROOT="$WORK/${PKG}_${DEB_VERSION}_${ARCH}"
 install -d -m 0755 \
   "$ROOT/DEBIAN" \
   "$ROOT/usr/bin" \
+  "$ROOT/usr/lib/notepadrs" \
   "$ROOT/usr/share/applications" \
   "$ROOT/usr/share/nautilus-python/extensions" \
   "$ROOT/usr/share/icons/hicolor/scalable/apps" \
@@ -80,12 +82,14 @@ install -d -m 0755 \
 install -m 0755 "$BINARY" "$ROOT/usr/bin/notepadrs"
 install -m 0644 "$REPO_ROOT/packaging/linux/notepadrs.desktop" "$ROOT/usr/share/applications/notepadrs.desktop"
 install -m 0644 "$REPO_ROOT/packaging/linux/notepadrs-nautilus.py" "$ROOT/usr/share/nautilus-python/extensions/notepadrs.py"
+install -m 0755 "$REPO_ROOT/packaging/linux/notepadrs-mime-defaults.py" "$ROOT/usr/lib/notepadrs/mime-defaults.py"
 install -m 0644 "$REPO_ROOT/packaging/icons/notepadrs.svg" "$ROOT/usr/share/icons/hicolor/scalable/apps/notepadrs.svg"
 install -m 0644 "$REPO_ROOT/packaging/icons/notepadrs-256.png" "$ROOT/usr/share/icons/hicolor/256x256/apps/notepadrs.png"
 install -m 0644 "$REPO_ROOT/packaging/icons/notepadrs-512.png" "$ROOT/usr/share/icons/hicolor/512x512/apps/notepadrs.png"
 install -m 0644 "$REPO_ROOT/README.md" "$ROOT/usr/share/doc/$PKG/README.md"
 install -m 0644 "$REPO_ROOT/packaging/linux/copyright" "$ROOT/usr/share/doc/$PKG/copyright"
 install -m 0755 "$REPO_ROOT/packaging/linux/postinst" "$ROOT/DEBIAN/postinst"
+install -m 0755 "$REPO_ROOT/packaging/linux/prerm" "$ROOT/DEBIAN/prerm"
 install -m 0755 "$REPO_ROOT/packaging/linux/postrm" "$ROOT/DEBIAN/postrm"
 
 INSTALLED_SIZE="$(du -sk "$ROOT/usr" | cut -f1)"
@@ -98,7 +102,7 @@ Priority: optional
 Architecture: $ARCH
 Maintainer: NotepadRS contributors <noreply@users.noreply.github.com>
 Installed-Size: $INSTALLED_SIZE
-Depends: libc6 (>= 2.31), libgcc-s1, libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, python3-nautilus
+Depends: libc6 (>= 2.31), libgcc-s1, libx11-6, libxcursor1, libxrandr2, libxi6, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, python3, python3-nautilus
 Recommends: libgl1, libegl1, libvulkan1, libfontconfig1, libfreetype6
 Homepage: https://github.com/luckzylp/notepadrs
 Description: modern native text editor with a fast native UI

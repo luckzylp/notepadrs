@@ -8,4 +8,21 @@ if [ -x /usr/bin/update-desktop-database ] && [ -d /usr/share/applications ]; th
     update-desktop-database -q /usr/share/applications >/dev/null 2>&1 || true
 fi
 
+# Make NotepadRS the default handler for common text files. Nautilus derives its
+# first "Open With <app>" item from this default, and double-click uses it too.
+HELPER=/usr/lib/notepadrs/mime-defaults.py
+if [ -f "$HELPER" ] && command -v python3 >/dev/null 2>&1; then
+    python3 "$HELPER" install /etc/xdg/mimeapps.list >/dev/null 2>&1 || true
+    user="${SUDO_USER:-}"
+    if [ -z "$user" ] && [ -n "${PKEXEC_UID:-}" ]; then
+        user="$(getent passwd "$PKEXEC_UID" 2>/dev/null | cut -d: -f1)"
+    fi
+    if [ -n "$user" ] && [ "$user" != "root" ]; then
+        home="$(getent passwd "$user" 2>/dev/null | cut -d: -f6)"
+        if [ -n "$home" ] && [ -d "$home" ]; then
+            python3 "$HELPER" install "$home/.config/mimeapps.list" "$user" >/dev/null 2>&1 || true
+        fi
+    fi
+fi
+
 exit 0
