@@ -13,7 +13,11 @@ pub struct GpuBackend {
 }
 
 impl GpuBackend {
-    pub fn new(ctx: &egui::Context, window: &Arc<Window>) -> Result<Self, String> {
+    pub fn new(
+        ctx: &egui::Context,
+        window: &Arc<Window>,
+        transparent: bool,
+    ) -> Result<Self, String> {
         let config = egui_wgpu::WgpuConfiguration {
             wgpu_setup: egui_wgpu::WgpuSetup::from_display_handle(window.clone()),
             ..Default::default()
@@ -24,10 +28,14 @@ impl GpuBackend {
             dithering: true,
             predictable_texture_filtering: false,
         };
+        // When the window is transparent (rounded corners on Linux Wayland/X11 and
+        // macOS), ask egui-wgpu for a pre-multiplied alpha swapchain so the corner
+        // pixels outside the rounded shape are composited by the desktop instead of
+        // being forced opaque.
         let mut painter = pollster::block_on(egui_wgpu::winit::Painter::new(
             ctx.clone(),
             config,
-            false,
+            transparent,
             options,
         ));
         pollster::block_on(painter.set_window(egui::ViewportId::ROOT, Some(window.clone())))

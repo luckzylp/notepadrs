@@ -674,9 +674,10 @@ fn dialog_close_button_follows_gnome_traffic_lights() {
         .ctx
         .memory(|m| m.area_rect(id))
         .expect("find in files dialog rect");
-    // GNOME's left-side layout with traffic-light circles: close is a 26 px slot on
-    // the left of the compact header, circle centred at +13 / +17.
-    h.click(r.left() + 13.0, r.top() + 17.0);
+    // GNOME's left-side layout with Chrome-style round controls: close occupies the
+    // compact slot on the left of the header, centred horizontally in that slot.
+    let half = WindowButtonStyle::TrafficLights.slot_width() / 2.0;
+    h.click(r.left() + half, r.top() + 17.0);
     h.frames(2);
     assert!(
         !h.local.fif.open,

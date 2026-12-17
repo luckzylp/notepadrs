@@ -98,6 +98,14 @@ impl Runner {
         if let Some(icon) = make_icon(&palette) {
             attrs = attrs.with_window_icon(Some(icon));
         }
+        // X11 WM_CLASS and the Wayland xdg_toplevel app_id must match the installed
+        // desktop entry (`notepadrs.desktop`) so GNOME Shell/Dock shows the app icon
+        // instead of the generic gear and groups windows with the launcher.
+        #[cfg(target_os = "linux")]
+        {
+            use winit::platform::wayland::WindowAttributesExtWayland;
+            attrs = attrs.with_name("notepadrs", "notepadrs");
+        }
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
@@ -118,7 +126,7 @@ impl Runner {
         // to the CPU rasterizer when no usable adapter is available.
         let (backend, actual_mode, info) = match self.mode {
             RendererKind::Auto | RendererKind::Gpu => {
-                match gpu::GpuBackend::new(&self.ctx, &window) {
+                match gpu::GpuBackend::new(&self.ctx, &window, transparent) {
                     Ok(gpu) => {
                         let info = gpu.info();
                         (Backend::Gpu(gpu), RendererKind::Gpu, info)

@@ -34,9 +34,11 @@ impl WindowButton {
 /// Visual style of the window control buttons.
 ///
 /// * `Standard` — rectangular title-bar buttons with a line glyph (Windows / KDE / XFCE).
-/// * `TrafficLights` — three coloured circles (red close, yellow minimize, green
-///   maximize/restore) used automatically on GNOME sessions, matching the macOS-style
-///   "traffic light" controls GNOME users expect from the system's rounded header bars.
+/// * `TrafficLights` — GNOME/Adwaita-style round symbolic controls used automatically on
+///   GNOME sessions. On Linux Wayland GNOME they follow the behaviour of Chrome's
+///   client-side decorations: flat monochrome minimise/maximise/close glyphs at rest,
+///   a circular neutral background on hover/press and a red circle with a white cross
+///   when the close button is hovered or pressed.
 ///
 /// Placement is still controlled by [`ButtonLayout`] (so GNOME's left/right button
 /// setting keeps working); `NOTEPADRS_BUTTON_STYLE=traffic|standard` overrides detection.
@@ -57,7 +59,7 @@ impl WindowButtonStyle {
     pub fn slot_width(self) -> f32 {
         match self {
             WindowButtonStyle::Standard => 46.0,
-            WindowButtonStyle::TrafficLights => 26.0,
+            WindowButtonStyle::TrafficLights => 28.0,
         }
     }
 
@@ -90,6 +92,52 @@ impl WindowButtonStyle {
             on_gnome_session(),
         )
     }
+}
+
+/// Default rounded-corner radius in logical pixels (outside GNOME Wayland).
+pub const CORNER_RADIUS_DEFAULT: f32 = 10.0;
+/// Rounded-corner radius used on Linux Wayland GNOME, matching GNOME/Chrome (12 px).
+pub const CORNER_RADIUS_GNOME_WAYLAND: f32 = 12.0;
+
+/// True when the session is a Wayland session (Linux only).
+pub fn on_wayland_session() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(v) = std::env::var("XDG_SESSION_TYPE") {
+            if v.eq_ignore_ascii_case("wayland") {
+                return true;
+            }
+        }
+        std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        false
+    }
+}
+
+/// True when running on GNOME under Wayland (the Chrome-aligned chrome target).
+pub fn on_wayland_gnome_session() -> bool {
+    on_wayland_session() && on_gnome_session()
+}
+
+/// Pure corner-radius policy for the frameless window.
+///
+/// Linux Wayland GNOME displays 12 px corners like Chrome/GNOME; other platforms keep
+/// 10 px. Corners are square when rounding is disabled or while the window is maximized.
+pub fn window_corner_radius(rounded: bool, maximized: bool, wayland_gnome: bool) -> f32 {
+    if !rounded || maximized {
+        0.0
+    } else if wayland_gnome {
+        CORNER_RADIUS_GNOME_WAYLAND
+    } else {
+        CORNER_RADIUS_DEFAULT
+    }
+}
+
+/// Corner radius for the current session (see [`window_corner_radius`]).
+pub fn current_corner_radius(rounded: bool, maximized: bool) -> f32 {
+    window_corner_radius(rounded, maximized, on_wayland_gnome_session())
 }
 
 /// True when the session is GNOME (or a GNOME-derived shell such as Ubuntu, Pop!,
@@ -458,6 +506,15 @@ mod tests {
             TrafficLights
         );
         assert!(TrafficLights.slot_width() < Standard.slot_width());
+    }
+
+    #[test]
+    fn corner_radius_is_12_on_wayland_gnome_and_square_when_maximized() {
+        assert_eq!(window_corner_radius(true, false, true), 12.0);
+        assert_eq!(window_corner_radius(true, false, false), 10.0);
+        assert_eq!(window_corner_radius(false, false, true), 0.0);
+        assert_eq!(window_corner_radius(true, true, true), 0.0);
+        assert_eq!(window_corner_radius(true, true, false), 0.0);
     }
 
     #[test]

@@ -726,11 +726,11 @@ impl UiFrame<'_> {
         let slot_w = button_style.slot_width();
         let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
         let focused = ui.input(|i| i.viewport().focused.unwrap_or(true));
-        let rounded = if st.settings.rounded_corners {
-            CORNER_RADIUS as u8
-        } else {
-            0
-        };
+        // GNOME Wayland uses 12 px corners like Chrome/GNOME; square when maximized.
+        let rounded = crate::core::window_chrome::current_corner_radius(
+            st.settings.rounded_corners,
+            maximized,
+        ) as u8;
         let title = st.window_title();
 
         egui::Panel::top("title_bar")
@@ -1952,12 +1952,12 @@ impl UiFrame<'_> {
         let pending = &mut self.local.pending;
 
         // The status bar is the bottom-most chrome surface, so its frame carries the
-        // rounded bottom window corners.
-        let corner = if st.settings.rounded_corners {
-            CORNER_RADIUS as u8
-        } else {
-            0
-        };
+        // rounded bottom window corners (square while maximized).
+        let maximized = ui.input(|i| i.viewport().maximized.unwrap_or(false));
+        let corner = crate::core::window_chrome::current_corner_radius(
+            st.settings.rounded_corners,
+            maximized,
+        ) as u8;
         egui::Panel::bottom("status_bar")
             .show_separator_line(false)
             .frame(
@@ -3651,7 +3651,7 @@ impl UiFrame<'_> {
                             changed |= ui
                                 .checkbox(&mut settings.rounded_corners, "Rounded window corners")
                                 .on_hover_text(
-                                    "DWM rounding on Windows 11; transparent composited corners with the GPU backend on Wayland, X11 and macOS",
+                                    "DWM rounding on Windows 11; transparent composited corners with the GPU backend on Wayland, X11 and macOS (12 px on Linux Wayland GNOME, matching Chrome/GNOME; 10 px elsewhere)",
                                 )
                                 .changed();
                             ui.horizontal(|ui| {
@@ -3922,9 +3922,24 @@ fn draw_logo(painter: egui::Painter, rect: Rect, palette: &Palette) {
 
 /// Height of the self-drawn title bar in logical points.
 const TITLEBAR_H: f32 = 38.0;
-/// Width of one window control button in the title bar.
-/// Corner radius of the window in logical points.
-const CORNER_RADIUS: f32 = 10.0;
+
+/// Blend `fg` over the opaque `bg` colour (premultiplied egui colours).
+fn blend_over(fg: Color32, bg: Color32) -> Color32 {
+    let a = fg.a() as f32 / 255.0;
+    let inv = 1.0 - a;
+    let ch = |f: u8, b: u8| -> u8 { (f as f32 + b as f32 * inv).round().clamp(0.0, 255.0) as u8 };
+    Color32::from_rgb(ch(fg.r(), bg.r()), ch(fg.g(), bg.g()), ch(fg.b(), bg.b()))
+}
+
+/// Linear interpolation between two opaque colours.
+fn mix_rgb(a: Color32, b: Color32, t: f32) -> Color32 {
+    let ch = |x: u8, y: u8| -> u8 {
+        (x as f32 + (y as f32 - x as f32) * t)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(ch(a.r(), b.r()), ch(a.g(), b.g()), ch(a.b(), b.b()))
+}
 
 /// Draw one window control (minimize / maximize-restore / close) in the title bar.
 /// Returns true when it was clicked. `round_left` / `round_right` keep the hover
@@ -3958,70 +3973,69 @@ fn paint_window_button(
     let c = rect.center();
 
     if style == WindowButtonStyle::TrafficLights {
-        // GNOME / macOS style: three coloured circles, glyph revealed on hover.
-        let base = match kind {
-            WindowButton::Close => Color32::from_rgb(0xFF, 0x5F, 0x57),
-            WindowButton::Minimize => Color32::from_rgb(0xFE, 0xBC, 0x2E),
-            WindowButton::Maximize => Color32::from_rgb(0x28, 0xC8, 0x40),
-        };
-        let mix = |a: Color32, b: Color32, t: f32| -> Color32 {
-            let f = |x: u8, y: u8| -> u8 {
-                (x as f32 + (y as f32 - x as f32) * t)
-                    .round()
-                    .clamp(0.0, 255.0) as u8
-            };
-            Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
-        };
-        let fill = if !focused {
-            // Inactive window: muted neutral circles (clicking still works).
-            if hovered || pressed {
-                palette.border_strong
+        // GNOME/Adwaita window controls, matching Chrome on Linux Wayland GNOME:
+        // flat symbolic glyphs at rest, a circular neutral background on hover/press,
+        // and a red circle with a white glyph for close on hover/press.
+        let is_close = kind == WindowButton::Close;
+        let red = Color32::from_rgb(0xE0, 0x1B, 0x24);
+        let neutral = if palette.dark {
+            if pressed {
+                Color32::from_white_alpha(56)
             } else {
-                palette.border
+                Color32::from_white_alpha(28)
             }
         } else if pressed {
-            mix(base, Color32::BLACK, 0.22)
-        } else if hovered {
-            mix(base, Color32::WHITE, 0.12)
+            Color32::from_black_alpha(44)
         } else {
-            base
+            Color32::from_black_alpha(24)
         };
-        let r = 6.5;
-        paint.circle_filled(c, r, fill);
-        paint.circle_stroke(c, r, Stroke::new(0.5, Color32::from_black_alpha(26)));
-        if hovered || pressed {
-            let fg = if focused {
-                Color32::from_black_alpha(155)
+        let close_active = is_close && (hovered || pressed);
+        let bg = if close_active {
+            if pressed {
+                mix_rgb(red, Color32::BLACK, 0.18)
             } else {
-                Color32::from_black_alpha(90)
-            };
-            let stroke = Stroke::new(1.4, fg);
-            match kind {
-                WindowButton::Minimize => {
-                    paint.line_segment([pos2(c.x - 3.2, c.y), pos2(c.x + 3.2, c.y)], stroke);
+                red
+            }
+        } else if hovered || pressed {
+            neutral
+        } else {
+            Color32::TRANSPARENT
+        };
+        let circle_r = 12.0;
+        if bg.a() > 0 {
+            paint.circle_filled(c, circle_r, bg);
+        }
+        let fg = if close_active {
+            Color32::WHITE
+        } else if !focused {
+            palette.text_faint
+        } else if hovered || pressed {
+            palette.text
+        } else {
+            palette.text_dim
+        };
+        let stroke = Stroke::new(1.5, fg);
+        match kind {
+            WindowButton::Minimize => {
+                paint.line_segment([pos2(c.x - 4.5, c.y), pos2(c.x + 4.5, c.y)], stroke);
+            }
+            WindowButton::Maximize => {
+                if maximized {
+                    // Restore glyph: two overlapping rounded windows.
+                    let back = Rect::from_min_size(pos2(c.x - 4.75, c.y - 4.75), vec2(6.75, 6.75));
+                    let front = Rect::from_min_size(pos2(c.x - 2.0, c.y - 2.0), vec2(6.75, 6.75));
+                    paint.rect_stroke(back, 1.5, stroke, StrokeKind::Middle);
+                    paint.rect_filled(front, 1.5, blend_over(bg, palette.panel_bg));
+                    paint.rect_stroke(front, 1.5, stroke, StrokeKind::Middle);
+                } else {
+                    let r = Rect::from_min_size(pos2(c.x - 4.25, c.y - 4.25), vec2(8.5, 8.5));
+                    paint.rect_stroke(r, 1.5, stroke, StrokeKind::Middle);
                 }
-                WindowButton::Maximize => {
-                    if maximized {
-                        let back = Rect::from_min_size(pos2(c.x - 3.0, c.y - 3.2), vec2(4.6, 4.4));
-                        paint.rect_stroke(back, 0.8, stroke, StrokeKind::Middle);
-                        let front = Rect::from_min_size(pos2(c.x - 1.2, c.y - 0.8), vec2(4.6, 4.4));
-                        paint.rect_filled(front, 0.8, fill);
-                        paint.rect_stroke(front, 0.8, stroke, StrokeKind::Middle);
-                    } else {
-                        paint.line_segment([pos2(c.x - 3.0, c.y), pos2(c.x + 3.0, c.y)], stroke);
-                        paint.line_segment([pos2(c.x, c.y - 3.0), pos2(c.x, c.y + 3.0)], stroke);
-                    }
-                }
-                WindowButton::Close => {
-                    paint.line_segment(
-                        [pos2(c.x - 2.9, c.y - 2.9), pos2(c.x + 2.9, c.y + 2.9)],
-                        stroke,
-                    );
-                    paint.line_segment(
-                        [pos2(c.x + 2.9, c.y - 2.9), pos2(c.x - 2.9, c.y + 2.9)],
-                        stroke,
-                    );
-                }
+            }
+            WindowButton::Close => {
+                let s = 4.0;
+                paint.line_segment([pos2(c.x - s, c.y - s), pos2(c.x + s, c.y + s)], stroke);
+                paint.line_segment([pos2(c.x + s, c.y - s), pos2(c.x - s, c.y + s)], stroke);
             }
         }
     } else {
@@ -4336,34 +4350,32 @@ fn paint_dialog_close(
     pressed: bool,
     palette: &Palette,
 ) {
-    let mix = |a: Color32, b: Color32, t: f32| -> Color32 {
-        let f = |x: u8, y: u8| -> u8 {
-            (x as f32 + (y as f32 - x as f32) * t)
-                .round()
-                .clamp(0.0, 255.0) as u8
-        };
-        Color32::from_rgb(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()))
-    };
     match style {
         WindowButtonStyle::TrafficLights => {
+            // Same GNOME/Chrome appearance as the main window close control.
             let c = rect.center();
-            let base = Color32::from_rgb(0xFF, 0x5F, 0x57);
-            let black = Color32::from_rgb(0x00, 0x00, 0x00);
-            let white = Color32::from_rgb(0xFF, 0xFF, 0xFF);
-            let color = if pressed {
-                mix(base, black, 0.25)
-            } else if hovered {
-                mix(base, white, 0.14)
+            let red = Color32::from_rgb(0xE0, 0x1B, 0x24);
+            let bg = if hovered || pressed {
+                if pressed {
+                    mix_rgb(red, Color32::BLACK, 0.18)
+                } else {
+                    red
+                }
             } else {
-                base
+                Color32::TRANSPARENT
             };
-            painter.circle_filled(c, 6.5, color);
-            if hovered || pressed {
-                let s = 2.6;
-                let glyph = Stroke::new(1.3, Color32::from_rgb(0x6A, 0x0B, 0x08));
-                painter.line_segment([c + vec2(-s, -s), c + vec2(s, s)], glyph);
-                painter.line_segment([c + vec2(-s, s), c + vec2(s, -s)], glyph);
+            if bg.a() > 0 {
+                painter.circle_filled(c, 12.0, bg);
             }
+            let fg = if hovered || pressed {
+                Color32::WHITE
+            } else {
+                palette.text_dim
+            };
+            let stroke = Stroke::new(1.5, fg);
+            let s = 4.0;
+            painter.line_segment([pos2(c.x - s, c.y - s), pos2(c.x + s, c.y + s)], stroke);
+            painter.line_segment([pos2(c.x + s, c.y - s), pos2(c.x - s, c.y + s)], stroke);
         }
         WindowButtonStyle::Standard => {
             let (bg, fg) = if pressed {

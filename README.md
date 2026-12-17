@@ -92,7 +92,7 @@ Engine worker thread — src/engine.rs + src/app.rs
   double-click sends `Maximized(!maximized)`; border grips send `BeginResize(dir)`; every
   egui viewport command is translated to the matching winit call in the render loop
   (`drag_window`, `drag_resize_window`, `set_minimized`, `set_maximized`, …).
-- **GNOME Wayland button layout & traffic lights**: on Linux the app runs
+- **GNOME Wayland button layout & window controls**: on Linux the app runs
   `gsettings get org.gnome.desktop.wm.preferences button-layout` under GNOME/Ubuntu/
   Unity/Pantheon/Budgie and parses tokens (`appmenu`, `icon`, `menu`, `spacer` ignored):
   `appmenu:minimize,maximize,close` (right), `appmenu:close`, `close,minimize,maximize:`
@@ -100,14 +100,21 @@ Engine worker thread — src/engine.rs + src/app.rs
   macOS left `close,minimize,maximize`. `NOTEPADRS_BUTTON_LAYOUT` or Settings → Window
   ("Title bar buttons") override detection. On GNOME sessions (`XDG_CURRENT_DESKTOP` /
   `XDG_SESSION_DESKTOP` / `DESKTOP_SESSION` contain gnome/ubuntu/unity/pantheon/budgie/
-  pop) the three window buttons are drawn in the **system traffic-light style** — red
-  close, yellow minimize, green maximize/restore circles that reveal their glyph on
-  hover and mute when the window is unfocused; placement still follows the GNOME layout.
-  `NOTEPADRS_BUTTON_STYLE=traffic|standard` forces either style.
+  pop) the window controls follow **Chrome on Linux Wayland GNOME** (Adwaita-style):
+  flat monochrome minimise/maximise/restore/close glyphs at rest, a circular neutral
+  background on hover/press, and a red circle with a white cross when close is hovered
+  or pressed; buttons mute when the window is unfocused and their placement still
+  follows the GNOME layout. `NOTEPADRS_BUTTON_STYLE=traffic|standard` forces either
+  style.
 - **Rounded corners** (`Settings::rounded_corners`): Windows 11 uses DWM
   (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`, border colour cleared). Linux
-  (Wayland/X11) and macOS use a transparent composited window when available. Linux is a
-  first-class target for this.
+  (Wayland/X11) and macOS use a transparent composited window when available: the wgpu
+  backend requests a pre-multiplied alpha swapchain so corners are truly transparent,
+  and the corners become square while the window is maximized. Linux Wayland GNOME uses
+  a **12 px** radius like Chrome/GNOME (`10 px` elsewhere).
+- **GNOME Shell launcher icon**: on Linux the window sets its `app_id` / `WM_CLASS` to
+  `notepadrs`, matching `notepadrs.desktop` and `StartupWMClass`, so GNOME Shell/Dock
+  shows the application icon instead of the generic fallback gear.
 - **No console window**: Windows release binaries use the GUI subsystem
   (`#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]`).
 
