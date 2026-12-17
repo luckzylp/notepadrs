@@ -20,7 +20,7 @@
 #define MyAppExeName "notepadrs.exe"
 
 #ifndef AppVersion
-  #define AppVersion "0.1.5"
+  #define AppVersion "0.1.6"
 #endif
 #ifndef VersionNum
   #define VersionNum AppVersion
