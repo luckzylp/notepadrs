@@ -604,6 +604,41 @@ fn build_galley(
 // Main entry point
 // ---------------------------------------------------------------------------
 
+/// Return the foldable header line under a pointer position in the gutter icon's hit
+/// area, mirroring the click target.
+#[allow(clippy::too_many_arguments)]
+fn fold_header_at(
+    pos: Pos2,
+    rect: Rect,
+    gutter_w: f32,
+    scroll_y: f32,
+    line_h: f32,
+    visible_total: usize,
+    fold_mode: bool,
+    folds: &FoldInfo,
+    n_lines: usize,
+) -> Option<usize> {
+    if !rect.contains(pos) || visible_total == 0 {
+        return None;
+    }
+    // Fold chevrons live in the right side of the gutter, to the right of the line number.
+    let icon_left = rect.left() + gutter_w - GUTTER_PAD_RIGHT;
+    if pos.x < icon_left || pos.x >= rect.left() + gutter_w {
+        return None;
+    }
+    let row_f = (pos.y - rect.top() + scroll_y) / line_h;
+    if row_f < 0.0 {
+        return None;
+    }
+    let row = (row_f.floor() as usize).min(visible_total.saturating_sub(1));
+    let line = if fold_mode {
+        folds.line_at_row(row, n_lines)
+    } else {
+        row.min(n_lines.saturating_sub(1))
+    };
+    folds.is_header(line).then_some(line)
+}
+
 /// Draw and interact with the editor canvas. Fills the remaining space of `ui`.
 pub fn show(
     ui: &mut Ui,
@@ -707,6 +742,26 @@ pub fn show(
     } else {
         n_lines
     };
+    // Zed-style affordance: the fold gutter icon shows a pointing hand, not the text caret.
+    if hovered {
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+            if fold_header_at(
+                pos,
+                rect,
+                gutter_w,
+                view.scroll_y,
+                line_h,
+                visible_total,
+                fold_mode,
+                folds,
+                n_lines,
+            )
+            .is_some()
+            {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+        }
+    }
     let total_h;
     if !wrap {
         total_h = visible_total.max(1) as f32 * line_h;
@@ -852,20 +907,20 @@ pub fn show(
             let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
             if primary_pressed && rect.contains(pos) {
                 ui.memory_mut(|m| m.request_focus(canvas_id));
-                let row_f = (pos.y - rect.top() + view.scroll_y) / line_h;
-                let in_gutter = pos.x < rect.left() + GUTTER_PAD_LEFT + 4.0;
                 let mut handled_fold = false;
-                if in_gutter && row_f >= 0.0 && visible_total > 0 {
-                    let row = (row_f.floor() as usize).min(visible_total.saturating_sub(1));
-                    let line = if fold_mode {
-                        folds.line_at_row(row, n_lines)
-                    } else {
-                        row.min(n_lines.saturating_sub(1))
-                    };
-                    if folds.is_header(line) {
-                        ops.push(EditorOp::ToggleFold { line });
-                        handled_fold = true;
-                    }
+                if let Some(line) = fold_header_at(
+                    pos,
+                    rect,
+                    gutter_w,
+                    view.scroll_y,
+                    line_h,
+                    visible_total,
+                    fold_mode,
+                    folds,
+                    n_lines,
+                ) {
+                    ops.push(EditorOp::ToggleFold { line });
+                    handled_fold = true;
                 }
                 if !handled_fold {
                     let mods = ui.input(|i| i.modifiers);
@@ -1210,9 +1265,9 @@ pub fn show(
             );
             painter.rect_filled(mark, 2.0, palette.accent);
         }
-        // Fold marker: triangle at the left gutter for foldable lines.
+        // Fold marker: triangle to the right of the line number, adjacent to the code.
         if let Some(_end) = folds.end_of(vl.line) {
-            let cx = rect.left() + GUTTER_PAD_LEFT * 0.5 + 2.0;
+            let cx = rect.left() + gutter_w - GUTTER_PAD_RIGHT * 0.5;
             let cy = vl.slot_y + line_h * 0.5;
             let color = if folds.is_collapsed(vl.line) {
                 palette.accent
@@ -1732,5 +1787,78 @@ mod tests {
         assert_eq!(view.scroll_y, 0.0);
         let _ = Palette::midnight();
         let _ = RendererKind::Cpu;
+    }
+
+    #[test]
+    fn fold_gutter_hit_test_matches_visible_fold_headers() {
+        let folds = crate::core::fold::FoldInfo {
+            ranges: vec![(0, 3), (5, 7)],
+            collapsed: vec![0],
+            version: 1,
+        };
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(600.0, 400.0));
+        let gutter_w = 60.0;
+        let icon_x = rect.left() + gutter_w - GUTTER_PAD_RIGHT * 0.5;
+        let line_h = 20.0;
+        let n_lines = 10;
+        let visible_total = folds.visible_rows(n_lines);
+        // Collapsed header 0 leaves line 4 as the next visible row, then header 5.
+        assert_eq!(
+            fold_header_at(
+                pos2(icon_x, 10.0),
+                rect,
+                gutter_w,
+                0.0,
+                line_h,
+                visible_total,
+                true,
+                &folds,
+                n_lines
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            fold_header_at(
+                pos2(icon_x, 30.0),
+                rect,
+                gutter_w,
+                0.0,
+                line_h,
+                visible_total,
+                true,
+                &folds,
+                n_lines
+            ),
+            None
+        );
+        assert_eq!(
+            fold_header_at(
+                pos2(icon_x, 50.0),
+                rect,
+                gutter_w,
+                0.0,
+                line_h,
+                visible_total,
+                true,
+                &folds,
+                n_lines
+            ),
+            Some(5)
+        );
+        // The fold hit area is right of the line number, not over the line number.
+        assert_eq!(
+            fold_header_at(
+                pos2(40.0, 10.0),
+                rect,
+                gutter_w,
+                0.0,
+                line_h,
+                visible_total,
+                true,
+                &folds,
+                n_lines
+            ),
+            None
+        );
     }
 }
