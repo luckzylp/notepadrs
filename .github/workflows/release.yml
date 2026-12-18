@@ -264,6 +264,20 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
           echo "Publishing release $TAG"
 
+      - name: Select categorized release notes
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          NOTES=".github/release-notes/${{ steps.tag.outputs.tag }}.md"
+          if [ ! -s "$NOTES" ]; then
+            echo "error: missing categorized release notes at $NOTES" >&2
+            echo "Create the file with Features, Bug Fixes and Breaking Changes and Notices sections before publishing." >&2
+            exit 1
+          fi
+          echo "body_path=$NOTES" >> "$GITHUB_OUTPUT"
+          echo "Using categorized release notes from $NOTES"
+
       - name: Download all packaged artifacts
         uses: actions/download-artifact@v4
         with:
@@ -277,5 +291,6 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.tag }}
-          generate_release_notes: true
+          body_path: ${{ steps.notes.outputs.body_path }}
+          generate_release_notes: false
           files: release-assets/*

@@ -1,0 +1,56 @@
+name: Sync Release Notes
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - ".github/release-notes/v*.md"
+      - ".github/workflows/release-notes.yml"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to sync (e.g. v0.2.0); leave empty to sync all existing releases with notes files"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Update existing release bodies from categorized notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          INPUT_TAG: ${{ inputs.tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="${{ github.repository }}"
+          if [ -n "${INPUT_TAG:-}" ]; then
+            files=(".github/release-notes/${INPUT_TAG}.md")
+          else
+            shopt -s nullglob
+            files=(.github/release-notes/v*.md)
+          fi
+          found=0
+          for file in "${files[@]}"; do
+            if [ ! -s "$file" ]; then
+              echo "error: missing release notes at $file" >&2
+              exit 1
+            fi
+            tag="$(basename "$file" .md)"
+            if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
+              gh release edit "$tag" --repo "$repo" --notes-file "$file"
+              echo "Updated release notes for $tag"
+              found=1
+            else
+              echo "Release $tag does not exist yet; skipping"
+            fi
+          done
+          if [ "$found" -eq 0 ]; then
+            echo "No existing releases needed updating."
+          fi

@@ -286,8 +286,11 @@ tab width, recent files, window size, `button_layout`, `rounded_corners`, `ui_fo
   - Linux: `tar.gz` + `zip` archives and Debian 13 compatible `.deb` packages for both
     `x86_64` and `arm64`, all built in the Ubuntu 20.04 container on the matching
     architecture runner.
-  - A final job downloads all artifacts and publishes a GitHub Release with generated
-    notes.
+  - A final job downloads all artifacts and publishes a GitHub Release using the
+    categorized notes in `.github/release-notes/<tag>.md` (Features / Bug Fixes /
+    Breaking Changes and Notices); auto-generated release notes are not used.
+- **`release-notes.yml`** — when a file under `.github/release-notes/` changes on
+  `main`, updates the matching existing GitHub Release body from that file.
 
 Reproduce locally:
 
