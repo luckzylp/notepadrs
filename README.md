@@ -11,6 +11,8 @@ the built-in software renderer; override it with `--renderer auto|gpu|cpu` or
 
 ![NotepadRS: self-drawn title bar, find/replace, folding gutter markers and explorer sidebar](docs/screenshots/editor-find-sidebar.png)
 
+> **Screenshot environment:** all screenshots in this README (and `docs/screenshots/`) were rendered on **Debian GNU/Linux 13 (trixie)** with **GNOME Shell 48.7 on Wayland**, using NotepadRS's CPU software renderer at 1440×900 (1280×800 for the word-wrap and drop-overlay captures). They are generated deterministically by `cargo test --test screenshots` (headless UI capture); the GNOME traffic-light window buttons and 12 px rounded-corner chrome are the Wayland GNOME defaults.
+
 ## Highlights
 
 | Area | What you get |
@@ -61,7 +63,7 @@ Engine worker thread — src/engine.rs + src/app.rs
     folders, sorting/case, folding, printing, settings/fonts, background results
   • calls `ctx.request_repaint()` when state changed
         │
-        ├── background threads: Find/Replace in Files, font-family enumeration
+        ├── background threads: Find/Replace in Files, on-demand font-family enumeration
         └── native file dialogs: engine raises DialogRequest → UI thread shows rfd
             dialog → DialogResult action (keeps native dialogs on the main thread)
 ```
@@ -167,7 +169,7 @@ Engine worker thread — src/engine.rs + src/app.rs
 
 ## Build & run
 
-Requirements: Rust 1.95+ (see `rust-version` in `Cargo.toml`), a C linker, and on Linux
+Requirements: Rust 1.100.1+ (see `rust-version` in `Cargo.toml`), a C linker, and on Linux
 the windowing development packages:
 
 ```bash

@@ -348,3 +348,26 @@ fn screenshot_traffic_light_window_buttons() {
         println!("wrote {}", path.display());
     }
 }
+
+#[test]
+fn screenshot_large_file_mode() {
+    use std::fmt::Write as _;
+    let mut h = new_headless(Palette::midnight(), 1440, 900);
+    let doc_path = out_dir().join("large_demo.txt");
+    let mut text = String::with_capacity(2_300_000);
+    for i in 0..36_000 {
+        let _ = writeln!(
+            text,
+            "line {i:05} — the quick brown fox jumps over the lazy dog {}",
+            i % 1009
+        );
+    }
+    std::fs::write(&doc_path, text).unwrap();
+    h.open_path(&doc_path);
+    assert!(h.state().active_tab().unwrap().doc.is_large());
+    h.frames(6);
+    let path = out_dir().join("10_large_file.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+    let _ = std::fs::remove_file(&doc_path);
+}
