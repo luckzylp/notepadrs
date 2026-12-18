@@ -33,7 +33,7 @@ timeout = "60s"
 ignore_lines = ['^measure\.']
 
 [checks]
-build = ["cmd", "/c", "scripts\\fa-build.cmd"]
+build = ["node", "scripts/fa-build.mjs"]
 
 [proof]
 runs = 5

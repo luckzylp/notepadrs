@@ -6,8 +6,31 @@
 //! for the built-in Latin fonts, and a small set of well-known file-system locations
 //! is used as a fallback when `fontdb` finds nothing (e.g. minimal containers).
 
+use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use egui::{FontData, FontDefinitions, FontFamily};
 use std::sync::{Arc, OnceLock};
+
+/// Append the CJK fallback to `ctx` without rebuilding the existing UI/monospace
+/// definitions. Returns the fallback face name. Call this before `run_ui` so the
+/// added font becomes active for the coming pass.
+pub fn ensure_cjk(ctx: &egui::Context) -> Option<String> {
+    let (name, data) = load_first(CJK_FONTS)?;
+    ctx.add_font(FontInsert::new(
+        "rs_cjk",
+        data,
+        vec![
+            InsertFontFamily {
+                family: FontFamily::Proportional,
+                priority: FontPriority::Lowest,
+            },
+            InsertFontFamily {
+                family: FontFamily::Monospace,
+                priority: FontPriority::Lowest,
+            },
+        ],
+    ));
+    Some(name)
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct FontReport {
@@ -101,39 +124,6 @@ const CJK_FONTS: &[Candidate] = &[
     c("/usr/share/fonts/truetype/arphic/uming.ttc"),
 ];
 
-const PREFERRED_UI: &[&str] = &[
-    "Segoe UI",
-    "SF Pro Text",
-    "Inter",
-    "Noto Sans",
-    "Ubuntu",
-    "Cantarell",
-    "DejaVu Sans",
-    "Liberation Sans",
-];
-const PREFERRED_MONO: &[&str] = &[
-    "Cascadia Mono",
-    "Cascadia Code",
-    "Consolas",
-    "JetBrains Mono",
-    "SF Mono",
-    "Menlo",
-    "DejaVu Sans Mono",
-    "Liberation Mono",
-    "Ubuntu Mono",
-    "Noto Sans Mono",
-];
-const PREFERRED_CJK: &[&str] = &[
-    "Microsoft YaHei",
-    "PingFang SC",
-    "Noto Sans CJK SC",
-    "Noto Sans SC",
-    "WenQuanYi Micro Hei",
-    "WenQuanYi Zen Hei",
-    "SimSun",
-    "Droid Sans Fallback",
-];
-
 fn database() -> &'static fontdb::Database {
     static DB: OnceLock<fontdb::Database> = OnceLock::new();
     DB.get_or_init(|| {
@@ -180,6 +170,51 @@ fn load_family(db: &fontdb::Database, family: &str) -> Option<FontData> {
     Some(fd)
 }
 
+#[cfg(target_os = "linux")]
+fn load_family_fontconfig(family: &str) -> Result<Option<FontData>, ()> {
+    use std::process::{Command, Stdio};
+    let out = Command::new("fc-match")
+        .args(["-f", "%{file}\n%{index}\n%{family}\n", family])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| ())?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut lines = text.lines();
+    let file = lines.next().unwrap_or("");
+    let index = lines
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+    let families = lines.next().unwrap_or("");
+    if !families
+        .split(',')
+        .any(|f| f.trim().eq_ignore_ascii_case(family))
+    {
+        return Ok(None);
+    }
+    let bytes = std::fs::read(file).map_err(|_| ())?;
+    if bytes.len() < 4096 {
+        return Ok(None);
+    }
+    let mut data = FontData::from_owned(bytes);
+    data.index = index;
+    Ok(Some(data))
+}
+
+fn load_requested_family(family: &str) -> Option<(String, FontData)> {
+    #[cfg(target_os = "linux")]
+    match load_family_fontconfig(family) {
+        Ok(Some(data)) => return Some((family.to_string(), data)),
+        Ok(None) => return None,
+        Err(()) => {}
+    }
+    load_family(database(), family).map(|data| (family.to_string(), data))
+}
+
 /// List available font families: `(proportional, monospace)` sorted lists.
 pub fn list_families() -> (Vec<String>, Vec<String>) {
     let db = database();
@@ -211,113 +246,62 @@ pub fn install_with(
     ui_choice: Option<&str>,
     mono_choice: Option<&str>,
 ) -> FontReport {
-    // Fast path: with no explicit family choices we avoid scanning every installed font
-    // (which can take seconds on systems with many CJK fonts) and use well-known paths.
-    let wants_db = ui_choice.is_some() || mono_choice.is_some();
-    let db = if wants_db { Some(database()) } else { None };
-    let (ui_families, mono_families) = if let Some(db) = db {
-        let (u, m) = list_families();
-        let _ = db;
-        (u, m)
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    install_with_options(ctx, ui_choice, mono_choice, false)
+}
+
+/// Install fonts, optionally keeping the CJK fallback when the session already needs it.
+/// Family enumeration is intentionally left to the background `list_families()` path so
+/// startup never scans every installed font just to open the editor.
+pub fn install_with_options(
+    ctx: &egui::Context,
+    ui_choice: Option<&str>,
+    mono_choice: Option<&str>,
+    include_cjk: bool,
+) -> FontReport {
     let mut fonts = FontDefinitions::default();
-    let mut report = FontReport {
-        ui_families: ui_families.clone(),
-        mono_families: mono_families.clone(),
-        ..Default::default()
-    };
+    let mut report = FontReport::default();
 
     // ---- UI font ----
-    let ui_name = ui_choice
-        .filter(|n| ui_families.iter().any(|f| f.eq_ignore_ascii_case(n)))
-        .map(|s| s.to_string())
-        .or_else(|| {
-            db.and_then(|_| {
-                PREFERRED_UI
-                    .iter()
-                    .find(|p| ui_families.iter().any(|f| f.eq_ignore_ascii_case(p)))
-                    .map(|s| s.to_string())
-            })
-        });
-    if let (Some(name), Some(db)) = (&ui_name, db) {
-        if let Some(fd) = load_family(db, name) {
-            fonts.font_data.insert("rs_ui".into(), Arc::new(fd));
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "rs_ui".into());
-            report.ui = Some(name.clone());
-        }
-    }
-    if report.ui.is_none() {
-        if let Some((name, data)) = load_first(UI_FONTS) {
-            fonts.font_data.insert("rs_ui".into(), Arc::new(data));
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "rs_ui".into());
-            report.ui = Some(name);
-        }
+    if let Some((name, data)) = ui_choice
+        .and_then(load_requested_family)
+        .or_else(|| load_first(UI_FONTS))
+    {
+        fonts.font_data.insert("rs_ui".into(), Arc::new(data));
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "rs_ui".into());
+        report.ui = Some(name);
     }
 
     // ---- Editor (monospace) font ----
-    let mono_name = mono_choice
-        .filter(|n| mono_families.iter().any(|f| f.eq_ignore_ascii_case(n)))
-        .map(|s| s.to_string())
-        .or_else(|| {
-            db.and_then(|_| {
-                PREFERRED_MONO
-                    .iter()
-                    .find(|p| mono_families.iter().any(|f| f.eq_ignore_ascii_case(p)))
-                    .map(|s| s.to_string())
-            })
-        });
-    if let (Some(name), Some(db)) = (&mono_name, db) {
-        if let Some(fd) = load_family(db, name) {
-            fonts.font_data.insert("rs_mono".into(), Arc::new(fd));
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .insert(0, "rs_mono".into());
-            report.mono = Some(name.clone());
-        }
-    }
-    if report.mono.is_none() {
-        if let Some((name, data)) = load_first(MONO_FONTS) {
-            fonts.font_data.insert("rs_mono".into(), Arc::new(data));
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .insert(0, "rs_mono".into());
-            report.mono = Some(name);
-        }
+    if let Some((name, data)) = mono_choice
+        .and_then(load_requested_family)
+        .or_else(|| load_first(MONO_FONTS))
+    {
+        fonts.font_data.insert("rs_mono".into(), Arc::new(data));
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "rs_mono".into());
+        report.mono = Some(name);
     }
 
-    // ---- CJK fallback (appended to both families) ----
-    let cjk = match db {
-        Some(db) => PREFERRED_CJK
-            .iter()
-            .find(|p| ui_families.iter().any(|f| f.eq_ignore_ascii_case(p)))
-            .and_then(|n| load_family(db, n).map(|fd| (n.to_string(), fd)))
-            .or_else(|| load_first(CJK_FONTS)),
-        None => load_first(CJK_FONTS),
-    };
-    if let Some((name, data)) = cjk {
-        fonts.font_data.insert("rs_cjk".into(), Arc::new(data));
-        for family in [FontFamily::Proportional, FontFamily::Monospace] {
-            fonts
-                .families
-                .entry(family)
-                .or_default()
-                .push("rs_cjk".into());
+    // ---- CJK fallback (only if the session already needs it) ----
+    if include_cjk {
+        if let Some((name, data)) = load_first(CJK_FONTS) {
+            fonts.font_data.insert("rs_cjk".into(), Arc::new(data));
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                fonts
+                    .families
+                    .entry(family)
+                    .or_default()
+                    .push("rs_cjk".into());
+            }
+            report.cjk = Some(name);
         }
-        report.cjk = Some(name);
     }
 
     ctx.set_fonts(fonts);

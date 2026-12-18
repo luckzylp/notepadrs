@@ -10,7 +10,7 @@ use crate::core::fold::FoldInfo;
 use crate::core::fonts::FontReport;
 use crate::core::ops::EditorOp;
 use crate::core::print::{self, PrintDoc, PrintOptions};
-use crate::core::search::{next_match, Match, SearchEngine, SearchOptions, MATCH_LIMIT};
+use crate::core::search::{MATCH_LIMIT, Match, SearchEngine, SearchOptions, next_match};
 use crate::core::settings::{RendererKind, Settings};
 use crate::core::syntax::SyntaxManager;
 use crate::core::theme::Palette;
@@ -344,6 +344,8 @@ pub enum Action {
     ApplySettings(Box<Settings>),
     /// Background font-family enumeration finished.
     FontFamiliesLoaded(Vec<String>, Vec<String>),
+    /// Enumerate installed font families in the background (opened on demand).
+    RefreshFontFamilies,
     /// Run Find in Files with the dialog's current inputs.
     FindFilesRun {
         query: String,
@@ -1050,11 +1052,7 @@ impl EditorApp {
                     .map(|m| if forward { m.end } else { m.start })
                     .unwrap_or(cursor)
             } else if let Some((s, e)) = sel {
-                if forward {
-                    s
-                } else {
-                    e
-                }
+                if forward { s } else { e }
             } else {
                 cursor
             };
@@ -2712,6 +2710,18 @@ impl EditorApp {
                     self.fonts.mono_families = mono;
                 }
             }
+            Action::RefreshFontFamilies => {
+                if let Some(tx) = self.action_tx.clone() {
+                    let ctx = ctx.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("notepadrs-fonts".into())
+                        .spawn(move || {
+                            let (ui, mono) = crate::core::fonts::list_families();
+                            let _ = tx.send(Action::FontFamiliesLoaded(ui, mono));
+                            ctx.request_repaint();
+                        });
+                }
+            }
             Action::FindFilesRun {
                 query,
                 folder,
@@ -2807,10 +2817,11 @@ impl EditorApp {
             self.palette = Palette::by_name(&self.settings.theme);
         }
         if fonts_changed {
-            let mut report = crate::core::fonts::install_with(
+            let mut report = crate::core::fonts::install_with_options(
                 ctx,
                 self.settings.ui_font.as_deref(),
                 self.settings.editor_font.as_deref(),
+                self.fonts.cjk.is_some(),
             );
             if report.ui_families.is_empty() {
                 report.ui_families = old_ui_fams;
@@ -2875,10 +2886,14 @@ impl EditorApp {
                 } else if block {
                     tab.doc.anchor = None;
                     tab.doc.clear_extras();
+                    let sel_line = line.min(tab.doc.len_lines().saturating_sub(1));
+                    let sel_col = col.min(tab.doc.line_chars(sel_line));
                     tab.doc.block = Some(crate::core::document::BlockSel {
-                        anchor: (line, col),
-                        cursor: (line, col),
+                        anchor: (sel_line, sel_col),
+                        cursor: (sel_line, sel_col),
                     });
+                    tab.doc.cursor = tab.doc.clamp_to_line(sel_line, sel_col);
+                    tab.doc.goal_col = None;
                     self.drag_anchor = None;
                 } else {
                     tab.doc.block = None;
@@ -2912,14 +2927,27 @@ impl EditorApp {
                 tab.reveal();
             }
             EditorOp::DragTo { pos, line, col } => {
-                if let Some(b) = tab.doc.block.as_mut() {
-                    b.cursor = (line, col);
+                if tab.doc.block.is_some() {
+                    let sel_line = line.min(tab.doc.len_lines().saturating_sub(1));
+                    let sel_col = col.min(tab.doc.line_chars(sel_line));
+                    if let Some(b) = tab.doc.block.as_mut() {
+                        b.cursor = (sel_line, sel_col);
+                    }
+                    tab.doc.cursor = tab.doc.clamp_to_line(sel_line, sel_col);
+                    tab.doc.anchor = None;
+                    tab.doc.goal_col = None;
                     tab.reveal();
                 } else if let Some(anchor) = self.drag_anchor {
                     let len = tab.doc.len_chars();
                     tab.doc.anchor = Some(anchor.min(len));
                     tab.doc.cursor = pos.min(len);
                     tab.doc.goal_col = None;
+                    tab.reveal();
+                }
+            }
+            EditorOp::CommitBlock => {
+                if tab.doc.commit_block() {
+                    tab.doc.break_coalescing();
                     tab.reveal();
                 }
             }

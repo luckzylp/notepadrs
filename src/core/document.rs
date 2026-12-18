@@ -64,13 +64,58 @@ impl Eol {
     }
 }
 
-/// One edit in char coordinates (old text -> new text), used for incremental
-/// tree-sitter re-parsing.
+/// One edit in char, byte and line/column coordinates (old text -> new text), used
+/// for incremental tree-sitter re-parsing and highlighting cache invalidation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EditDelta {
     pub start: usize,
     pub old_end: usize,
     pub new_end: usize,
+    pub start_byte: usize,
+    pub old_end_byte: usize,
+    pub new_end_byte: usize,
+    /// Zero-based line and byte column of the edit start.
+    pub start_line: usize,
+    pub start_col: usize,
+    pub old_end_line: usize,
+    pub old_end_col: usize,
+    pub new_end_line: usize,
+    pub new_end_col: usize,
+}
+
+/// Tree-sitter highlighting is bounded to documents within these limits; the same
+/// limits also decide whether edit deltas need byte/line positions.
+pub(crate) const TREE_SITTER_MAX_BYTES: usize = 512 * 1024;
+pub(crate) const TREE_SITTER_MAX_LINES: usize = 20_000;
+
+/// Whether `ch` is in a CJK script that needs the large fallback font.
+pub fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x2E80..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFE30..=0xFE4F
+            | 0xFF00..=0xFFEF
+            | 0x20000..=0x2FA1F
+    )
+}
+
+/// Fast ASCII/Latin rejection before checking Unicode code points.
+pub fn text_contains_cjk(text: &str) -> bool {
+    if !text.as_bytes().iter().any(|&b| b >= 0xE2) {
+        return false;
+    }
+    text.chars().any(is_cjk_char)
+}
+
+pub fn rope_contains_cjk(rope: &Rope) -> bool {
+    for chunk in rope.chunks() {
+        if chunk.as_bytes().iter().any(|&b| b >= 0xE2) && chunk.chars().any(is_cjk_char) {
+            return true;
+        }
+    }
+    false
 }
 
 fn next_edit_epoch() -> u64 {
@@ -591,6 +636,8 @@ pub struct Document {
     pub rope: Rope,
     pub path: Option<PathBuf>,
     pub display_name: String,
+    /// Whether any loaded/inserted text needs the CJK fallback font.
+    pub has_cjk: bool,
     pub dirty: bool,
     pub eol: Eol,
     pub encoding: Encoding,
@@ -631,6 +678,7 @@ impl std::fmt::Debug for Document {
             .field("name", &self.display_name)
             .field("path", &self.path)
             .field("dirty", &self.dirty)
+            .field("has_cjk", &self.has_cjk)
             .field("chars", &self.rope.len_chars())
             .field("lines", &self.rope.len_lines())
             .finish()
@@ -649,6 +697,7 @@ impl Document {
             rope: Rope::new(),
             path: None,
             display_name: format!("Untitled-{n}"),
+            has_cjk: false,
             dirty: false,
             eol: Eol::Lf,
             encoding: Encoding::Utf8,
@@ -677,6 +726,7 @@ impl Document {
         let mut doc = Self::new_untitled(1);
         doc.rope = Rope::from_str(&normalized);
         doc.display_name = name.into();
+        doc.has_cjk = text_contains_cjk(&normalized);
         doc.eol = Eol::detect(text);
         doc.dirty = false;
         doc.version = 1;
@@ -695,8 +745,10 @@ impl Document {
     /// Open a file forcing an encoding (manual "Reload with Encoding").
     pub fn open_with_encoding(path: &Path, forced: Option<Encoding>) -> Result<Self, String> {
         let loaded = fileio::load_file_with(path, forced)?;
+        let path_has_cjk = path.to_string_lossy().chars().any(is_cjk_char);
         let mut doc = Self::new_untitled(1);
         doc.rope = loaded.rope;
+        doc.has_cjk = loaded.has_cjk || path_has_cjk;
         doc.path = Some(path.to_path_buf());
         doc.display_name = path
             .file_name()
@@ -892,10 +944,50 @@ impl Document {
         Instant::now()
     }
 
+    /// Byte offset and zero-based line/byte-column of `char_idx` in the current rope.
+    fn rope_point(&self, char_idx: usize) -> (usize, usize, usize) {
+        let idx = char_idx.min(self.rope.len_chars());
+        let byte = self.rope.char_to_byte(idx);
+        let line = self.rope.byte_to_line(byte);
+        let col = byte - self.rope.line_to_byte(line);
+        (byte, line, col)
+    }
+
+    /// Earliest line touched by edits recorded after `(epoch, applied)`, or `None` when
+    /// the edit log can no longer describe the change (epoch change / log overflow),
+    /// in which case callers must rebuild from the start.
+    pub fn earliest_dirty_line_since(&self, epoch: u64, applied: usize) -> Option<usize> {
+        if epoch != self.edit_epoch || applied > self.edit_log.len() {
+            return None;
+        }
+        if applied == self.edit_log.len() {
+            return Some(usize::MAX);
+        }
+        let mut earliest = usize::MAX;
+        for e in &self.edit_log[applied..] {
+            let line = self.rope.char_to_line(e.start.min(self.len_chars()));
+            earliest = earliest.min(line);
+        }
+        Some(earliest)
+    }
+
+    fn tracks_edit_points(&self) -> bool {
+        self.rope.len_bytes() <= TREE_SITTER_MAX_BYTES
+            && self.rope.len_lines() <= TREE_SITTER_MAX_LINES
+    }
+
     /// Record an edit delta for incremental highlighting. If the log grows too long
     /// (e.g. a long batch of programmatic edits) it is reset with a fresh epoch, which
     /// forces the highlighter to do a full rebuild.
-    fn record_edit_delta(&mut self, start: usize, old_end: usize, new_end: usize) {
+    fn record_edit_delta(
+        &mut self,
+        start: usize,
+        old_end: usize,
+        new_end: usize,
+        start_pos: (usize, usize, usize),
+        old_end_pos: (usize, usize, usize),
+        new_end_pos: (usize, usize, usize),
+    ) {
         if self.edit_log.len() >= 256 {
             self.edit_log.clear();
             self.edit_epoch = next_edit_epoch();
@@ -904,6 +996,15 @@ impl Document {
             start,
             old_end,
             new_end,
+            start_byte: start_pos.0,
+            old_end_byte: old_end_pos.0,
+            new_end_byte: new_end_pos.0,
+            start_line: start_pos.1,
+            start_col: start_pos.2,
+            old_end_line: old_end_pos.1,
+            old_end_col: old_end_pos.2,
+            new_end_line: new_end_pos.1,
+            new_end_col: new_end_pos.2,
         });
     }
 
@@ -921,6 +1022,18 @@ impl Document {
             return self.cursor;
         }
         let inserted_chars = text.chars().count();
+        let track_points = self.tracks_edit_points();
+        let missing = (usize::MAX, 0, 0);
+        let start_pos = if track_points {
+            self.rope_point(start)
+        } else {
+            missing
+        };
+        let old_end_pos = if track_points {
+            self.rope_point(end)
+        } else {
+            missing
+        };
 
         // Try to merge with the previous edit for smoother undo granularity.
         let now = Self::now_ms();
@@ -977,7 +1090,15 @@ impl Document {
         if !text.is_empty() {
             self.rope.insert(start, text);
         }
+        if !self.has_cjk {
+            self.has_cjk = text_contains_cjk(text);
+        }
         let new_cursor = start + inserted_chars;
+        let new_end_pos = if track_points {
+            self.rope_point(new_cursor)
+        } else {
+            missing
+        };
 
         if !merged {
             self.undo_stack.push(EditRecord {
@@ -1001,7 +1122,7 @@ impl Document {
         self.anchor = None;
         self.goal_col = None;
         self.version = self.version.wrapping_add(1);
-        self.record_edit_delta(start, end, start + inserted_chars);
+        self.record_edit_delta(start, end, new_cursor, start_pos, old_end_pos, new_end_pos);
         self.highlight_dirty_from = self.highlight_dirty_from.min(
             self.rope
                 .char_to_line(start.min(self.rope.len_chars().saturating_sub(1))),
@@ -1078,13 +1199,40 @@ impl Document {
         let inserted_count = rec.inserted.chars().count();
         let removed_count = rec.removed.chars().count();
         let e = s + inserted_count;
+        let track_points = self.tracks_edit_points();
+        let missing = (usize::MAX, 0, 0);
+        let start_pos = if track_points {
+            self.rope_point(s)
+        } else {
+            missing
+        };
+        let old_end_pos = if track_points {
+            self.rope_point(e)
+        } else {
+            missing
+        };
         if e > s {
             self.rope.remove(s..e);
         }
         if !rec.removed.is_empty() {
             self.rope.insert(s, &rec.removed);
         }
-        self.record_edit_delta(s, s + inserted_count, s + removed_count);
+        if !self.has_cjk {
+            self.has_cjk = text_contains_cjk(&rec.removed);
+        }
+        let new_end_pos = if track_points {
+            self.rope_point(s + removed_count)
+        } else {
+            missing
+        };
+        self.record_edit_delta(
+            s,
+            s + inserted_count,
+            s + removed_count,
+            start_pos,
+            old_end_pos,
+            new_end_pos,
+        );
         self.cursor = rec.cursor_before.0.min(self.len_chars());
         self.anchor = rec.cursor_before.1.map(|a| a.min(self.len_chars()));
         self.goal_col = None;
@@ -1112,13 +1260,40 @@ impl Document {
         let removed_count = rec.removed.chars().count();
         let inserted_count = rec.inserted.chars().count();
         let e = s + removed_count;
+        let track_points = self.tracks_edit_points();
+        let missing = (usize::MAX, 0, 0);
+        let start_pos = if track_points {
+            self.rope_point(s)
+        } else {
+            missing
+        };
+        let old_end_pos = if track_points {
+            self.rope_point(e)
+        } else {
+            missing
+        };
         if e > s {
             self.rope.remove(s..e);
         }
         if !rec.inserted.is_empty() {
             self.rope.insert(s, &rec.inserted);
         }
-        self.record_edit_delta(s, s + removed_count, s + inserted_count);
+        if !self.has_cjk {
+            self.has_cjk = text_contains_cjk(&rec.inserted);
+        }
+        let new_end_pos = if track_points {
+            self.rope_point(s + inserted_count)
+        } else {
+            missing
+        };
+        self.record_edit_delta(
+            s,
+            s + removed_count,
+            s + inserted_count,
+            start_pos,
+            old_end_pos,
+            new_end_pos,
+        );
         self.cursor = rec.cursor_after.0.min(self.len_chars());
         self.anchor = rec.cursor_after.1.map(|a| a.min(self.len_chars()));
         self.goal_col = None;
@@ -1881,6 +2056,42 @@ impl Document {
         self.block.filter(|b| !b.is_empty())
     }
 
+    /// Convert the active rectangular block selection into multi-caret selections
+    /// (one selection/caret per covered line), as Zed and Notepad++ column editing
+    /// does once the mouse drag ends. Returns true when a block was committed.
+    pub fn commit_block(&mut self) -> bool {
+        let Some(b) = self.block else {
+            return false;
+        };
+        let last_line = self.len_lines().saturating_sub(1);
+        let cursor_line = b.cursor.0.min(last_line);
+        let (l0, _, l1, _) = b.normalized();
+        let l0 = l0.min(last_line);
+        let l1 = l1.min(last_line);
+        let mut lines: Vec<usize> = (l0..=l1).collect();
+        if let Some(pos) = lines.iter().position(|&line| line == cursor_line) {
+            let line = lines.remove(pos);
+            lines.insert(0, line);
+        }
+        let mut states = Vec::with_capacity(lines.len());
+        for line in lines {
+            let ls = self.line_start(line);
+            let len = self.line_chars(line);
+            let cursor_col = b.cursor.1.min(len);
+            let anchor_col = b.anchor.1.min(len);
+            let cursor = ls + cursor_col;
+            let anchor = if anchor_col == cursor_col {
+                None
+            } else {
+                Some(ls + anchor_col)
+            };
+            states.push((cursor, anchor, None));
+        }
+        self.block = None;
+        self.store_caret_states_full(&states);
+        true
+    }
+
     /// Text inside a block selection: one line per row, separated by `\n`.
     pub fn block_text(&self, b: &BlockSel) -> String {
         let (l0, c0, l1, c1) = b.normalized();
@@ -2421,14 +2632,20 @@ impl Document {
         let out: Vec<(usize, Option<usize>)> = states
             .into_iter()
             .map(|(pos, anchor)| {
-                let target = ((pos as isize) + delta).clamp(0, len as isize) as usize;
+                let target = if !extend {
+                    match anchor.map(|a| a.min(len)).filter(|a| *a != pos) {
+                        // Like Zed / Notepad++, a plain arrow collapses each
+                        // selection to its edge before moving further.
+                        Some(a) if delta < 0 => a.min(pos),
+                        Some(a) if delta > 0 => a.max(pos),
+                        _ => ((pos as isize) + delta).clamp(0, len as isize) as usize,
+                    }
+                } else {
+                    ((pos as isize) + delta).clamp(0, len as isize) as usize
+                };
                 let new_anchor = if extend {
                     let a = anchor.unwrap_or(pos);
-                    if a == target {
-                        None
-                    } else {
-                        Some(a)
-                    }
+                    if a == target { None } else { Some(a) }
                 } else {
                     None
                 };
@@ -2456,11 +2673,7 @@ impl Document {
                 let np = self.clamp_to_line(target, goal);
                 let new_anchor = if extend {
                     let a = anchor.unwrap_or(pos);
-                    if a == np {
-                        None
-                    } else {
-                        Some(a)
-                    }
+                    if a == np { None } else { Some(a) }
                 } else {
                     None
                 };
@@ -2487,11 +2700,7 @@ impl Document {
                 .min(len);
                 let new_anchor = if extend {
                     let a = anchor.unwrap_or(pos);
-                    if a == target {
-                        None
-                    } else {
-                        Some(a)
-                    }
+                    if a == target { None } else { Some(a) }
                 } else {
                     None
                 };
@@ -2525,11 +2734,7 @@ impl Document {
                 };
                 let new_anchor = if extend {
                     let a = anchor.unwrap_or(pos);
-                    if a == target {
-                        None
-                    } else {
-                        Some(a)
-                    }
+                    if a == target { None } else { Some(a) }
                 } else {
                     None
                 };
@@ -2556,11 +2761,7 @@ impl Document {
                 };
                 let new_anchor = if extend {
                     let a = anchor.unwrap_or(pos);
-                    if a == target {
-                        None
-                    } else {
-                        Some(a)
-                    }
+                    if a == target { None } else { Some(a) }
                 } else {
                     None
                 };
@@ -2784,6 +2985,9 @@ impl Document {
     /// becomes U+FFFD). Clears undo history and marks the document dirty.
     pub fn replace_from_bytes(&mut self, bytes: &[u8]) {
         let (rope, eol, encoding) = fileio::decode_bytes(bytes);
+        if !self.has_cjk {
+            self.has_cjk = rope_contains_cjk(&rope);
+        }
         self.rope = rope;
         self.eol = eol;
         self.encoding = encoding;
@@ -2820,6 +3024,9 @@ impl Document {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| target.display().to_string());
+        if !self.has_cjk && self.display_name.chars().any(is_cjk_char) {
+            self.has_cjk = true;
+        }
         self.dirty = false;
         self.saved_version = self.version;
         if self.encoding == Encoding::Utf8Lossy {
@@ -2848,6 +3055,9 @@ impl Document {
         let meta =
             std::fs::metadata(path).map_err(|e| format!("Cannot stat {}: {e}", path.display()))?;
         let (rope, eol, encoding) = fileio::decode_bytes(bytes);
+        if !self.has_cjk {
+            self.has_cjk = rope_contains_cjk(&rope);
+        }
         self.rope = rope;
         self.eol = eol;
         self.encoding = encoding;
@@ -2856,6 +3066,9 @@ impl Document {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_else(|| path.display().to_string());
+        if !self.has_cjk && self.display_name.chars().any(is_cjk_char) {
+            self.has_cjk = true;
+        }
         self.undo_stack.clear();
         self.redo_stack.clear();
         self.last_kind = None;
@@ -3108,6 +3321,16 @@ mod tests {
         assert_eq!(doc.len_chars(), 0);
         assert_eq!(doc.line_col(0), (0, 0));
         assert_eq!(doc.line_text(0), "");
+    }
+
+    #[test]
+    fn cjk_presence_is_tracked_across_load_and_edit() {
+        let cjk = Document::from_text("zh.txt", "你好，世界\n");
+        assert!(cjk.has_cjk);
+        let mut ascii = Document::from_text("en.txt", "hello\n");
+        assert!(!ascii.has_cjk);
+        ascii.apply_edit(0, 0, "中", EditKind::Other);
+        assert!(ascii.has_cjk);
     }
 
     #[test]

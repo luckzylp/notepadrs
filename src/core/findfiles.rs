@@ -428,10 +428,11 @@ mod tests {
         let res = search_folder(&req).unwrap();
         assert_eq!(res.matches.len(), 3);
         assert!(res.truncated);
-        assert!(res
-            .matches
-            .iter()
-            .all(|m| m.path.extension().unwrap() == "txt"));
+        assert!(
+            res.matches
+                .iter()
+                .all(|m| m.path.extension().unwrap() == "txt")
+        );
 
         let mut only_rs = FindFilesRequest::new(&dir, "key", SearchOptions::default());
         only_rs.include = ".RS".into();
@@ -532,18 +533,22 @@ mod tests {
     fn replace_folder_rejects_bad_input() {
         let missing = temp_dir("replace_missing").join("nope");
         let mut req = FindFilesRequest::new(&missing, "x", SearchOptions::default());
-        assert!(replace_folder(&ReplaceFilesRequest {
-            find: req.clone(),
-            replacement: "y".into()
-        })
-        .is_err());
+        assert!(
+            replace_folder(&ReplaceFilesRequest {
+                find: req.clone(),
+                replacement: "y".into()
+            })
+            .is_err()
+        );
         req.folder = temp_dir("replace_empty");
         req.query = String::new();
-        assert!(replace_folder(&ReplaceFilesRequest {
-            find: req,
-            replacement: "y".into()
-        })
-        .is_err());
+        assert!(
+            replace_folder(&ReplaceFilesRequest {
+                find: req,
+                replacement: "y".into()
+            })
+            .is_err()
+        );
     }
 
     #[test]

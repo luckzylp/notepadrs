@@ -7,6 +7,7 @@
 //! the editor while keeping syntect as the fallback for languages without a
 //! tree-sitter grammar.
 
+use crate::core::document::EditDelta;
 use crate::core::syntax::HighlightSpan;
 use egui::Color32;
 use std::sync::{LazyLock, OnceLock};
@@ -474,14 +475,7 @@ pub struct TsState {
     key: &'static str,
     tree: tree_sitter::Tree,
     text: String,
-}
-
-/// An edit in char coordinates (see `Document`'s edit log).
-#[derive(Clone, Copy, Debug)]
-pub struct CharEdit {
-    pub start: usize,
-    pub old_end: usize,
-    pub new_end: usize,
+    parser: Parser,
 }
 
 /// Byte ranges `(content_start, content_end)` of every line (newline excluded).
@@ -623,7 +617,7 @@ fn build_spans(
 /// Highlight `text` (whole document) with tree-sitter, returning the parse state and
 /// per-line spans with byte offsets relative to each line's content.
 pub fn highlight_full(
-    text: &str,
+    text: impl Into<String>,
     language: &str,
     theme: &Theme,
 ) -> Option<(TsState, Vec<Vec<HighlightSpan>>)> {
@@ -632,10 +626,11 @@ pub fn highlight_full(
     let lang = (spec.language)();
     let mut parser = Parser::new();
     parser.set_language(&lang).ok()?;
-    let tree = parser.parse(text, None)?;
+    let text = text.into();
+    let tree = parser.parse(text.as_str(), None)?;
     let colors = SyntaxColors::from_theme(theme);
-    let ranges = line_ranges(text);
-    let captures = collect_captures(query, tree.root_node(), text, None);
+    let ranges = line_ranges(&text);
+    let captures = collect_captures(query, tree.root_node(), &text, None);
     let lines = build_spans(
         &captures,
         &ranges,
@@ -647,39 +642,11 @@ pub fn highlight_full(
         TsState {
             key: spec.key,
             tree,
-            text: text.to_string(),
+            text,
+            parser,
         },
         lines,
     ))
-}
-
-fn char_to_byte(s: &str, char_idx: usize) -> Option<usize> {
-    if char_idx == 0 {
-        return Some(0);
-    }
-    let mut count = 0usize;
-    for (b, _) in s.char_indices() {
-        if count == char_idx {
-            return Some(b);
-        }
-        count += 1;
-    }
-    if count == char_idx {
-        Some(s.len())
-    } else {
-        None
-    }
-}
-
-fn point_at(s: &str, byte: usize) -> tree_sitter::Point {
-    let b = byte.min(s.len());
-    let prefix = &s.as_bytes()[..b];
-    let row = prefix.iter().filter(|&&c| c == b'\n').count();
-    let column = match prefix.iter().rposition(|&c| c == b'\n') {
-        Some(pos) => b - pos - 1,
-        None => b,
-    };
-    tree_sitter::Point { row, column }
 }
 
 fn line_of_byte(ranges: &[(usize, usize)], byte: usize) -> usize {
@@ -697,8 +664,8 @@ fn line_of_byte(ranges: &[(usize, usize)], byte: usize) -> usize {
 pub fn highlight_incremental(
     state: &mut TsState,
     spans: &mut [Vec<HighlightSpan>],
-    new_text: &str,
-    edit: CharEdit,
+    inserted_text: &str,
+    edit: &EditDelta,
     theme: &Theme,
 ) -> bool {
     let Some(spec) = spec_for_key(state.key) else {
@@ -707,48 +674,64 @@ pub fn highlight_incremental(
     let Some(query) = spec.compiled_query() else {
         return false;
     };
-    let ranges = line_ranges(new_text);
+    let start_byte = edit.start_byte;
+    let old_end_byte = edit.old_end_byte;
+    let new_end_byte = edit.new_end_byte;
+    if start_byte == usize::MAX
+        || old_end_byte == usize::MAX
+        || new_end_byte == usize::MAX
+        || start_byte > state.text.len()
+        || old_end_byte > state.text.len()
+        || old_end_byte < start_byte
+        || new_end_byte < start_byte
+        || !state.text.is_char_boundary(start_byte)
+        || !state.text.is_char_boundary(old_end_byte)
+        || new_end_byte - start_byte != inserted_text.len()
+    {
+        return false;
+    }
+    // Keep the cached text in sync with the document without copying the whole
+    // buffer on every keystroke.
+    state
+        .text
+        .replace_range(start_byte..old_end_byte, inserted_text);
+    let ranges = line_ranges(&state.text);
     if ranges.len() != spans.len() {
         return false;
     }
-    let Some(byte_start) = char_to_byte(&state.text, edit.start) else {
-        return false;
-    };
-    let Some(old_end_byte) = char_to_byte(&state.text, edit.old_end) else {
-        return false;
-    };
-    let Some(new_end_byte) = char_to_byte(new_text, edit.new_end) else {
-        return false;
-    };
-    if old_end_byte < byte_start || new_end_byte < byte_start {
-        return false;
-    }
     let input_edit = tree_sitter::InputEdit {
-        start_byte: byte_start,
+        start_byte,
         old_end_byte,
         new_end_byte,
-        start_position: point_at(&state.text, byte_start),
-        old_end_position: point_at(&state.text, old_end_byte),
-        new_end_position: point_at(new_text, new_end_byte),
+        start_position: tree_sitter::Point {
+            row: edit.start_line,
+            column: edit.start_col,
+        },
+        old_end_position: tree_sitter::Point {
+            row: edit.old_end_line,
+            column: edit.old_end_col,
+        },
+        new_end_position: tree_sitter::Point {
+            row: edit.new_end_line,
+            column: edit.new_end_col,
+        },
     };
-    let lang = (spec.language)();
-    let mut parser = Parser::new();
-    if parser.set_language(&lang).is_err() {
-        return false;
-    }
-    state.tree.edit(&input_edit);
-    let Some(new_tree) = parser.parse(new_text, Some(&state.tree)) else {
+    let TsState {
+        tree, text, parser, ..
+    } = state;
+    tree.edit(&input_edit);
+    let Some(new_tree) = parser.parse(text.as_str(), Some(&*tree)) else {
         return false;
     };
-    let changed: Vec<tree_sitter::Range> = state.tree.changed_ranges(&new_tree).collect();
+    let changed: Vec<tree_sitter::Range> = tree.changed_ranges(&new_tree).collect();
 
     let mut intervals: Vec<(usize, usize)> = Vec::new();
     let mut hit_limit = false;
     {
         let root = new_tree.root_node();
         let mut add_range = |lo: usize, hi: usize, hit_limit: &mut bool| {
-            let mut lo = lo.min(new_text.len());
-            let mut hi = hi.min(new_text.len());
+            let mut lo = lo.min(text.len());
+            let mut hi = hi.min(text.len());
             if hi < lo {
                 hi = lo;
             }
@@ -781,7 +764,7 @@ pub fn highlight_incremental(
             let last = line_of_byte(&ranges, hi.saturating_sub(1).max(lo));
             intervals.push((first, last));
         };
-        add_range(byte_start, new_end_byte, &mut hit_limit);
+        add_range(start_byte, new_end_byte, &mut hit_limit);
         for r in &changed {
             add_range(r.start_byte, r.end_byte, &mut hit_limit);
         }
@@ -810,9 +793,9 @@ pub fn highlight_incremental(
             let byte_hi = if l1 + 1 < ranges.len() {
                 ranges[l1 + 1].0
             } else {
-                new_text.len()
+                text.len()
             };
-            let captures = collect_captures(query, root, new_text, Some(byte_lo..byte_hi));
+            let captures = collect_captures(query, root, text, Some(byte_lo..byte_hi));
             // A capture reaching outside the queried window means the partial update
             // would be incomplete; fall back to a full rebuild.
             if captures
@@ -832,9 +815,7 @@ pub fn highlight_incremental(
             }
         }
     }
-    state.tree = new_tree;
-    state.text.clear();
-    state.text.push_str(new_text);
+    *tree = new_tree;
     true
 }
 

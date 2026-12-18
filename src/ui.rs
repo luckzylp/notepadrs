@@ -16,8 +16,9 @@ use crate::editor::hex;
 use crate::editor::{self, EditorEnv, EditorView, FindPaint};
 use crate::icons::{self, Icon};
 use egui::{
-    pos2, vec2, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Key, Layout,
-    Margin, Modifiers, PointerButton, Rect, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Key, Layout, Margin,
+    Modifiers, PointerButton, Rect, RichText, Sense, Shadow, Stroke, StrokeKind, Ui, Vec2, pos2,
+    vec2,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -192,6 +193,75 @@ impl Default for UiLocal {
     }
 }
 
+/// Whether any visible document, filename or editable UI string currently needs the
+/// lazy CJK fallback font. Called only until that font has been loaded.
+pub fn needs_cjk(state: &EditorApp, local: &UiLocal) -> bool {
+    fn wide(text: &str) -> bool {
+        crate::core::document::text_contains_cjk(text)
+    }
+    fn path_wide(path: &std::path::Path) -> bool {
+        path.to_string_lossy()
+            .chars()
+            .any(crate::core::document::is_cjk_char)
+    }
+    fn opt_wide(text: Option<&str>) -> bool {
+        text.is_some_and(wide)
+    }
+    if state.tabs.iter().any(|tab| {
+        tab.doc.has_cjk
+            || wide(&tab.doc.display_name)
+            || tab.doc.path.as_ref().is_some_and(|p| path_wide(p))
+    }) {
+        return true;
+    }
+    if state.settings.sidebar_visible
+        && (state.sidebar_root.as_ref().is_some_and(|p| path_wide(p))
+            || state
+                .sidebar_cache
+                .values()
+                .flatten()
+                .any(|e| wide(&e.name) || path_wide(&e.path)))
+    {
+        return true;
+    }
+    if let Some(draft) = local.settings_draft.as_ref() {
+        if state.fonts.ui_families.iter().any(|f| wide(f))
+            || state.fonts.mono_families.iter().any(|f| wide(f))
+            || opt_wide(state.fonts.ui.as_deref())
+            || opt_wide(state.fonts.mono.as_deref())
+            || opt_wide(draft.ui_font.as_deref())
+            || opt_wide(draft.editor_font.as_deref())
+            || opt_wide(state.settings.ui_font.as_deref())
+            || opt_wide(state.settings.editor_font.as_deref())
+        {
+            return true;
+        }
+    }
+    if state.find_files.scanning
+        || state.find_files.status.as_deref().is_some_and(wide)
+        || state
+            .find_files
+            .results
+            .iter()
+            .any(|m| path_wide(&m.path) || wide(&m.preview))
+    {
+        return true;
+    }
+    wide(&local.find_query)
+        || wide(&local.find_replacement)
+        || wide(&local.sidebar_filter)
+        || wide(&local.fif.query)
+        || wide(&local.fif.replacement)
+        || wide(&local.fif.folder)
+        || wide(&local.fif.include)
+        || local.goto.as_ref().is_some_and(|g| wide(&g.input))
+        || local.palette_ui.as_ref().is_some_and(|p| wide(&p.query))
+        || wide(&state.find.query)
+        || wide(&state.find.replacement)
+        || state.find.error.as_deref().is_some_and(wide)
+        || state.toasts.iter().any(|t| wide(&t.text))
+}
+
 /// A per-frame UI handle borrowing the read-only engine state and the mutable UI-local
 /// state. All methods render widgets and queue [`Action`]s into `local.pending`.
 pub struct UiFrame<'a> {
@@ -347,7 +417,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Alt+↑ / Alt+↓", "Move line or selection up / down"),
     ("Ctrl+Click", "Add / remove a caret (multi-caret editing)"),
     ("Ctrl+Alt+↑ / Ctrl+Alt+↓", "Add caret above / below"),
-    ("Alt+Drag", "Rectangular (column) selection"),
+    ("Shift+Alt+Drag", "Rectangular (column) selection"),
     ("Ctrl+/", "Toggle line comment"),
     ("Ctrl+J", "Join lines"),
     ("Tab / Shift+Tab", "Indent / outdent selection"),
@@ -3479,6 +3549,9 @@ impl UiFrame<'_> {
         let mut restart = false;
         if self.local.settings_draft.is_none() {
             self.local.settings_draft = Some(st.settings.clone());
+            if st.fonts.ui_families.is_empty() && st.fonts.mono_families.is_empty() {
+                self.local.pending.push(Action::RefreshFontFamilies);
+            }
         }
         let mut draft = self.local.settings_draft.clone().unwrap_or_default();
         let chrome = self.dialog_chrome();
@@ -3661,7 +3734,7 @@ impl UiFrame<'_> {
                             changed |= ui
                                 .checkbox(&mut settings.rounded_corners, "Rounded window corners")
                                 .on_hover_text(
-                                    "DWM rounding on Windows 11; transparent composited corners with the GPU backend on Wayland, X11 and macOS (12 px on Linux Wayland GNOME, matching Chrome/GNOME; 10 px elsewhere)",
+                                    "DWM rounding on Windows 11; transparent composited corners with the GPU backend on Wayland, X11 and macOS and with the CPU backend on Linux Wayland (12 px on Linux Wayland GNOME, matching Chrome/GNOME; 10 px elsewhere)",
                                 )
                                 .changed();
                             ui.horizontal(|ui| {

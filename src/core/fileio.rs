@@ -8,10 +8,10 @@
 //! UTF-16 LE and UTF-16 BE. Line endings (LF, CRLF, CR) are detected while decoding and
 //! normalized to LF in memory; saving converts back to the document's EOL style.
 
-use crate::core::document::{Encoding, Eol};
-use ropey::Rope;
+use crate::core::document::{Encoding, Eol, rope_contains_cjk};
+use ropey::{Rope, RopeBuilder};
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 
 /// Chunk size used for streaming reads and writes.
@@ -27,6 +27,7 @@ pub struct LoadedFile {
     pub rope: Rope,
     pub eol: Eol,
     pub encoding: Encoding,
+    pub has_cjk: bool,
     /// Size of the file on disk in bytes.
     pub disk_bytes: u64,
 }
@@ -222,6 +223,8 @@ struct EolScanner {
     crlf: usize,
     lf: usize,
     cr: usize,
+    /// Saw a UTF-8 lead byte that could start a CJK character.
+    wide_seen: bool,
 }
 
 impl EolScanner {
@@ -316,11 +319,45 @@ impl EolScanner {
 // Streaming load
 // ---------------------------------------------------------------------------
 
+/// Append decoded text to the rope, copying only when CR/CRLF normalization is
+/// actually needed. The common LF-only path scans once and appends the chunk as-is.
+fn push_text(
+    raw: &str,
+    scanner: &mut EolScanner,
+    builder: &mut RopeBuilder,
+    normalized: &mut String,
+) {
+    if raw.is_empty() {
+        return;
+    }
+    if !scanner.pending_cr {
+        let bytes = raw.as_bytes();
+        if !bytes.contains(&b'\r') {
+            scanner.lf += bytes.iter().filter(|&&b| b == b'\n').count();
+            if !scanner.wide_seen && !raw.is_ascii() {
+                scanner.wide_seen = bytes.iter().any(|&b| b >= 0xE2);
+            }
+            builder.append(raw);
+            return;
+        }
+        if !scanner.wide_seen && bytes.iter().any(|&b| b >= 0xE2) {
+            scanner.wide_seen = true;
+        }
+    } else if !scanner.wide_seen && raw.as_bytes().iter().any(|&b| b >= 0xE2) {
+        scanner.wide_seen = true;
+    }
+    normalized.clear();
+    scanner.feed(raw, normalized);
+    if !normalized.is_empty() {
+        builder.append(normalized);
+    }
+}
+
 fn ingest(
     raw: &str,
     scanner: &mut EolScanner,
     probe_left: &mut usize,
-    rope: &mut Rope,
+    builder: &mut RopeBuilder,
     normalized: &mut String,
 ) -> Result<(), String> {
     if raw.is_empty() {
@@ -337,11 +374,7 @@ fn ingest(
             *probe_left -= 1;
         }
     }
-    normalized.clear();
-    scanner.feed(raw, normalized);
-    if !normalized.is_empty() {
-        rope.insert(rope.len_chars(), normalized);
-    }
+    push_text(raw, scanner, builder, normalized);
     Ok(())
 }
 
@@ -390,7 +423,7 @@ fn sniff_utf16(head: &[u8]) -> Option<bool> {
 
 /// Detect a legacy code page for non-UTF-8 data using `chardetng`.
 fn detect_legacy_encoding(path: &Path, head: &[u8]) -> Encoding {
-    let max = 512 * 1024;
+    let max = 64 * 1024;
     let mut sample = Vec::new();
     if let Ok(mut file) = File::open(path) {
         let _ = std::io::Read::by_ref(&mut file)
@@ -416,17 +449,16 @@ fn decode_legacy_file(path: &Path, enc: Encoding) -> Result<LoadedFile, String> 
     let Some(codec) = enc.codec() else {
         return Err(format!("{} is not a legacy encoding", enc.label()));
     };
-    let file = File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let disk_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut reader = BufReader::with_capacity(IO_CHUNK, file);
     let mut decoder = codec.new_decoder_without_bom_handling();
-    let mut rope = Rope::new();
+    let mut builder = RopeBuilder::new();
     let mut scanner = EolScanner::default();
     let mut buf = vec![0u8; IO_CHUNK];
     let mut decoded = String::new();
     let mut normalized = String::new();
     loop {
-        let n = read_chunk(&mut reader, &mut buf, path)?;
+        let n = read_chunk(&mut file, &mut buf, path)?;
         let last = n == 0;
         let mut src: &[u8] = &buf[..n];
         loop {
@@ -436,11 +468,7 @@ fn decode_legacy_file(path: &Path, enc: Encoding) -> Result<LoadedFile, String> 
             decoded.reserve(src.len() * 4 + 64);
             let (res, read, _) = decoder.decode_to_string(src, &mut decoded, last);
             if !decoded.is_empty() {
-                normalized.clear();
-                scanner.feed(&decoded, &mut normalized);
-                if !normalized.is_empty() {
-                    rope.insert(rope.len_chars(), &normalized);
-                }
+                push_text(&decoded, &mut scanner, &mut builder, &mut normalized);
             }
             src = &src[read..];
             match res {
@@ -460,12 +488,15 @@ fn decode_legacy_file(path: &Path, enc: Encoding) -> Result<LoadedFile, String> 
     normalized.clear();
     scanner.finish(&mut normalized);
     if !normalized.is_empty() {
-        rope.insert(rope.len_chars(), &normalized);
+        builder.append(&normalized);
     }
+    let rope = builder.finish();
+    let has_cjk = scanner.wide_seen && rope_contains_cjk(&rope);
     Ok(LoadedFile {
         rope,
         eol: scanner.eol(),
         encoding: enc,
+        has_cjk,
         disk_bytes,
     })
 }
@@ -476,15 +507,14 @@ fn decode_legacy_file(path: &Path, enc: Encoding) -> Result<LoadedFile, String> 
 /// heuristic → strict streaming UTF-8 → `chardetng` legacy detection (GBK, Big5,
 /// Shift-JIS, EUC-JP/KR, Windows-125x, …).
 pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFile, String> {
-    let file = File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
+    let mut file = File::open(path).map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     let disk_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let mut reader = BufReader::with_capacity(IO_CHUNK, file);
 
     // Peek the first bytes to detect a BOM / UTF-16 without BOM.
     let mut head = [0u8; 8192];
     let mut filled = 0usize;
     while filled < head.len() {
-        let n = read_chunk(&mut reader, &mut head[filled..], path)?;
+        let n = read_chunk(&mut file, &mut head[filled..], path)?;
         if n == 0 {
             break;
         }
@@ -526,9 +556,9 @@ pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFil
         }
     };
 
-    let mut stream = std::io::Cursor::new(head[skip.min(head.len())..].to_vec()).chain(reader);
+    let mut stream = std::io::Cursor::new(&head[skip.min(head.len())..]).chain(file);
     let mut buf = vec![0u8; IO_CHUNK];
-    let mut rope = Rope::new();
+    let mut builder = RopeBuilder::new();
     let mut scanner = EolScanner::default();
     let mut probe_left = BINARY_PROBE_LIMIT;
     let mut raw = String::new();
@@ -548,7 +578,7 @@ pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFil
                     &raw,
                     &mut scanner,
                     &mut probe_left,
-                    &mut rope,
+                    &mut builder,
                     &mut normalized,
                 )?;
             }
@@ -558,7 +588,7 @@ pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFil
                 &raw,
                 &mut scanner,
                 &mut probe_left,
-                &mut rope,
+                &mut builder,
                 &mut normalized,
             )?;
             decoder.had_error
@@ -576,7 +606,7 @@ pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFil
                     &raw,
                     &mut scanner,
                     &mut probe_left,
-                    &mut rope,
+                    &mut builder,
                     &mut normalized,
                 )?;
             }
@@ -586,7 +616,7 @@ pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFil
                 &raw,
                 &mut scanner,
                 &mut probe_left,
-                &mut rope,
+                &mut builder,
                 &mut normalized,
             )?;
             decoder.had_error
@@ -597,8 +627,9 @@ pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFil
     normalized.clear();
     scanner.finish(&mut normalized);
     if !normalized.is_empty() {
-        rope.insert(rope.len_chars(), &normalized);
+        builder.append(&normalized);
     }
+    drop(stream);
 
     if mode == Mode::Utf8 && had_error && !forced_ok && !bom_out {
         // Not valid UTF-8 and no BOM: auto-detect a legacy code page and re-decode.
@@ -647,10 +678,13 @@ pub fn load_file_with(path: &Path, forced: Option<Encoding>) -> Result<LoadedFil
         },
     };
 
+    let rope = builder.finish();
+    let has_cjk = scanner.wide_seen && rope_contains_cjk(&rope);
     Ok(LoadedFile {
         rope,
         eol: scanner.eol(),
         encoding,
+        has_cjk,
         disk_bytes,
     })
 }
@@ -678,7 +712,7 @@ fn decode_bytes_inner(bytes: &[u8]) -> (Rope, Eol, Encoding) {
         (false, false, 0, Encoding::Utf8)
     };
     let body = &bytes[skip.min(bytes.len())..];
-    let mut rope = Rope::new();
+    let mut builder = RopeBuilder::new();
     let mut scanner = EolScanner::default();
     let mut raw = String::new();
     let mut normalized = String::new();
@@ -688,49 +722,33 @@ fn decode_bytes_inner(bytes: &[u8]) -> (Rope, Eol, Encoding) {
         for chunk in body.chunks(IO_CHUNK) {
             raw.clear();
             decoder.push(chunk, &mut raw);
-            normalized.clear();
-            scanner.feed(&raw, &mut normalized);
-            if !normalized.is_empty() {
-                rope.insert(rope.len_chars(), &normalized);
-            }
+            push_text(&raw, &mut scanner, &mut builder, &mut normalized);
         }
         raw.clear();
         decoder.finish(&mut raw);
-        normalized.clear();
-        scanner.feed(&raw, &mut normalized);
-        if !normalized.is_empty() {
-            rope.insert(rope.len_chars(), &normalized);
-        }
+        push_text(&raw, &mut scanner, &mut builder, &mut normalized);
         decoder.had_error
     } else {
         let mut decoder = Utf8Chunker::new();
         for chunk in body.chunks(IO_CHUNK) {
             raw.clear();
             decoder.push(chunk, &mut raw);
-            normalized.clear();
-            scanner.feed(&raw, &mut normalized);
-            if !normalized.is_empty() {
-                rope.insert(rope.len_chars(), &normalized);
-            }
+            push_text(&raw, &mut scanner, &mut builder, &mut normalized);
         }
         raw.clear();
         decoder.finish(&mut raw);
-        normalized.clear();
-        scanner.feed(&raw, &mut normalized);
-        if !normalized.is_empty() {
-            rope.insert(rope.len_chars(), &normalized);
-        }
+        push_text(&raw, &mut scanner, &mut builder, &mut normalized);
         decoder.had_error
     };
     normalized.clear();
     scanner.finish(&mut normalized);
     if !normalized.is_empty() {
-        rope.insert(rope.len_chars(), &normalized);
+        builder.append(&normalized);
     }
     if encoding == Encoding::Utf8 && had_error {
         encoding = Encoding::Utf8Lossy;
     }
-    (rope, scanner.eol(), encoding)
+    (builder.finish(), scanner.eol(), encoding)
 }
 
 /// Encode a rope into a byte vector using the document's EOL and encoding.
@@ -794,13 +812,22 @@ fn write_stream<W: Write>(
     eol: Eol,
     encoding: Encoding,
 ) -> std::io::Result<()> {
+    const WRITE_BATCH: usize = 16 * 1024;
     match encoding {
         Encoding::Utf8Bom => w.write_all(&[0xEF, 0xBB, 0xBF])?,
         Encoding::Utf16LeBom | Encoding::Ucs2LeBom => w.write_all(&[0xFF, 0xFE])?,
         Encoding::Utf16BeBom | Encoding::Ucs2BeBom => w.write_all(&[0xFE, 0xFF])?,
         _ => {}
     }
-    let mut text = String::with_capacity(IO_CHUNK + 16);
+    // LF-only UTF-8 can be copied straight from the rope chunks without a
+    // temporary String allocation or EOL scan.
+    if encoding.codec().is_none() && !encoding.is_utf16() && eol == Eol::Lf {
+        for chunk in rope.chunks() {
+            w.write_all(chunk.as_bytes())?;
+        }
+        return Ok(());
+    }
+    let mut text = String::with_capacity(WRITE_BATCH + 16);
 
     // Legacy code pages: stream through encoding_rs.
     if let Some(codec) = encoding.codec() {
@@ -840,42 +867,62 @@ fn write_stream<W: Write>(
     let utf16 = encoding.is_utf16();
     let little = encoding.is_little_endian();
     let ucs2 = encoding.is_ucs2();
-    let mut units: Vec<u16> = Vec::with_capacity(IO_CHUNK / 2 + 16);
+    let mut units: Vec<u16> = Vec::with_capacity(WRITE_BATCH + 16);
+    text.clear();
     for chunk in rope.chunks() {
-        text.clear();
         push_with_eol(chunk, eol, &mut text);
         if utf16 {
-            units.clear();
-            if ucs2 {
-                // UCS-2 can only represent the BMP; substitute U+FFFD for astral characters.
-                units.extend(text.chars().map(|ch| {
-                    if (ch as u32) <= 0xFFFF {
-                        ch as u16
-                    } else {
-                        0xFFFD
-                    }
-                }));
-            } else {
-                units.extend(text.encode_utf16());
+            if text.len() >= WRITE_BATCH {
+                write_utf16_chunk(w, &text, little, ucs2, &mut units)?;
+                text.clear();
             }
-            // Swap in place on the opposite endianness, then write the raw UTF-16 bytes
-            // in one bulk copy instead of encoding unit by unit.
-            let swap = (cfg!(target_endian = "little") && !little)
-                || (cfg!(target_endian = "big") && little);
-            if swap {
-                for u in &mut units {
-                    *u = u.swap_bytes();
-                }
-            }
-            // SAFETY: `u16` has no padding and the slice length is `units.len() * 2` bytes.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2) };
-            w.write_all(bytes)?;
+        } else if text.len() >= WRITE_BATCH {
+            w.write_all(text.as_bytes())?;
+            text.clear();
+        }
+    }
+    if !text.is_empty() {
+        if utf16 {
+            write_utf16_chunk(w, &text, little, ucs2, &mut units)?;
         } else {
             w.write_all(text.as_bytes())?;
         }
     }
     Ok(())
+}
+
+fn write_utf16_chunk<W: Write>(
+    w: &mut W,
+    text: &str,
+    little: bool,
+    ucs2: bool,
+    units: &mut Vec<u16>,
+) -> std::io::Result<()> {
+    units.clear();
+    if ucs2 {
+        // UCS-2 can only represent the BMP; substitute U+FFFD for astral characters.
+        units.extend(text.chars().map(|ch| {
+            if (ch as u32) <= 0xFFFF {
+                ch as u16
+            } else {
+                0xFFFD
+            }
+        }));
+    } else {
+        units.extend(text.encode_utf16());
+    }
+    // Swap in place on the opposite endianness, then write the raw UTF-16 bytes
+    // in one bulk copy instead of encoding unit by unit.
+    let swap =
+        (cfg!(target_endian = "little") && !little) || (cfg!(target_endian = "big") && little);
+    if swap {
+        for u in units.iter_mut() {
+            *u = u.swap_bytes();
+        }
+    }
+    // SAFETY: `u16` has no padding and the slice length is `units.len() * 2` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2) };
+    w.write_all(bytes)
 }
 
 #[cfg(test)]

@@ -11,7 +11,8 @@
 //!   The layout is parsed and the buttons are drawn on the requested side in the
 //!   requested order. `NOTEPADRS_BUTTON_LAYOUT` overrides detection (also used by tests).
 //! * **Rounded window corners** — handled natively on Windows 11 (DWM) and by
-//!   transparent compositing on GPU backends elsewhere (see `render::run`).
+//!   transparent compositing on GPU backends everywhere else, plus the CPU backend's
+//!   ARGB composite path on Linux Wayland (see `render::run`).
 
 /// A window control drawn in the self-drawn title bar.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

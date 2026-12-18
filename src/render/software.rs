@@ -15,20 +15,28 @@ struct Texture {
     height: usize,
     /// Premultiplied RGBA, row-major.
     pixels: Vec<u8>,
+    /// Every texel is premultiplied white (`r == g == b == a`), as in the font
+    /// atlas. Sampling can then read only the alpha channel and replicate it.
+    premultiplied_white: bool,
 }
 
 impl Texture {
     fn from_color_image(image: &egui::ColorImage) -> Self {
         let [w, h] = image.size;
         let mut pixels = Vec::with_capacity(w * h * 4);
+        let mut premultiplied_white = true;
         for px in &image.pixels {
             let [r, g, b, a] = px.to_array();
+            if r != a || g != a || b != a {
+                premultiplied_white = false;
+            }
             pixels.extend_from_slice(&[r, g, b, a]);
         }
         Self {
             width: w,
             height: h,
             pixels,
+            premultiplied_white,
         }
     }
 
@@ -73,6 +81,35 @@ impl Texture {
             out[ch] = (top * (1.0 - ty) + bot * ty) / 255.0;
         }
         out
+    }
+
+    /// Bilinear sample of the alpha channel for premultiplied-white textures.
+    #[inline(always)]
+    fn sample_bilinear_alpha(&self, u: f32, v: f32) -> f32 {
+        if self.width == 0 || self.height == 0 {
+            return 1.0;
+        }
+        let fw = self.width as f32;
+        let fh = self.height as f32;
+        let x = u * fw - 0.5;
+        let y = v * fh - 0.5;
+        let x0 = x.floor();
+        let y0 = y.floor();
+        let tx = x - x0;
+        let ty = y - y0;
+        let x0i = (x0 as i32).clamp(0, self.width as i32 - 1) as usize;
+        let y0i = (y0 as i32).clamp(0, self.height as i32 - 1) as usize;
+        let x1i = (x0 as i32 + 1).clamp(0, self.width as i32 - 1) as usize;
+        let y1i = (y0 as i32 + 1).clamp(0, self.height as i32 - 1) as usize;
+        let row0 = y0i * self.width;
+        let row1 = y1i * self.width;
+        let a00 = self.pixels[(row0 + x0i) * 4 + 3] as f32;
+        let a10 = self.pixels[(row0 + x1i) * 4 + 3] as f32;
+        let a01 = self.pixels[(row1 + x0i) * 4 + 3] as f32;
+        let a11 = self.pixels[(row1 + x1i) * 4 + 3] as f32;
+        let top = a00 * (1.0 - tx) + a10 * tx;
+        let bot = a01 * (1.0 - tx) + a11 * tx;
+        (top * (1.0 - ty) + bot * ty) / 255.0
     }
 }
 
@@ -132,6 +169,16 @@ impl SoftwareRenderer {
         self.textures.len()
     }
 
+    /// Bytes held by cached textures (diagnostics).
+    pub fn texture_bytes(&self) -> usize {
+        self.textures.values().map(|t| t.pixels.len()).sum()
+    }
+
+    /// Bytes reserved for the prepared triangle list (diagnostics).
+    pub fn prepared_bytes(&self) -> usize {
+        self.prepared.capacity() * std::mem::size_of::<PreparedTri>()
+    }
+
     /// Apply newly uploaded textures. Call before [`Self::paint`].
     pub fn apply_texture_set(&mut self, deltas: &TexturesDelta) {
         for (id, batch) in &deltas.set {
@@ -159,6 +206,9 @@ impl SoftwareRenderer {
                                     let src = (y * w + x) * 4;
                                     let dst = (dy * tex.width + dx) * 4;
                                     let arr = image.pixels[y * w + x].to_array();
+                                    if arr[0] != arr[3] || arr[1] != arr[3] || arr[2] != arr[3] {
+                                        tex.premultiplied_white = false;
+                                    }
                                     tex.pixels[dst..dst + 4].copy_from_slice(&arr);
                                     let _ = src;
                                 }
@@ -273,6 +323,7 @@ impl SoftwareRenderer {
                 // Flat triangles (uniform colour + uniform UV, i.e. every solid rect and
                 // most panel backgrounds) skip barycentric interpolation and per-pixel
                 // texture sampling entirely.
+                let uniform_color = c0 == c1 && c1 == c2;
                 let flat = if c0 == c1 && c1 == c2 && uv0 == uv1 && uv1 == uv2 {
                     let mut src = [
                         c0[0] as f32 * inv255,
@@ -281,8 +332,13 @@ impl SoftwareRenderer {
                         c0[3] as f32 * inv255,
                     ];
                     if let Some(tex) = tex {
-                        let t = tex.sample_bilinear(uv0[0], uv0[1]);
-                        src = [src[0] * t[0], src[1] * t[1], src[2] * t[2], src[3] * t[3]];
+                        if tex.premultiplied_white {
+                            let a = tex.sample_bilinear_alpha(uv0[0], uv0[1]);
+                            src = [src[0] * a, src[1] * a, src[2] * a, src[3] * a];
+                        } else {
+                            let t = tex.sample_bilinear(uv0[0], uv0[1]);
+                            src = [src[0] * t[0], src[1] * t[1], src[2] * t[2], src[3] * t[3]];
+                        }
                     }
                     let a = to_u8(src[3]);
                     if a == 0 {
@@ -353,6 +409,7 @@ impl SoftwareRenderer {
                         is_top_left(p0, p1),
                     ],
                     flat,
+                    uniform_color,
                     tex: if flat.is_none() { tex_index } else { None },
                 });
             }
@@ -425,6 +482,7 @@ struct PreparedTri {
     edge_dx: [f32; 3],
     tl: [bool; 3],
     flat: Option<FlatFill>,
+    uniform_color: bool,
     tex: Option<u32>,
 }
 
@@ -493,55 +551,75 @@ fn rasterize_band(
         let [tl0, tl1, tl2] = tri.tl;
         if let Some(flat) = tri.flat {
             let [fr, fg, fbl, fa] = flat.c;
-            if fa == 255 {
-                let packed = [fr, fg, fbl, 255u8];
-                for py in rmin_y..rmax_y {
-                    let fy = py as f32 + 0.5;
-                    let fx_start = tri.min_x as f32 + 0.5;
-                    let mut e0 = edge_px(p1, p2, fx_start, fy);
-                    let mut e1 = edge_px(p2, p0, fx_start, fy);
-                    let mut e2 = edge_px(p0, p1, fx_start, fy);
-                    let row = (py - y0) as usize * row_stride;
-                    for px in tri.min_x..tri.max_x {
-                        if (e0 > 0.0 || (e0 == 0.0 && tl0))
-                            && (e1 > 0.0 || (e1 == 0.0 && tl1))
-                            && (e2 > 0.0 || (e2 == 0.0 && tl2))
-                        {
-                            let i = row + px as usize * 4;
-                            fb[i..i + 4].copy_from_slice(&packed);
-                            written += 1;
-                        }
-                        e0 += dx0;
-                        e1 += dx1;
-                        e2 += dx2;
+            let width = tri.max_x - tri.min_x;
+            let edge_dx = [dx0, dx1, dx2];
+            let tl = [tl0, tl1, tl2];
+            let packed = [fr, fg, fbl, 255u8];
+            let s = [fr as u32, fg as u32, fbl as u32, fa as u32];
+            for py in rmin_y..rmax_y {
+                let fy = py as f32 + 0.5;
+                let fx_start = tri.min_x as f32 + 0.5;
+                let e = [
+                    edge_px(p1, p2, fx_start, fy),
+                    edge_px(p2, p0, fx_start, fy),
+                    edge_px(p0, p1, fx_start, fy),
+                ];
+                let Some((lo, hi)) = flat_span(e, edge_dx, tl, width) else {
+                    continue;
+                };
+                let x0 = tri.min_x + lo;
+                let row = (py - y0) as usize * row_stride + x0 as usize * 4;
+                let end = row + (hi - lo) as usize * 4;
+                written += (hi - lo) as usize;
+                if fa == 255 {
+                    for px in fb[row..end].as_chunks_mut::<4>().0 {
+                        *px = packed;
                     }
-                }
-            } else {
-                let s = [fr as u32, fg as u32, fbl as u32, fa as u32];
-                for py in rmin_y..rmax_y {
-                    let fy = py as f32 + 0.5;
-                    let fx_start = tri.min_x as f32 + 0.5;
-                    let mut e0 = edge_px(p1, p2, fx_start, fy);
-                    let mut e1 = edge_px(p2, p0, fx_start, fy);
-                    let mut e2 = edge_px(p0, p1, fx_start, fy);
-                    let row = (py - y0) as usize * row_stride;
-                    for px in tri.min_x..tri.max_x {
-                        if (e0 > 0.0 || (e0 == 0.0 && tl0))
-                            && (e1 > 0.0 || (e1 == 0.0 && tl1))
-                            && (e2 > 0.0 || (e2 == 0.0 && tl2))
-                        {
-                            let i = row + px as usize * 4;
-                            blend_u8(fb, i, s);
-                            written += 1;
-                        }
-                        e0 += dx0;
-                        e1 += dx1;
-                        e2 += dx2;
+                } else {
+                    for i in (row..end).step_by(4) {
+                        blend_u8(fb, i, s);
                     }
                 }
             }
         } else {
             let tex = tri.tex.map(|i| textures[i as usize]);
+            if tri.uniform_color {
+                if let Some(tex) = tex.filter(|t| t.premultiplied_white) {
+                    for py in rmin_y..rmax_y {
+                        let fy = py as f32 + 0.5;
+                        let fx_start = tri.min_x as f32 + 0.5;
+                        let mut e0 = edge_px(p1, p2, fx_start, fy);
+                        let mut e1 = edge_px(p2, p0, fx_start, fy);
+                        let mut e2 = edge_px(p0, p1, fx_start, fy);
+                        let b1 = e1 * tri.inv_area;
+                        let b2 = e2 * tri.inv_area;
+                        let mut u = tri.uv0[0] + b1 * tri.duv1[0] + b2 * tri.duv2[0];
+                        let mut v = tri.uv0[1] + b1 * tri.duv1[1] + b2 * tri.duv2[1];
+                        let row = (py - y0) as usize * row_stride;
+                        let base = tri.base;
+                        for px in tri.min_x..tri.max_x {
+                            if (e0 > 0.0 || (e0 == 0.0 && tl0))
+                                && (e1 > 0.0 || (e1 == 0.0 && tl1))
+                                && (e2 > 0.0 || (e2 == 0.0 && tl2))
+                            {
+                                let a = tex.sample_bilinear_alpha(u, v);
+                                if a > 0.0 && base[3] > 0.0 {
+                                    let src = [base[0] * a, base[1] * a, base[2] * a, base[3] * a];
+                                    let i = row + px as usize * 4;
+                                    blend_f32(fb, i, src);
+                                }
+                                written += 1;
+                            }
+                            e0 += dx0;
+                            e1 += dx1;
+                            e2 += dx2;
+                            u += tri.duv_x[0];
+                            v += tri.duv_x[1];
+                        }
+                    }
+                    continue;
+                }
+            }
             for py in rmin_y..rmax_y {
                 let fy = py as f32 + 0.5;
                 let fx_start = tri.min_x as f32 + 0.5;
@@ -599,6 +677,65 @@ fn edge_px(a: [f32; 2], b: [f32; 2], px: f32, py: f32) -> f32 {
     (b[0] - a[0]) * (py - a[1]) - (b[1] - a[1]) * (px - a[0])
 }
 
+#[inline(always)]
+fn edge_ok(e: f32, tl: bool) -> bool {
+    e > 0.0 || (e == 0.0 && tl)
+}
+
+/// First and last covered pixel columns (relative to the triangle's bbox) for one
+/// scanline. Edge values are linear in x, so each half-plane gives a simple interval
+/// that can be found with a binary search instead of testing every pixel.
+#[inline]
+fn flat_span(e: [f32; 3], dx: [f32; 3], tl: [bool; 3], width: i32) -> Option<(i32, i32)> {
+    if width <= 0 {
+        return None;
+    }
+    let mut lo = 0i32;
+    let mut hi = width;
+    for i in 0..3 {
+        let step = dx[i];
+        if step > 0.0 {
+            if !edge_ok(e[i] + step * lo as f32, tl[i]) {
+                if !edge_ok(e[i] + step * (hi - 1) as f32, tl[i]) {
+                    return None;
+                }
+                let (mut a, mut b) = (lo, hi);
+                while a < b {
+                    let m = a + ((b - a) >> 1);
+                    if edge_ok(e[i] + step * m as f32, tl[i]) {
+                        b = m;
+                    } else {
+                        a = m + 1;
+                    }
+                }
+                lo = a;
+            }
+        } else if step < 0.0 {
+            if !edge_ok(e[i] + step * lo as f32, tl[i]) {
+                return None;
+            }
+            if !edge_ok(e[i] + step * (hi - 1) as f32, tl[i]) {
+                let (mut a, mut b) = (lo, hi);
+                while a < b {
+                    let m = a + ((b - a) >> 1);
+                    if edge_ok(e[i] + step * m as f32, tl[i]) {
+                        a = m + 1;
+                    } else {
+                        b = m;
+                    }
+                }
+                hi = a;
+            }
+        } else if !edge_ok(e[i], tl[i]) {
+            return None;
+        }
+        if lo >= hi {
+            return None;
+        }
+    }
+    Some((lo, hi))
+}
+
 #[inline]
 fn is_top_left(a: [f32; 2], b: [f32; 2]) -> bool {
     (a[1] == b[1] && b[0] > a[0]) || b[1] > a[1]
@@ -635,7 +772,7 @@ pub fn save_png(
 mod tests {
     use super::*;
     use egui::epaint::{Mesh, Vertex};
-    use egui::{pos2, ClippedPrimitive, Rect};
+    use egui::{ClippedPrimitive, Rect, pos2};
 
     fn solid_quad_primitive(rect: Rect, color: Color32) -> ClippedPrimitive {
         // The egui "white" UV used by untextured shapes: any texture with a white pixel works.
@@ -715,8 +852,8 @@ mod tests {
 
     #[test]
     fn texture_sampling_and_upload_patch() {
-        use egui::epaint::ImageDelta;
         use egui::ColorImage;
+        use egui::epaint::ImageDelta;
         let mut r = SoftwareRenderer::new();
         r.resize(8, 8);
         let tex_id = TextureId::Managed(1);

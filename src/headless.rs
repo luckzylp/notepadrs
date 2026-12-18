@@ -10,9 +10,9 @@ use crate::core::settings::{RendererKind, Settings};
 use crate::core::syntax::SyntaxManager;
 use crate::core::theme::Palette;
 use crate::engine::Engine;
-use crate::render::software::{save_png, SoftwareRenderer};
+use crate::render::software::{SoftwareRenderer, save_png};
 use crate::ui::UiLocal;
-use egui::{pos2, vec2, Event, Pos2, RawInput, Rect, ViewportId};
+use egui::{Event, Pos2, RawInput, Rect, ViewportId, pos2, vec2};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 
@@ -85,7 +85,7 @@ impl Headless {
             fonts,
             syntax,
         );
-        let engine = Engine::spawn(ctx.clone(), app, false);
+        let engine = Engine::spawn(ctx.clone(), app);
         let mut local = UiLocal::default();
         local.headless = true;
         local.chrome = crate::core::window_chrome::ButtonLayout::resolve("auto");
@@ -205,8 +205,13 @@ impl Headless {
             raw.viewports.insert(ViewportId::ROOT, vp);
         }
         let ctx = self.ctx.clone();
-        let state = self.engine.state();
+        let mut state = self.engine.state();
         let local = &mut self.local;
+        if state.fonts.cjk.is_none() && crate::ui::needs_cjk(&state, local) {
+            if let Some(name) = fonts::ensure_cjk(&ctx) {
+                state.fonts.cjk = Some(name);
+            }
+        }
         let t_ui = std::time::Instant::now();
         let mut full = ctx.run_ui(raw, |ui| crate::ui::ui(ui, &state, local));
         let clear = if state.transparent_chrome {
@@ -276,7 +281,7 @@ impl Headless {
         self.frame(vec![]);
     }
 
-    /// Simulate a primary mouse click with modifiers (e.g. Ctrl+click, Alt+drag click).
+    /// Simulate a primary mouse click with modifiers (e.g. Ctrl+click, Shift+Alt+click).
     pub fn click_with(&mut self, x: f32, y: f32, modifiers: egui::Modifiers) {
         let pos = pos2(x, y);
         self.frame(vec![

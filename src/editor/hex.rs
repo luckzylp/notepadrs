@@ -8,7 +8,7 @@ use crate::core::document::Document;
 use crate::core::fileio;
 use crate::core::ops::EditorOp;
 use crate::editor::EditorEnv;
-use egui::{pos2, vec2, Align2, CursorIcon, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Ui};
+use egui::{Align2, CursorIcon, Event, FontId, Key, Modifiers, Pos2, Rect, Sense, Ui, pos2, vec2};
 
 /// Largest document (in UTF-8 bytes) that can be opened in hex mode. Keeps memory bounded
 /// while still covering typical binary/firmware/asset files.
@@ -302,11 +302,7 @@ pub fn show(
         } else if dy != 0.0 {
             let lines = (dy / m.line_h).round() as isize;
             let step = if lines == 0 {
-                if dy > 0.0 {
-                    -1
-                } else {
-                    1
-                }
+                if dy > 0.0 { -1 } else { 1 }
             } else {
                 -lines
             };

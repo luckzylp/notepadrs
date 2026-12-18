@@ -10,7 +10,7 @@
 // * `measure.*` lines are timings / throughput / memory numbers (noisy by nature).
 
 use notepadrs::core::document::{Document, EditKind, Encoding, Eol};
-use notepadrs::core::search::{SearchEngine, SearchOptions, MATCH_LIMIT};
+use notepadrs::core::search::{MATCH_LIMIT, SearchEngine, SearchOptions};
 use notepadrs::core::syntax::{HighlightCache, SyntaxManager};
 use notepadrs::core::theme::Palette;
 use notepadrs::headless::Headless;
@@ -47,25 +47,29 @@ fn record_free(size: usize) {
 
 unsafe impl GlobalAlloc for TrackingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let p = System.alloc(layout);
+        // SAFETY: the GlobalAlloc caller guarantees a valid layout.
+        let p = unsafe { System.alloc(layout) };
         if !p.is_null() {
             record_alloc(layout.size());
         }
         p
     }
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        System.dealloc(ptr, layout);
+        // SAFETY: the caller passes an allocation produced with the same layout.
+        unsafe { System.dealloc(ptr, layout) };
         record_free(layout.size());
     }
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        let p = System.alloc_zeroed(layout);
+        // SAFETY: the GlobalAlloc caller guarantees a valid layout.
+        let p = unsafe { System.alloc_zeroed(layout) };
         if !p.is_null() {
             record_alloc(layout.size());
         }
         p
     }
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        let p = System.realloc(ptr, layout, new_size);
+        // SAFETY: the caller guarantees ptr/layout are valid and new_size is valid.
+        let p = unsafe { System.realloc(ptr, layout, new_size) };
         if !p.is_null() {
             let old = layout.size();
             if new_size >= old {
@@ -187,6 +191,15 @@ fn bench_startup() {
     }
     measure("startup.syntax_manager_ms", median_ms(times), "ms");
     check("startup.language_count", lang_count);
+    let base = live_bytes();
+    reset_peak();
+    let (probe_mgr, _) = timed(SyntaxManager::new);
+    measure(
+        "mem.syntax_manager_live_mib",
+        mib(live_bytes().saturating_sub(base)),
+        "MiB",
+    );
+    drop(probe_mgr);
 
     // 2. Full headless session: egui context + fonts + syntax + engine thread + renderer.
     let mut session_times = Vec::new();
@@ -601,9 +614,24 @@ fn bench_render() {
     reset_peak();
     let (mut h, session_ms) = timed(|| Headless::new(Palette::midnight(), 1440, 900));
     measure("render.session_ms", session_ms, "ms");
+    measure(
+        "mem.render.setup_live_mib",
+        mib(live_bytes().saturating_sub(base)),
+        "MiB",
+    );
     h.add_text_document("bench.rs", &rust_src, Some("Rust"));
+    measure(
+        "mem.render.doc_live_mib",
+        mib(live_bytes().saturating_sub(base)),
+        "MiB",
+    );
     // Warm up (font atlas, layout caches, tree-sitter highlight).
     h.frames(8);
+    measure(
+        "mem.render.warmed_live_mib",
+        mib(live_bytes().saturating_sub(base)),
+        "MiB",
+    );
     let mut totals = Vec::new();
     let mut ui = Vec::new();
     let mut tess = Vec::new();
@@ -638,6 +666,21 @@ fn bench_render() {
     measure(
         "mem.headless_session_live_mib",
         mib(live_bytes().saturating_sub(base)),
+        "MiB",
+    );
+    measure(
+        "mem.render.framebuffer_mib",
+        mib(h.renderer.framebuffer().len()),
+        "MiB",
+    );
+    measure(
+        "mem.render.textures_mib",
+        mib(h.renderer.texture_bytes()),
+        "MiB",
+    );
+    measure(
+        "mem.render.prepared_mib",
+        mib(h.renderer.prepared_bytes()),
         "MiB",
     );
     drop(h);

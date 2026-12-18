@@ -18,9 +18,9 @@ pub struct Engine {
 }
 
 impl Engine {
-    /// Start the engine worker. When `background_fonts` is true a one-off helper thread
-    /// enumerates the system font families and reports them back via an action.
-    pub fn spawn(ctx: egui::Context, mut app: EditorApp, background_fonts: bool) -> Self {
+    /// Start the engine worker. System font families are enumerated lazily when the
+    /// Settings window needs them, not during application startup.
+    pub fn spawn(ctx: egui::Context, mut app: EditorApp) -> Self {
         let (tx, rx) = mpsc::channel::<Action>();
         app.set_action_sender(tx.clone());
         let state = Arc::new(Mutex::new(app));
@@ -30,17 +30,6 @@ impl Engine {
             .name("notepadrs-engine".into())
             .spawn(move || engine_loop(rx, state_for_thread, ctx_for_thread))
             .expect("failed to spawn engine thread");
-        if background_fonts {
-            let tx_fonts = tx.clone();
-            let ctx_fonts = ctx.clone();
-            let _ = std::thread::Builder::new()
-                .name("notepadrs-fonts".into())
-                .spawn(move || {
-                    let (ui, mono) = crate::core::fonts::list_families();
-                    let _ = tx_fonts.send(Action::FontFamiliesLoaded(ui, mono));
-                    ctx_fonts.request_repaint();
-                });
-        }
         Self {
             state,
             tx,

@@ -204,13 +204,18 @@ impl SearchEngine {
         let mut count = 0usize;
         for chunk in rope.chunks() {
             win.push_str(chunk);
+            let ascii = win.is_ascii();
             // Start searching after the previously accepted match.
             let mut from = last_end_byte.saturating_sub(win_start_byte).min(win.len());
             while from < win.len() && !win.is_char_boundary(from) {
                 from += 1;
             }
             let mut char_cursor_local = from;
-            let mut char_cursor = win_start_char + win[..from].chars().count();
+            let mut char_cursor = if ascii {
+                win_start_char + from
+            } else {
+                win_start_char + win[..from].chars().count()
+            };
             let mut pos = from;
             while pos + needle_len <= win.len() {
                 match win[pos..].find(needle) {
@@ -224,8 +229,15 @@ impl SearchEngine {
                             }
                             continue;
                         }
-                        char_cursor += win[char_cursor_local..m_local].chars().count();
-                        let start_char = char_cursor;
+                        let start_char = if ascii {
+                            win_start_char + m_local
+                        } else {
+                            char_cursor += win[char_cursor_local..m_local].chars().count();
+                            let start_char = char_cursor;
+                            char_cursor_local = m_local;
+                            char_cursor = start_char;
+                            start_char
+                        };
                         let g_end = g_start + needle_len;
                         let rep = replacement.map(|r| r.to_string()).unwrap_or_default();
                         on(
@@ -237,8 +249,6 @@ impl SearchEngine {
                             },
                             rep,
                         );
-                        char_cursor_local = m_local;
-                        char_cursor = start_char;
                         last_end_byte = g_end;
                         count += 1;
                         if count >= limit {
@@ -255,7 +265,11 @@ impl SearchEngine {
                 cut += 1;
             }
             if cut > 0 {
-                win_start_char += win[..cut].chars().count();
+                win_start_char += if ascii {
+                    cut
+                } else {
+                    win[..cut].chars().count()
+                };
                 win_start_byte += cut;
                 win.drain(..cut);
             }
@@ -312,6 +326,7 @@ impl SearchEngine {
                 boundary -= 1;
             }
             let mut drop_local = boundary;
+            let ascii = window.is_ascii();
             let mut char_cursor_local = 0usize;
             let mut char_cursor = win_start_char;
             for caps in self.re.captures_iter(&window) {
@@ -327,11 +342,16 @@ impl SearchEngine {
                     drop_local = ls.min(boundary);
                     break;
                 }
-                char_cursor += window[char_cursor_local..ls].chars().count();
-                let start_char = char_cursor;
-                let matched_chars = m.as_str().chars().count();
-                char_cursor_local = ls;
-                char_cursor = start_char;
+                let (start_char, matched_chars) = if ascii {
+                    (win_start_char + ls, le - ls)
+                } else {
+                    char_cursor += window[char_cursor_local..ls].chars().count();
+                    let start_char = char_cursor;
+                    let matched_chars = m.as_str().chars().count();
+                    char_cursor_local = ls;
+                    char_cursor = start_char;
+                    (start_char, matched_chars)
+                };
                 let g_end = win_start_byte + le;
                 let rep = replacement
                     .map(|r| self.expand_for_caps(&caps, r))
@@ -365,7 +385,11 @@ impl SearchEngine {
             if drop_local == 0 {
                 force_pull = true;
             }
-            let dropped_chars = window[..drop_local].chars().count();
+            let dropped_chars = if ascii {
+                drop_local
+            } else {
+                window[..drop_local].chars().count()
+            };
             window.drain(..drop_local);
             win_start_byte += drop_local;
             win_start_char += dropped_chars;
@@ -380,15 +404,21 @@ impl SearchEngine {
         on: &mut dyn FnMut(Match, String),
     ) {
         let mut count = 0usize;
+        let ascii = text.is_ascii();
         let mut char_cursor_byte = 0usize;
         let mut char_cursor = 0usize;
         for caps in self.re.captures_iter(text) {
             let Some(m) = caps.get(0) else { continue };
-            char_cursor += text[char_cursor_byte..m.start()].chars().count();
-            let start_char = char_cursor;
-            let matched_chars = m.as_str().chars().count();
-            char_cursor_byte = m.start();
-            char_cursor = start_char;
+            let (start_char, matched_chars) = if ascii {
+                (m.start(), m.end() - m.start())
+            } else {
+                char_cursor += text[char_cursor_byte..m.start()].chars().count();
+                let start_char = char_cursor;
+                let matched_chars = m.as_str().chars().count();
+                char_cursor_byte = m.start();
+                char_cursor = start_char;
+                (start_char, matched_chars)
+            };
             let rep = replacement
                 .map(|r| self.expand_for_caps(&caps, r))
                 .unwrap_or_default();

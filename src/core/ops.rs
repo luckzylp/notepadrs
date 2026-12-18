@@ -16,7 +16,7 @@ pub enum EditorOp {
         count: u8,
         /// Ctrl+click adds a caret instead of moving the primary one.
         add_caret: bool,
-        /// Alt+click starts a rectangular block selection.
+        /// Shift+Alt+click/drag starts a rectangular block selection.
         block: bool,
     },
     /// Pointer drag while the primary button is held.
@@ -25,6 +25,9 @@ pub enum EditorOp {
         line: usize,
         col: usize,
     },
+    /// Convert the active rectangular block into per-line multi-caret selections
+    /// when the mouse drag ends (Zed / Notepad++ column editing behavior).
+    CommitBlock,
     // ---- caret movement ----
     MoveWord {
         dir: i8,

@@ -1,7 +1,7 @@
 //! Rendering backends and the native window event loop.
 //!
 //! * [`software`] — a pure-CPU rasterizer for egui triangles (no GPU involved).
-//! * [`cpu`] — winit + softbuffer presentation of the software framebuffer.
+//! * [`cpu`] — winit + softbuffer (or ARGB Wayland SHM) presentation of the software framebuffer.
 //! * [`gpu`] — winit + wgpu hardware accelerated presentation through `egui-wgpu`.
 //!
 //! Both backends share the exact same application UI (`EditorApp::ui`); only the final
@@ -12,6 +12,8 @@ pub mod gpu;
 #[cfg(target_os = "macos")]
 mod macos_open;
 pub mod software;
+#[cfg(target_os = "linux")]
+mod wayland_shm;
 
 use crate::app::Action;
 use crate::core::settings::RendererKind;
@@ -139,13 +141,16 @@ impl Runner {
         } else {
             winit::window::Theme::Light
         };
-        // The title bar is drawn by the application (frameless window). On GPU backends
-        // outside Windows the window surface is transparent so the rounded corners are
-        // composited by the desktop; Windows uses native DWM rounding instead, and the
-        // CPU (softbuffer) path stays opaque on every platform.
+        // The title bar is drawn by the application (frameless window). Outside Windows
+        // the window surface is transparent so the rounded corners are composited by the
+        // desktop. The CPU renderer can do the same on Linux Wayland through its ARGB SHM
+        // presenter; other CPU paths (softbuffer XRGB) stay opaque, and Windows uses DWM.
+        let cpu_wayland = cfg!(target_os = "linux")
+            && matches!(self.mode, RendererKind::Cpu)
+            && crate::core::window_chrome::on_wayland_session();
         let transparent = cfg!(not(target_os = "windows"))
-            && matches!(self.mode, RendererKind::Auto | RendererKind::Gpu)
-            && rounded;
+            && rounded
+            && (matches!(self.mode, RendererKind::Auto | RendererKind::Gpu) || cpu_wayland);
         let mut attrs = Window::default_attributes()
             .with_title(title)
             .with_inner_size(LogicalSize::new(w as f64, h as f64))
@@ -162,8 +167,8 @@ impl Runner {
         #[cfg(target_os = "linux")]
         {
             use winit::platform::startup_notify::{
-                reset_activation_token_env, EventLoopExtStartupNotify,
-                WindowAttributesExtStartupNotify,
+                EventLoopExtStartupNotify, WindowAttributesExtStartupNotify,
+                reset_activation_token_env,
             };
             use winit::platform::wayland::WindowAttributesExtWayland;
             // Complete the startup-notification / xdg_activation handshake advertised by
@@ -228,8 +233,11 @@ impl Runner {
             let mut st = self.engine.state();
             st.renderer = actual_mode;
             st.renderer_info = info;
-            // A GPU init failure falls back to the opaque CPU presentation.
-            if !matches!(backend, Backend::Gpu(_)) {
+            let can_transparent = match &backend {
+                Backend::Gpu(_) => true,
+                Backend::Cpu(cpu) => cpu.supports_transparency(),
+            };
+            if !can_transparent {
                 st.transparent_chrome = false;
             }
             self.last_title = st.window_title();
@@ -315,8 +323,13 @@ impl Runner {
         }
         // UI phase: lock the engine state read-only while painting, collect actions.
         let (mut full_output, actions, window_menu_at) = {
-            let state = self.engine.state();
+            let mut state = self.engine.state();
             let local = &mut self.local;
+            if state.fonts.cjk.is_none() && crate::ui::needs_cjk(&state, local) {
+                if let Some(name) = crate::core::fonts::ensure_cjk(&ctx) {
+                    state.fonts.cjk = Some(name);
+                }
+            }
             let full = ctx.run_ui(raw_input, |ui| crate::ui::ui(ui, &state, local));
             let actions = local.pending.take();
             let menu_at = local.pending_window_menu.take();
@@ -555,8 +568,12 @@ pub fn run(
     macos_open::install(event_loop.create_proxy());
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut local = UiLocal::default();
-    local.chrome =
-        crate::core::window_chrome::ButtonLayout::resolve(&engine.state().settings.button_layout);
+    {
+        let st = engine.state();
+        local.chrome =
+            crate::core::window_chrome::ButtonLayout::resolve(&st.settings.button_layout);
+        local.chrome_key = st.settings.button_layout.clone();
+    }
     let mut runner = Runner {
         ctx,
         engine,

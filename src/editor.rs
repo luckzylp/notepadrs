@@ -8,12 +8,12 @@ use crate::core::fold::FoldInfo;
 use crate::core::ops::EditorOp;
 use crate::core::search::Match;
 use crate::core::settings::RendererKind;
-use crate::core::syntax::{HighlightCache, SyntaxManager, MAX_HIGHLIGHT_LINES};
+use crate::core::syntax::{HighlightCache, MAX_HIGHLIGHT_LINES, SyntaxManager};
 use crate::core::theme::Palette;
 use egui::text::{ByteIndex, LayoutJob, LayoutSection};
 use egui::{
-    pos2, vec2, Align2, Color32, CursorIcon, Event, FontId, Galley, Key, Modifiers, Painter, Pos2,
-    Rect, Sense, Stroke, TextFormat, Ui,
+    Align2, Color32, CursorIcon, Event, FontId, Galley, Key, Modifiers, Painter, Pos2, Rect, Sense,
+    Stroke, TextFormat, Ui, pos2, vec2,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,6 +96,8 @@ impl LayoutKey {
 struct LayoutCache {
     key: Option<LayoutKey>,
     version: u64,
+    epoch: u64,
+    applied_edits: usize,
     heights: Vec<f32>,
     /// Cumulative tops; `tops.len() == heights.len() + 1`, `tops[0] == 0`.
     tops: Vec<f32>,
@@ -107,6 +109,8 @@ impl Default for LayoutCache {
         Self {
             key: None,
             version: 0,
+            epoch: 0,
+            applied_edits: 0,
             heights: Vec::new(),
             tops: vec![0.0],
             galleys: Vec::new(),
@@ -128,6 +132,8 @@ impl LayoutCache {
             self.key = Some(key);
             self.clear();
             self.version = doc.version;
+            self.epoch = doc.edit_epoch;
+            self.applied_edits = doc.edit_log.len();
             return;
         }
         if self.version != doc.version {
@@ -137,11 +143,16 @@ impl LayoutCache {
                 self.tops.truncate(n + 1);
                 self.galleys.truncate(n);
             }
-            let from = doc.highlight_dirty_from.min(self.heights.len());
+            let from = doc
+                .earliest_dirty_line_since(self.epoch, self.applied_edits)
+                .map(|line| line.min(self.heights.len()))
+                .unwrap_or(0);
             self.heights.truncate(from);
             self.tops.truncate(from + 1);
             self.galleys.truncate(from);
             self.version = doc.version;
+            self.epoch = doc.edit_epoch;
+            self.applied_edits = doc.edit_log.len();
         }
     }
 
@@ -860,8 +871,8 @@ pub fn show(
                     let mods = ui.input(|i| i.modifiers);
                     let idx0 = hit(pos).min(n_chars);
                     let (line, col) = doc.line_col(idx0);
-                    if mods.alt && !mods.command {
-                        // Alt+drag: rectangular column / block selection.
+                    if mods.alt && mods.shift && !mods.command {
+                        // Shift+Alt+drag: rectangular column / block selection.
                         view.drag_anchor = None;
                         view.drag_block = true;
                         view.last_drag = Some(idx0);
@@ -924,9 +935,35 @@ pub fn show(
                     idx = n_chars;
                 }
                 let (line, col) = doc.line_col(idx);
-                let changed = view.last_drag != Some(idx);
-                if view.drag_block && changed {
-                    // Keep the block anchor from the initial Alt+click; only the moving
+                let mods = ui.input(|i| i.modifiers);
+                let want_block = mods.alt && mods.shift && !mods.command;
+                if !view.drag_block && want_block {
+                    // Zed-style: pressing Shift+Alt while the mouse is already
+                    // down switches the current drag to column selection,
+                    // keeping the press position as the fixed anchor corner.
+                    if let Some(anchor_idx) = view.drag_anchor {
+                        let (al, ac) = doc.line_col(anchor_idx);
+                        view.drag_block = true;
+                        view.drag_anchor = None;
+                        view.last_drag = Some(idx);
+                        ops.push(EditorOp::Click {
+                            pos: anchor_idx,
+                            line: al,
+                            col: ac,
+                            extend: false,
+                            count: 1,
+                            add_caret: false,
+                            block: true,
+                        });
+                        ops.push(EditorOp::DragTo {
+                            pos: idx,
+                            line,
+                            col,
+                        });
+                        view.touch_blink(time);
+                    }
+                } else if view.drag_block && view.last_drag != Some(idx) {
+                    // Keep the block anchor from the initial click; only the moving
                     // corner follows the pointer.
                     let _ = view.drag_seed;
                     view.last_drag = Some(idx);
@@ -935,15 +972,14 @@ pub fn show(
                         line,
                         col,
                     });
-                } else if !view.drag_block && changed {
+                    view.touch_blink(time);
+                } else if !view.drag_block && view.last_drag != Some(idx) {
                     view.last_drag = Some(idx);
                     ops.push(EditorOp::DragTo {
                         pos: idx,
                         line,
                         col,
                     });
-                }
-                if changed {
                     view.touch_blink(time);
                 }
                 if pos.y < rect.top() + 18.0 {
@@ -956,6 +992,9 @@ pub fn show(
         }
     }
     if ui.input(|i| i.pointer.primary_released()) {
+        if view.drag_block {
+            ops.push(EditorOp::CommitBlock);
+        }
         view.drag_anchor = None;
         view.drag_block = false;
         view.last_drag = None;

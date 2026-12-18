@@ -1,7 +1,7 @@
 //! GPU rendering backend: `wgpu` (Vulkan / Metal / DirectX 12) through `egui-wgpu`.
 
-use egui::epaint::textures::TexturesDelta;
 use egui::epaint::ClippedPrimitive;
+use egui::epaint::textures::TexturesDelta;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use winit::dpi::PhysicalSize;

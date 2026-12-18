@@ -2,7 +2,7 @@
 //! editing near the end of a ~18 MB buffer, and UTF-16 round-tripping.
 
 use notepadrs::core::document::{Document, EditKind, Encoding, Eol};
-use notepadrs::core::search::{SearchEngine, SearchOptions, MATCH_LIMIT};
+use notepadrs::core::search::{MATCH_LIMIT, SearchEngine, SearchOptions};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -82,9 +82,10 @@ fn large_file_streaming_open_search_edit_save() {
     assert_eq!(doc.len_lines(), TOTAL_LINES + 1);
     assert!(doc.is_large());
     assert!(doc.size_label().ends_with("MB"), "{}", doc.size_label());
-    assert!(doc
-        .line_text(0)
-        .starts_with("line 0000000 ABCDEFGHIJKLMNOPQRSTUVWXYZ"));
+    assert!(
+        doc.line_text(0)
+            .starts_with("line 0000000 ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+    );
     assert!(doc.line_text(100_000).contains("NEEDLE"));
     assert!(doc.line_text(TOTAL_LINES - 1).starts_with("line 0239999"));
     // Newlines were normalized to LF: no CR anywhere.
@@ -166,9 +167,11 @@ fn large_file_streaming_open_search_edit_save() {
     assert_eq!(reopened.encoding, Encoding::Utf8);
     assert_eq!(reopened.eol, Eol::Crlf);
     assert_eq!(reopened.len_lines(), doc.len_lines());
-    assert!(reopened
-        .line_text(last_line)
-        .starts_with("EDITED_line 0239999"));
+    assert!(
+        reopened
+            .line_text(last_line)
+            .starts_with("EDITED_line 0239999")
+    );
     assert_eq!(reopened.line_text(150_000), "KEY(777)");
     assert_eq!(reopened.line_text(150_001), "row 0150001 after key");
     let t0 = Instant::now();

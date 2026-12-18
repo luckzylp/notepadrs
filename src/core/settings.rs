@@ -13,7 +13,8 @@ pub enum RendererKind {
     Auto,
     /// Hardware accelerated rendering through `wgpu` (Vulkan / Metal / DirectX 12).
     Gpu,
-    /// Pure software rasterizer presented through `softbuffer`; needs no GPU.
+    /// Pure software rasterizer presented through `softbuffer` (or an ARGB Wayland SHM
+    /// presenter on Linux Wayland); needs no GPU.
     Cpu,
 }
 
@@ -74,7 +75,8 @@ pub struct Settings {
     /// `button-layout` on Wayland), or an explicit spec such as
     /// `":minimize,maximize,close"` (right) / `"close,minimize,maximize:"` (left).
     pub button_layout: String,
-    /// Rounded window corners (DWM on Windows 11, transparent compositing on GPU).
+    /// Rounded window corners (DWM on Windows 11, transparent compositing on GPU and
+    /// on the CPU/Wayland ARGB presenter).
     pub rounded_corners: bool,
     /// UI proportional font family (None = automatic).
     pub ui_font: Option<String>,

@@ -2,8 +2,8 @@
 
 use crate::core::theme::Palette;
 use egui::{
-    pos2, vec2, Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Shape,
-    Stroke, StrokeKind, Ui,
+    Color32, CornerRadius, FontFamily, FontId, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, Ui, pos2, vec2,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

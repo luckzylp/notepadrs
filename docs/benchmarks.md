@@ -99,7 +99,107 @@ tests); the checksum therefore changed once.
    - UTF-16 no-BOM / UCS-2 / BOM paths write bulk `u16` buffers instead of per-unit writes;
      UTF-8 chunker and EOL scanner use a byte fast path.
 
-## Bottlenecks found
+## Second optimization pass (Linux, December 2026)
+
+Measurements below are medians of three full benchmark runs on an Intel i5-9500
+(6 cores / 6 threads), Linux x86_64, Rust 1.100, release build, with fast-anything
+3.0.0. The baseline is HEAD before this pass. The Windows numbers above are kept
+as the historical first-pass record.
+
+| Metric | Before | After | Change |
+|---|---:|---:|---|
+| Headless session peak / live memory | 49.92 / 49.20 MiB | 12.82 / 12.10 MiB | **−74 %** |
+| Headless session init | 14.56 ms | 4.95 ms | **−66 %** |
+| First frame | 31.70 ms | 14.82 ms | **−53 %** |
+| Steady frame | 9.36 ms | 2.41 ms | **−74 %** |
+| CPU frame (median) | 10.94 ms | 3.91 ms | **−64 %** |
+| CPU paint phase | 9.98 ms | 3.03 ms | **−70 %** |
+| tree-sitter Rust incremental edit (2 000 lines) | 2.55 ms | 1.96 ms | −23 % |
+| syntect SQL incremental edit (2 000 lines) | 236.48 ms | **1.23 ms** | **≈ 192×** |
+| Open 10 MiB peak allocation | 11.66 MiB | 11.39 MiB | −2 % |
+| Open 5 MiB GBK peak allocation | 15.46 MiB | 14.94 MiB | −3 % |
+| Save 10 MiB UTF-8 | 4.85 ms / 0.19 MiB | 3.81 ms / 0.06 MiB | −21 % time / −68 % peak |
+| Search 10 MiB literal / regex / case-insensitive | 6.03 / 6.72 / 5.96 ms | 5.57 / 6.30 / 5.50 ms | −8 % / −6 % / −8 % |
+
+All `check.*` results are unchanged except `render.pixels_written`, which moved by
+18 boundary pixels (2 699 069 → 2 699 087) because solid triangles are now filled
+from analytic scanline spans. The difference is limited to rasterization rounding
+at triangle edges; the pixel-count check stays deterministic for the new rasterizer.
+
+fast-anything is configured with four rust workloads in `fast.toml`. The build
+check is now `scripts/fa-build.mjs` (cross-platform, uses `CARGO_TARGET_DIR` when
+set) and the workload runs the root `notepadrs-bench.exe` artifact on every OS, so
+fast-anything records Rust whole-workload scans rather than profiling a Node
+wrapper. Rust has no function profiler in this build, so `scan` reports
+`level = workload`; `plan --native` recommends an algorithm-level edit and the
+benchmark phase lines supply the per-area breakdown.
+
+### What changed in this pass
+
+1. **Lazy CJK fallback font** (`src/core/fonts.rs`, `src/core/document.rs`, `src/ui.rs`, `src/headless.rs`, `src/render.rs`)
+   - The 19 MiB Noto CJK fallback is no longer loaded for ASCII/Latin sessions.
+     Documents track `has_cjk` on open, edits and saves; UI strings and dialogs are
+     checked before a frame, and `ensure_cjk` installs the fallback once it is needed.
+   - Avoids two copies of the large font file (the original `FontData` and egui's
+     shaping blob). Highlighting/rendering of CJK files still uses the system font;
+     the markdown-preview screenshot with Chinese text is part of the test suite.
+2. **CPU rasterizer** (`src/render/software.rs`)
+   - Premultiplied-white textures (the font atlas) sample only alpha; uniform-colour
+     glyph triangles skip barycentric colour interpolation.
+   - Flat triangles compute their covered x span per scanline from the linear edge
+     equations and fill contiguous pixels instead of testing all three edges per
+     pixel. Solid fills use chunked copies.
+3. **Syntect reuse** (`src/core/syntax.rs`)
+   - `HighlightCache` stores a hash per line and compares parse state plus scope
+     stack, so a single-line edit re-highlights that line (and any state-changed
+     following lines) and reuses the untouched suffix. This turns the 2 000-line
+     SQL keystroke from 236 ms into 1.2 ms; initial cold highlighting remains O(n).
+4. **Tree-sitter incremental updates** (`src/core/document.rs`, `src/core/syntax.rs`, `src/core/treesitter.rs`)
+   - Edit deltas now carry byte offsets and line/column points (computed only while
+     the document is small enough for tree-sitter); the cached text is patched in
+     place, the parser is reused, and the full-document copy per keystroke is gone.
+     Large-document edits skip the position lookups entirely.
+5. **I/O** (`src/core/fileio.rs`)
+   - Streaming load uses `RopeBuilder`, drops the redundant `BufReader` buffer, and
+     normalizes EOLs without copying LF-only chunks. Saving LF UTF-8 copies rope
+     chunks directly; UTF-16/CRLF conversions batch 32 KiB slices.
+
+### Remaining bottlenecks in this pass
+
+| Area | Finding |
+|---|---|
+| Syntect cold highlight | A full 2 000-line SQL highlight is still ~230 ms (`syntect` regex parsing is O(n) by design). Edits are now ~1.2 ms; visible-window highlighting limits what a user waits for. |
+| tree-sitter cold highlight | 2 000 lines of Rust take ~31 ms on first parse; incremental edits are ~1.9 ms, still the largest per-keystroke cost for tree-sitter documents. |
+| CPU paint | ~3.0 ms is now the dominant frame phase; glyph sampling and the 2.69 MiB prepared-triangle buffer remain. A persistent worker pool could remove per-frame thread spawn overhead. |
+| Session memory | ~12.8 MiB peak: framebuffer 4.94 MiB, prepared triangles 2.69 MiB, base fonts/egui/syntax ~4 MiB. Opening CJK text loads the fallback and raises live memory to roughly the old 50 MiB layout. |
+| Large open | 50 MiB open is ~93 ms (~537 MiB/s); memory is already near rope payload (56.4 MiB peak for 50 MiB). |
+
+### Follow-up fixes (edition 2024 / Linux Wayland)
+
+- **Crate settings:** `edition = "2024"`, `rust-version = "1.100.1"`; explicit
+  `unsafe` blocks for the benchmark allocator and test environment setup, and an
+  explicit `collapsible_if = "allow"` lint policy to keep the existing nested-if style.
+- **Review corrections:** full `ScopeStack` equality for syntect suffix reuse, a
+  zero-size guard in `sample_bilinear_alpha`, shared tree-sitter limits, precise
+  edit-log invalidation for both highlight and layout caches, `Document` debug/docs,
+  and a randomized incremental-vs-full highlighting parity test.
+- **I/O/search:** vectorizable LF/CR/CJK scanning, 64 KiB legacy-encoding sample,
+  16 KiB UTF-16 batch buffers, and ASCII fast paths for rope search offsets.
+  Open 10 MiB 16.7 ms, open 50 MiB 83.2 ms, open 5 MiB GBK 55.9 ms (−58 %),
+  regex search 5.55 ms (−21 %), UTF-16 save peak 0.16 MiB (was 0.25 MiB after the
+  first pass and 0.19 MiB at HEAD).
+- **CPU rounded corners on Linux Wayland:** the CPU backend now presents through a
+  small ARGB8888 `wl_shm` implementation instead of softbuffer's XRGB8888 Wayland
+  path when running on Wayland, so the same transparent 12 px GNOME corners work
+  without a GPU. Verified via `WAYLAND_DEBUG=client` (buffer format 0 = ARGB8888,
+  `set_opaque_region(nil)`).
+- **Startup:** removed the synchronous `fontdb` scan and eager background font
+  family enumeration. Chosen families are resolved through `fc-match` on Linux and
+  the family lists are loaded only after the Settings dialog opens. With the
+  20 MiB Maple Mono editor font configured (warm page cache), GUI startup measured
+  216 → 114 ms on the CPU backend and 314 → 214 ms in Auto mode.
+
+## Bottlenecks found in the first pass
 
 | Area | Finding | Status |
 |---|---|---|

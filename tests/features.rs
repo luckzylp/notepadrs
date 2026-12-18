@@ -19,7 +19,8 @@ fn init_env() {
     ONCE.call_once(|| {
         let dir = std::env::temp_dir().join(format!("notepadrs_cfg_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("NOTEPADRS_CONFIG_DIR", &dir);
+        // SAFETY: init runs once in a Once before tests use the config directory.
+        unsafe { std::env::set_var("NOTEPADRS_CONFIG_DIR", &dir) };
     });
 }
 
@@ -238,9 +239,9 @@ fn bookmarks_shortcuts_and_navigation() {
 }
 
 #[test]
-fn column_block_mode_selects_and_edits_rectangles() {
+fn column_block_mode_commits_to_multi_caret_editing() {
     let mut h = app_with("block.txt", "abcdef\n123456\nABCDEF\n");
-    // Block from (line 0, col 1) to (line 2, col 3): "bc", "23", "BC".
+    // Drag a block from (line 0, col 1) to (line 2, col 3): "bc", "23", "BC".
     ops(
         &h,
         vec![
@@ -258,25 +259,36 @@ fn column_block_mode_selects_and_edits_rectangles() {
                 line: 2,
                 col: 3,
             },
+            EditorOp::CommitBlock,
         ],
     );
     h.frames(1);
     {
         let st = h.state();
         let tab = st.active_tab().unwrap();
-        assert_eq!(tab.doc.block.map(|b| b.normalized()), Some((0, 1, 2, 3)));
+        assert!(tab.doc.block.is_none());
+        assert_eq!(tab.doc.caret_count(), 3);
+        assert_eq!(tab.doc.extra_carets, vec![3, 10]);
+        assert_eq!(tab.doc.line_col(tab.doc.cursor), (2, 3));
         assert_eq!(tab.doc.clipboard_text(), "bc\n23\nBC");
     }
-    // Typing replaces the rectangle on every line.
-    ops(&h, vec![EditorOp::InsertText("X".into())]);
+    // Typing a column string replaces the selection on every line and keeps the
+    // per-line carets, like Zed and Notepad++ multi-caret column editing.
+    ops(
+        &h,
+        vec![
+            EditorOp::InsertText("X".into()),
+            EditorOp::InsertText("Y".into()),
+        ],
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "aXYdef\n1XY456\nAXYDEF\n");
+    assert_eq!(h.state().active_tab().unwrap().doc.caret_count(), 3);
+    // Backspace deletes one character at every caret and keeps the column.
+    ops(&h, vec![EditorOp::Backspace]);
     h.frames(1);
     assert_eq!(text_of(&h), "aXdef\n1X456\nAXDEF\n");
-    {
-        let st = h.state();
-        let tab = st.active_tab().unwrap();
-        assert!(tab.doc.block.is_none());
-    }
-    // A second block selection deleted with Backspace.
+    // A new block selection deleted with Backspace removes the whole rectangle.
     ops(
         &h,
         vec![
@@ -294,11 +306,228 @@ fn column_block_mode_selects_and_edits_rectangles() {
                 line: 1,
                 col: 1,
             },
+            EditorOp::CommitBlock,
             EditorOp::Backspace,
         ],
     );
     h.frames(1);
     assert_eq!(text_of(&h), "Xdef\nX456\nAXDEF\n");
+}
+
+#[test]
+fn column_block_mode_arrows_and_home_end_move_all_carets() {
+    let mut h = app_with("blockkeys.txt", "abcdef\n123456\nABCDEF\n");
+    ops(
+        &h,
+        vec![
+            EditorOp::Click {
+                pos: 1,
+                line: 0,
+                col: 1,
+                extend: false,
+                count: 1,
+                add_caret: false,
+                block: true,
+            },
+            EditorOp::DragTo {
+                pos: 19,
+                line: 2,
+                col: 3,
+            },
+            EditorOp::CommitBlock,
+        ],
+    );
+    h.frames(1);
+    // Left collapses every per-line selection to its start, leaving a caret
+    // column on all three lines.
+    h.press_key(Key::ArrowLeft, Modifiers::NONE, None);
+    h.frames(1);
+    {
+        let st = h.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert!(doc.all_selections().is_empty());
+        assert_eq!(doc.caret_count(), 3);
+        assert_eq!(doc.line_col(doc.cursor), (2, 1));
+        assert_eq!(doc.extra_carets, vec![1, 8]);
+    }
+    // The next Left moves the whole caret column left.
+    h.press_key(Key::ArrowLeft, Modifiers::NONE, None);
+    h.frames(1);
+    {
+        let st = h.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert_eq!(doc.line_col(doc.cursor), (2, 0));
+        assert_eq!(doc.extra_carets, vec![0, 7]);
+    }
+    // Right moves the whole caret column right.
+    h.press_key(Key::ArrowRight, Modifiers::NONE, None);
+    h.frames(1);
+    {
+        let st = h.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert_eq!(doc.line_col(doc.cursor), (2, 1));
+        assert_eq!(doc.extra_carets, vec![1, 8]);
+    }
+    // Home moves every caret to its line head.
+    h.press_key(Key::Home, Modifiers::NONE, None);
+    h.frames(1);
+    {
+        let st = h.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert_eq!(doc.line_col(doc.cursor), (2, 0));
+        assert_eq!(doc.extra_carets, vec![0, 7]);
+    }
+    // End moves every caret to its own line tail.
+    h.press_key(Key::End, Modifiers::NONE, None);
+    h.frames(1);
+    {
+        let st = h.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert_eq!(doc.line_col(doc.cursor), (2, 6));
+        assert_eq!(doc.extra_carets, vec![6, 13]);
+    }
+
+    // Home/End act per line when lines have different lengths.
+    let mut h2 = app_with("blocktail.txt", "abc\nabcdef\nab\n");
+    ops(
+        &h2,
+        vec![
+            EditorOp::Click {
+                pos: 0,
+                line: 0,
+                col: 0,
+                extend: false,
+                count: 1,
+                add_caret: false,
+                block: true,
+            },
+            EditorOp::DragTo {
+                pos: 11,
+                line: 2,
+                col: 0,
+            },
+            EditorOp::CommitBlock,
+        ],
+    );
+    h2.frames(1);
+    h2.press_key(Key::End, Modifiers::NONE, None);
+    h2.frames(1);
+    {
+        let st = h2.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert_eq!(doc.line_col(doc.cursor), (2, 2));
+        assert_eq!(doc.extra_carets, vec![3, 10]);
+    }
+    h2.press_key(Key::Home, Modifiers::NONE, None);
+    h2.frames(1);
+    {
+        let st = h2.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert_eq!(doc.line_col(doc.cursor), (2, 0));
+        assert_eq!(doc.extra_carets, vec![0, 4]);
+    }
+}
+
+#[test]
+fn column_block_mode_shift_alt_mouse_drag() {
+    use egui::{Event, PointerButton, Pos2};
+    let drag = |h: &mut Headless, start: Pos2, end: Pos2, modifiers: Modifiers| {
+        h.frame(vec![Event::ModifiersChanged(modifiers)]);
+        h.frame(vec![Event::PointerMoved(start)]);
+        h.frame(vec![Event::PointerButton {
+            pos: start,
+            button: PointerButton::Primary,
+            pressed: true,
+            modifiers,
+        }]);
+        h.frame(vec![Event::PointerMoved(end)]);
+        h.frame(vec![Event::PointerButton {
+            pos: end,
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers,
+        }]);
+        h.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+        h.frames(2);
+    };
+
+    // Shift+Alt held before pressing selects a column, which becomes multi-caret
+    // state on release.
+    let mut h = app_with("blockmouse.txt", "abcdef\n123456\nABCDEF\n");
+    log_editor_rect(&mut h);
+    let (rect, text_x0, line_h, char_w) = editor_metrics(&h);
+    let start = Pos2::new(text_x0 + 1.2 * char_w, rect.top() + 0.5 * line_h);
+    let end = Pos2::new(text_x0 + 3.2 * char_w, rect.top() + 2.5 * line_h);
+    drag(&mut h, start, end, Modifiers::ALT | Modifiers::SHIFT);
+    {
+        let st = h.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert!(doc.block.is_none());
+        assert_eq!(doc.caret_count(), 3);
+        assert_eq!(doc.extra_carets, vec![3, 10]);
+        assert_eq!(doc.clipboard_text(), "bc\n23\nBC");
+    }
+    // Arrow keys immediately move the resulting caret column.
+    h.press_key(Key::ArrowLeft, Modifiers::NONE, None);
+    h.frames(1);
+    {
+        let st = h.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert_eq!(doc.line_col(doc.cursor), (2, 1));
+        assert_eq!(doc.extra_carets, vec![1, 8]);
+        assert!(doc.all_selections().is_empty());
+    }
+
+    // Zed-style: pressing Shift+Alt while the mouse is already down switches
+    // the in-progress drag to column selection, keeping the press corner.
+    let mut h2 = app_with("blockmouse2.txt", "abcdef\n123456\nABCDEF\n");
+    log_editor_rect(&mut h2);
+    let (rect, text_x0, line_h, char_w) = editor_metrics(&h2);
+    let start = Pos2::new(text_x0 + 1.2 * char_w, rect.top() + 0.5 * line_h);
+    let mid = Pos2::new(text_x0 + 2.2 * char_w, rect.top() + 1.5 * line_h);
+    let end = Pos2::new(text_x0 + 3.2 * char_w, rect.top() + 2.5 * line_h);
+    h2.frame(vec![Event::PointerMoved(start)]);
+    h2.frame(vec![Event::PointerButton {
+        pos: start,
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    h2.frame(vec![Event::PointerMoved(mid)]);
+    h2.frame(vec![Event::ModifiersChanged(
+        Modifiers::ALT | Modifiers::SHIFT,
+    )]);
+    h2.frame(vec![Event::PointerMoved(end)]);
+    h2.frame(vec![Event::PointerButton {
+        pos: end,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::ALT | Modifiers::SHIFT,
+    }]);
+    h2.frame(vec![Event::ModifiersChanged(Modifiers::NONE)]);
+    h2.frames(2);
+    {
+        let st = h2.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert!(doc.block.is_none());
+        assert_eq!(doc.caret_count(), 3);
+        assert_eq!(doc.clipboard_text(), "bc\n23\nBC");
+    }
+
+    // Plain Alt+drag is no longer a column shortcut.
+    let mut h3 = app_with("blockmouse3.txt", "abcdef\n123456\nABCDEF\n");
+    log_editor_rect(&mut h3);
+    let (rect, text_x0, line_h, char_w) = editor_metrics(&h3);
+    let start = Pos2::new(text_x0 + 1.2 * char_w, rect.top() + 0.5 * line_h);
+    let end = Pos2::new(text_x0 + 3.2 * char_w, rect.top() + 2.5 * line_h);
+    drag(&mut h3, start, end, Modifiers::ALT);
+    {
+        let st = h3.state();
+        let doc = &st.active_tab().unwrap().doc;
+        assert!(doc.block.is_none());
+        assert!(doc.extra_carets.is_empty());
+        assert!(doc.selection().is_some());
+    }
 }
 
 #[test]
@@ -425,13 +654,14 @@ fn multi_caret_selection_move_and_commands() {
     );
     h.frames(1);
     assert_eq!(h.state().active_tab().unwrap().doc.caret_count(), 3);
-    assert!(h
-        .state()
-        .active_tab()
-        .unwrap()
-        .doc
-        .extra_carets
-        .contains(&5));
+    assert!(
+        h.state()
+            .active_tab()
+            .unwrap()
+            .doc
+            .extra_carets
+            .contains(&5)
+    );
     ops(&h, vec![EditorOp::Escape]);
     h.frames(1);
     assert!(h.state().active_tab().unwrap().doc.extra_carets.is_empty());

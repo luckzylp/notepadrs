@@ -17,7 +17,7 @@ the built-in software renderer; override it with `--renderer auto|gpu|cpu` or
 |---|---|
 | **Editing** | Multi-tab documents, rope-backed buffers (`ropey`), undo/redo with typing coalescing, auto-indent, tab/outdent, duplicate/delete/move lines, comment toggle, line tools (remove empty lines, remove duplicate lines, join lines), trim whitespace, go-to-line, command palette |
 | **Text tools** | Sort lines (ascending/descending, ignore case, unique), convert case (UPPER/lower/Title/iNVERT), tabs ↔ spaces, Convert to Encoding, Reload with Encoding, LF/CRLF/CR conversion |
-| **Column & multi-caret** | `Alt+drag` rectangular column/block selection (typing replaces the rectangle on every covered line, Backspace/Delete removes it, copy/cut work on the block); `Ctrl+click` adds/removes carets, `Ctrl+Alt+↑/↓` adds carets above/below, every caret has its own selection and preferred column, typing/Backspace/Delete/Cut/Copy apply at every caret, arrows/Home/End/word movement move all carets, `Esc` clears; line operations (duplicate, delete, move, indent, comment, case, duplicate/delete/move lines) apply to every caret/selection/block and undo as one step |
+| **Column & multi-caret** | `Shift+Alt+drag` rectangular column/block selection; as in Zed / Notepad++, releasing the mouse turns the column into per-line selections/carets, so `←/→` move the cursor column, `↑/↓` move vertically, `Home`/`End` jump each line's caret to its head/tail, typing inserts/replaces on every covered line and keeps the carets in the column, Backspace/Delete/Copy/Cut apply to every covered line, `Esc` clears; `Ctrl+click` adds/removes carets, `Ctrl+Alt+↑/↓` adds carets above/below, every caret has its own selection and preferred column, typing/Backspace/Delete/Cut/Copy apply at every caret, arrows/Home/End/word movement move all carets; line operations (duplicate, delete, move, indent, comment, case, duplicate/delete/move lines) apply to every caret/selection/block and undo as one step |
 | **Code folding** | Indentation-based folds with bracket-aware closing lines, gutter triangle markers (click to toggle), Fold All / Unfold All, fold-aware row mapping, caret clamping and scrolling |
 | **Print** | Paginated print preview window (line numbers, header, wrapped long lines, multi-page) and OS printing (`notepad /p` on Windows, `lp`/`lpr` on Linux/macOS) |
 | **Hex mode** | Byte-level hex editor with offset/hex/ASCII panes, nibble editing, keyboard navigation; `Ctrl+S` writes raw bytes and re-syncs the text model; binary files open directly in hex mode (16 MiB cap) |
@@ -111,8 +111,10 @@ Engine worker thread — src/engine.rs + src/app.rs
   (`DWMWA_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND`, border colour cleared). Linux
   (Wayland/X11) and macOS use a transparent composited window when available: the wgpu
   backend requests a pre-multiplied alpha swapchain so corners are truly transparent,
-  and the corners become square while the window is maximized. Linux Wayland GNOME uses
-  a **12 px** radius like Chrome/GNOME (`10 px` elsewhere).
+  and the CPU backend uses its own ARGB8888 Wayland SHM presenter on Linux Wayland so
+  the same composited corners work without a GPU. Corners become square while the window
+  is maximized. Linux Wayland GNOME uses a **12 px** radius like Chrome/GNOME
+  (`10 px` elsewhere).
 - **GNOME Shell launcher icon**: on Linux the window sets its `app_id` / `WM_CLASS` to
   `notepadrs`, matching `notepadrs.desktop` and `StartupWMClass`, so GNOME Shell/Dock
   shows the application icon instead of the generic fallback gear. The desktop entry
@@ -318,7 +320,7 @@ cargo build --release
 | `Ctrl++` `Ctrl+-` `Ctrl+0` | Zoom in / out / reset |
 | `Esc` `Ctrl+Q` | Close overlay / quit (asks to save) |
 
-Mouse: click/drag/word/line selection, `Alt+drag` block selection, `Ctrl+click` add caret,
+Mouse: click/drag/word/line selection, `Shift+Alt+drag` block selection, `Ctrl+click` add caret,
 gutter triangle click folds/unfolds, Shift+wheel horizontal scroll, minimap/scrollbar drag,
 window border drag to resize.
 

@@ -7,8 +7,8 @@
 
 use crate::core::theme::Palette;
 use egui::{
-    pos2, vec2, Color32, FontFamily, FontId, Frame, Label, Margin, RichText, ScrollArea, Sense,
-    Stroke, Ui,
+    Color32, FontFamily, FontId, Frame, Label, Margin, RichText, ScrollArea, Sense, Stroke, Ui,
+    pos2, vec2,
 };
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, Options, Parser as CmParser, Tag, TagEnd};
 
@@ -972,9 +972,10 @@ mod tests {
                 assert!(inl.iter().any(|i| matches!(i, Inline::Strong(_))));
                 assert!(inl.iter().any(|i| matches!(i, Inline::Emphasis(_))));
                 assert!(inl.iter().any(|i| matches!(i, Inline::Strike(_))));
-                assert!(inl
-                    .iter()
-                    .any(|i| matches!(i, Inline::Code(c) if c == "code")));
+                assert!(
+                    inl.iter()
+                        .any(|i| matches!(i, Inline::Code(c) if c == "code"))
+                );
                 assert!(inl.iter().any(|i| matches!(
                     i,
                     Inline::Link { dest, .. } if dest == "https://example.com"

@@ -15,7 +15,8 @@ fn init_env() {
     ONCE.call_once(|| {
         let dir = std::env::temp_dir().join(format!("notepadrs_shot_cfg_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("NOTEPADRS_CONFIG_DIR", &dir);
+        // SAFETY: init runs once in a Once before tests use the config directory.
+        unsafe { std::env::set_var("NOTEPADRS_CONFIG_DIR", &dir) };
     });
 }
 

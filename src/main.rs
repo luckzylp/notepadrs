@@ -4,7 +4,7 @@
 //! Native Rust + egui, no web technology. Supports GPU (`wgpu`) and pure CPU
 //! (`softbuffer` software rasterizer) rendering.
 
-use notepadrs::app::{EditorApp, APP_NAME, APP_VERSION};
+use notepadrs::app::{APP_NAME, APP_VERSION, EditorApp};
 use notepadrs::core::fonts;
 use notepadrs::core::settings::{RendererKind, Settings};
 use notepadrs::core::syntax::SyntaxManager;
@@ -252,7 +252,7 @@ fn main() {
         app.open_path(f);
     }
     // The engine worker thread owns all logic; the UI thread only paints and sends actions.
-    let engine = notepadrs::engine::Engine::spawn(ctx.clone(), app, true);
+    let engine = notepadrs::engine::Engine::spawn(ctx.clone(), app);
     let cfg = notepadrs::render::RunConfig {
         window_size: (settings.window_size[0], settings.window_size[1]),
         smoke_frames: if cli.smoke {

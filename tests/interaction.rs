@@ -2,7 +2,7 @@
 //! thread + headless CPU rasterizer: typing, undo/redo, find & replace, palette,
 //! go-to-line, mouse selection and OS drag & drop.
 
-use egui::{pos2, Event, Key, Modifiers, PointerButton, Rect};
+use egui::{Event, Key, Modifiers, PointerButton, Rect, pos2};
 use notepadrs::app::{Action, CloseTarget, Cmd};
 use notepadrs::core::theme::Palette;
 use notepadrs::headless::Headless;
@@ -14,7 +14,8 @@ fn init_env() {
     ONCE.call_once(|| {
         let dir = std::env::temp_dir().join(format!("notepadrs_test_cfg_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        std::env::set_var("NOTEPADRS_CONFIG_DIR", &dir);
+        // SAFETY: init runs once in a Once before tests use the config directory.
+        unsafe { std::env::set_var("NOTEPADRS_CONFIG_DIR", &dir) };
     });
 }
 

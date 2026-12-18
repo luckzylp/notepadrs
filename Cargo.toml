@@ -1,8 +1,8 @@
 [package]
 name = "notepadrs"
 version = "0.1.6"
-edition = "2021"
-rust-version = "1.95"
+edition = "2024"
+rust-version = "1.100.1"
 description = "NotepadRS - a modern, cross-platform native text editor written in Rust with CPU and GPU rendering backends"
 license = "MIT"
 repository = "https://github.com/luckzylp/notepadrs"
@@ -23,6 +23,11 @@ path = "src/bin/notepadrs-bench.rs"
 [[bench]]
 name = "performance"
 harness = false
+
+[lints.clippy]
+# Rust 2024 makes let-chains available, and new clippy versions suggest collapsing
+# the existing nested-if style throughout the application. Keep that style stable.
+collapsible_if = "allow"
 
 [dependencies]
 egui = { version = "0.36.2", default-features = false, features = ["default_fonts"] }
@@ -80,6 +85,11 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+memmap2 = "0.9"
+rustix = { version = "1", features = ["fs"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
