@@ -34,6 +34,8 @@ pub struct Headless {
     pub last_viewport_commands: Vec<egui::ViewportCommand>,
     /// Every viewport command emitted so far (for tests).
     pub viewport_log: Vec<egui::ViewportCommand>,
+    /// Cursor icon requested by the UI on the last frame (for tests).
+    pub last_cursor_icon: egui::CursorIcon,
     /// Simulated OS window maximized state reported through egui's viewport info (for tests).
     pub viewport_maximized: Option<bool>,
     /// Simulated OS window focus reported through egui's viewport info (for tests).
@@ -105,6 +107,7 @@ impl Headless {
             pending_dropped: Vec::new(),
             last_viewport_commands: Vec::new(),
             viewport_log: Vec::new(),
+            last_cursor_icon: egui::CursorIcon::Default,
             viewport_maximized: None,
             viewport_focused: true,
             last_ui_ms: 0.0,
@@ -226,6 +229,7 @@ impl Headless {
             .get(&ViewportId::ROOT)
             .map(|v| v.commands.clone())
             .unwrap_or_default();
+        self.last_cursor_icon = full.platform_output.cursor_icon;
         self.viewport_log
             .extend(self.last_viewport_commands.iter().cloned());
         self.events_for_platform_output(&full.platform_output);

@@ -533,6 +533,52 @@ fn drag(h: &mut Headless, from: egui::Pos2, to: egui::Pos2) {
 }
 
 #[test]
+fn scrollbar_hover_and_drag_show_default_pointer() {
+    init_env();
+    let mut h = Headless::new(Palette::midnight(), 1280, 800);
+    h.frames(2);
+    let text = (0..200)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    h.add_text_document("long.txt", &text, None);
+    h.frames(4);
+    let (rect, _, _, _) = editor_metrics(&h);
+    // Default settings show the minimap, so the 9px scrollbar strip sits directly
+    // left of the 84px minimap.
+    let scrollbar_x = rect.right() - 84.0 - 4.5;
+    let mid_y = rect.center().y;
+
+    h.frame(vec![Event::PointerMoved(pos2(scrollbar_x, mid_y))]);
+    h.frames(1);
+    assert_eq!(h.last_cursor_icon, egui::CursorIcon::Default);
+
+    // Over the text area the I-beam caret cursor is unchanged.
+    h.frame(vec![Event::PointerMoved(pos2(rect.left() + 120.0, mid_y))]);
+    h.frames(1);
+    assert_eq!(h.last_cursor_icon, egui::CursorIcon::Text);
+
+    // Dragging keeps the pointer even after the cursor leaves the scrollbar strip.
+    h.frame(vec![Event::PointerMoved(pos2(scrollbar_x, mid_y))]);
+    h.frame(vec![Event::PointerButton {
+        pos: pos2(scrollbar_x, mid_y),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frame(vec![Event::PointerMoved(pos2(rect.left() + 120.0, mid_y))]);
+    assert_eq!(h.last_cursor_icon, egui::CursorIcon::Default);
+    h.frame(vec![Event::PointerButton {
+        pos: pos2(rect.left() + 120.0, mid_y),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frames(1);
+    assert_eq!(h.last_cursor_icon, egui::CursorIcon::Text);
+}
+
+#[test]
 fn replace_in_files_rewrites_folder_and_reloads_clean_tabs() {
     init_env();
     let dir = work_dir().join("rif");

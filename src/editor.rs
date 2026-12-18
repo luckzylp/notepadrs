@@ -1070,6 +1070,18 @@ pub fn show(
         pos2(text_area_right, rect.top()),
         pos2(text_area_right + scrollbar_w, rect.bottom()),
     );
+    // Zed-style cursor: over the scrollbar show the default pointer instead of the
+    // text caret. Keep it pinned while dragging even if the pointer leaves the track.
+    let scrollbar_visible = total_h > view_h + 1.0;
+    if scrollbar_visible && view.scrollbar_drag {
+        ui.ctx().set_cursor_icon(CursorIcon::Default);
+    } else if scrollbar_visible && hovered {
+        if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
+            if scrollbar_rect.contains(pos) {
+                ui.ctx().set_cursor_icon(CursorIcon::Default);
+            }
+        }
+    }
     if minimap_w > 0.0 {
         if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
             let pressed = ui.input(|i| i.pointer.primary_pressed());
