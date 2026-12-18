@@ -1,7 +1,9 @@
 <!--
 Copy this file to .github/release-notes/vX.Y.Z.md before tagging a release.
-Keep the three top-level sections below so every GitHub Release has a clear,
-detailed changelog. Do not add an auto-generated comparison-only footer.
+Mandatory policy: docs/RELEASE_POLICY.md. Keep the three exact top-level sections
+below so every GitHub Release has a clear, detailed changelog. Do not add an
+auto-generated comparison-only footer; scripts/validate-release-notes.sh rejects
+missing sections.
 -->
 
 # NotepadRS vX.Y.Z

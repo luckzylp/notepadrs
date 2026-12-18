@@ -270,11 +270,7 @@ jobs:
         run: |
           set -euo pipefail
           NOTES=".github/release-notes/${{ steps.tag.outputs.tag }}.md"
-          if [ ! -s "$NOTES" ]; then
-            echo "error: missing categorized release notes at $NOTES" >&2
-            echo "Create the file with Features, Bug Fixes and Breaking Changes and Notices sections before publishing." >&2
-            exit 1
-          fi
+          bash scripts/validate-release-notes.sh "$NOTES"
           echo "body_path=$NOTES" >> "$GITHUB_OUTPUT"
           echo "Using categorized release notes from $NOTES"
 

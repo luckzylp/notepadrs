@@ -6,10 +6,11 @@ on:
     paths:
       - ".github/release-notes/v*.md"
       - ".github/workflows/release-notes.yml"
+      - "scripts/validate-release-notes.sh"
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to sync (e.g. v0.2.0); leave empty to sync all existing releases with notes files"
+        description: "Release tag to sync (e.g. v0.2.1); leave empty to sync all existing releases with notes files"
         required: false
         type: string
 
@@ -38,10 +39,7 @@ jobs:
           fi
           found=0
           for file in "${files[@]}"; do
-            if [ ! -s "$file" ]; then
-              echo "error: missing release notes at $file" >&2
-              exit 1
-            fi
+            bash scripts/validate-release-notes.sh "$file"
             tag="$(basename "$file" .md)"
             if gh release view "$tag" --repo "$repo" >/dev/null 2>&1; then
               gh release edit "$tag" --repo "$repo" --notes-file "$file"

@@ -288,7 +288,9 @@ tab width, recent files, window size, `button_layout`, `rounded_corners`, `ui_fo
     architecture runner.
   - A final job downloads all artifacts and publishes a GitHub Release using the
     categorized notes in `.github/release-notes/<tag>.md` (Features / Bug Fixes /
-    Breaking Changes and Notices); auto-generated release notes are not used.
+    Breaking Changes and Notices); the mandatory format is documented in
+    [docs/RELEASE_POLICY.md](docs/RELEASE_POLICY.md) and validated by
+    `scripts/validate-release-notes.sh`. Auto-generated release notes are not used.
 - **`release-notes.yml`** — when a file under `.github/release-notes/` changes on
   `main`, updates the matching existing GitHub Release body from that file.
 
