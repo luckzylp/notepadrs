@@ -1344,6 +1344,32 @@ pub fn show(
         }
     }
 
+    // Tell egui-winit that the canvas owns text input while focused so the platform IME
+    // (e.g. Chinese/Japanese/Korean input methods) is enabled and positioned at the caret.
+    if keyboard_active {
+        let cursor_rect = caret_visible_line
+            .map(|vl| {
+                let local_col = doc.cursor.saturating_sub(doc.line_start(vl.line));
+                let geom = caret_geom(&vl.galley, local_col, row_h);
+                let x = text_x0 + geom.x;
+                let y = vl.text_y + geom.y;
+                Rect::from_min_size(pos2(x, y), vec2(1.0, geom.height.max(row_h)))
+            })
+            .unwrap_or_else(|| Rect::from_min_size(rect.min, vec2(1.0, row_h)));
+        let to_global = ui
+            .ctx()
+            .layer_transform_to_global(ui.layer_id())
+            .unwrap_or_default();
+        ui.output_mut(|o| {
+            o.ime = Some(egui::output::IMEOutput {
+                purpose: egui::IMEPurpose::Normal,
+                rect: to_global * rect,
+                cursor_rect: to_global * cursor_rect,
+                should_interrupt_composition: false,
+            });
+        });
+    }
+
     // Extra carets (multi-caret editing, Ctrl+Click).
     if !doc.extra_carets.is_empty() {
         let phase = ((time - view.blink_epoch).rem_euclid(BLINK_PERIOD)).max(0.0);

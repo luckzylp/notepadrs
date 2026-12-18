@@ -579,6 +579,29 @@ fn scrollbar_hover_and_drag_show_default_pointer() {
 }
 
 #[test]
+fn ime_is_enabled_and_commits_chinese_text() {
+    init_env();
+    let mut h = Headless::new(Palette::midnight(), 1280, 800);
+    h.frames(2);
+    h.add_text_document("ime.txt", "", None);
+    h.frames(3);
+    let ime = h
+        .last_ime
+        .expect("focused editor canvas must request IME activation");
+    assert!(ime.rect.width() > 100.0, "IME rect should cover the editor");
+    // Pre-edit updates must not insert anything until the IME commits.
+    h.frame(vec![Event::Ime(egui::ImeEvent::Preedit {
+        text: "ni".into(),
+        active_range_chars: None,
+    })]);
+    h.frames(1);
+    assert_eq!(active_text(&h), "");
+    h.frame(vec![Event::Ime(egui::ImeEvent::Commit("你好".into()))]);
+    h.frames(1);
+    assert_eq!(active_text(&h), "你好");
+}
+
+#[test]
 fn replace_in_files_rewrites_folder_and_reloads_clean_tabs() {
     init_env();
     let dir = work_dir().join("rif");
