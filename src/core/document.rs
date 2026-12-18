@@ -196,7 +196,7 @@ pub struct EncodingGroup {
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
-extern "system" {
+unsafe extern "system" {
     fn GetACP() -> u32;
 }
 
