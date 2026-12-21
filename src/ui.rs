@@ -1761,10 +1761,10 @@ impl UiFrame<'_> {
         }
         let palette = st.palette.clone();
         let active = st.active;
-        let tabs_info: Vec<(String, bool)> = st
+        let tabs_info: Vec<(String, bool, Option<PathBuf>)> = st
             .tabs
             .iter()
-            .map(|t| (t.doc.display_name.clone(), t.is_dirty()))
+            .map(|t| (t.doc.display_name.clone(), t.is_dirty(), t.doc.path.clone()))
             .collect();
         let pending = &mut self.local.pending;
 
@@ -1785,8 +1785,15 @@ impl UiFrame<'_> {
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing = vec2(2.0, 0.0);
-                            for (i, (title, dirty)) in tabs_info.iter().enumerate() {
-                                let click = draw_tab(ui, &palette, title, *dirty, i == active);
+                            for (i, (title, dirty, path)) in tabs_info.iter().enumerate() {
+                                let click = draw_tab(
+                                    ui,
+                                    &palette,
+                                    title,
+                                    *dirty,
+                                    i == active,
+                                    path.as_deref(),
+                                );
                                 if click.close || click.middle {
                                     pending.push(Cmd::CloseTab(i));
                                 } else if click.clicked {
@@ -4612,7 +4619,14 @@ struct TabClick {
     middle: bool,
 }
 
-fn draw_tab(ui: &mut Ui, palette: &Palette, title: &str, dirty: bool, active: bool) -> TabClick {
+fn draw_tab(
+    ui: &mut Ui,
+    palette: &Palette,
+    title: &str,
+    dirty: bool,
+    active: bool,
+    path: Option<&Path>,
+) -> TabClick {
     let font = FontId::new(12.8, FontFamily::Proportional);
     let text_color = if active {
         palette.text
@@ -4625,6 +4639,17 @@ fn draw_tab(ui: &mut Ui, palette: &Palette, title: &str, dirty: bool, active: bo
     let text_w = galley.size().x.min(168.0);
     let w = (13.0 + text_w + 12.0 + 24.0).clamp(104.0, 224.0);
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 30.0), Sense::click());
+    resp.context_menu(|ui| {
+        if ui
+            .add_enabled(path.is_some(), egui::Button::new("Copy Path"))
+            .clicked()
+        {
+            if let Some(path) = path {
+                ui.ctx().copy_text(path.display().to_string());
+            }
+            ui.close();
+        }
+    });
     let hovered = resp.hovered();
     let painter = ui.painter_at(rect);
     let bg = if active {

@@ -1055,3 +1055,108 @@ fn line_operations_and_comment_toggle() {
         "{text:?}"
     );
 }
+
+fn scroll_x(h: &Headless) -> f32 {
+    let st = h.state();
+    let tab = st.active_tab().expect("active tab");
+    h.local.views.get(&tab.id).expect("view slot").view.scroll_x
+}
+
+fn right_click(h: &mut Headless, pos: egui::Pos2) {
+    h.frame(vec![Event::PointerMoved(pos)]);
+    h.frame(vec![Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frame(vec![Event::PointerButton {
+        pos,
+        button: PointerButton::Secondary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frames(2);
+}
+
+#[test]
+fn horizontal_scrollbar_scrolls_overflowing_lines() {
+    init_env();
+    let mut h = Headless::new(Palette::midnight(), 1280, 800);
+    h.frames(2);
+    let long = "x".repeat(900);
+    h.add_text_document("long.txt", &format!("{long}\nshort line"), None);
+    h.frames(4);
+    let (rect, _, _, _) = editor_metrics(&h);
+    assert_eq!(scroll_x(&h), 0.0);
+
+    // The horizontal scrollbar lives in the strip along the bottom of the editor
+    // (left of the minimap and vertical scrollbar).
+    let bar_y = rect.bottom() - 4.0;
+    let bar_left = rect.left() + 90.0;
+    let bar_right = rect.right() - 84.0 - 9.0 - 20.0;
+    h.frame(vec![Event::PointerMoved(pos2(rect.left() + 400.0, bar_y))]);
+    h.frames(1);
+    assert_eq!(h.last_cursor_icon, egui::CursorIcon::Default);
+
+    // Clicking near the right end jumps horizontally towards the end of the line
+    // without moving the caret (it stays at the start of the document).
+    h.click(bar_right, bar_y);
+    h.frames(2);
+    let sx = scroll_x(&h);
+    assert!(
+        sx > 200.0,
+        "clicking the right side should scroll right, got {sx}"
+    );
+    assert_eq!(cursor(&h), 0);
+
+    // Clicking near the left end scrolls back to the beginning.
+    h.click(bar_left, bar_y);
+    h.frames(2);
+    assert_eq!(scroll_x(&h), 0.0);
+
+    // Dragging across the track also scrolls horizontally.
+    drag(&mut h, pos2(bar_left, bar_y), pos2(bar_right, bar_y));
+    h.frames(2);
+    assert!(
+        scroll_x(&h) > 200.0,
+        "dragging the horizontal scrollbar should scroll, got {}",
+        scroll_x(&h)
+    );
+
+    // Enabling word wrap removes horizontal scrolling entirely.
+    cmd(&h, Cmd::ToggleWordWrap);
+    h.frames(3);
+    assert_eq!(scroll_x(&h), 0.0);
+    h.click(bar_right, bar_y);
+    h.frames(2);
+    assert_eq!(scroll_x(&h), 0.0);
+}
+
+#[test]
+fn tab_context_menu_copies_path() {
+    init_env();
+    let dir = work_dir().join("copy_path");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("copy_target.txt");
+    std::fs::write(&path, "hello\n").unwrap();
+
+    let mut h = Headless::new(Palette::midnight(), 1280, 800);
+    h.frames(2);
+    assert!(h.open_path(&path));
+    h.frames(4);
+
+    // Right-click the first tab in the tab bar (below title bar 38 + toolbar ~36).
+    let tab = pos2(60.0, 95.0);
+    right_click(&mut h, tab);
+    assert!(h.copied_texts.is_empty());
+    // The context menu opens at the pointer; "Copy Path" is the first item.
+    h.click(tab.x + 30.0, tab.y + 16.0);
+    h.frames(2);
+    assert_eq!(
+        h.copied_texts.last().map(String::as_str),
+        Some(path.display().to_string().as_str())
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

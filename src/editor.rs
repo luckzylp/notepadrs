@@ -24,6 +24,7 @@ const TEXT_PAD_X: f32 = 12.0;
 const LINE_GAP: f32 = 3.0;
 const MINIMAP_W: f32 = 84.0;
 const SCROLLBAR_W: f32 = 9.0;
+const HSCROLLBAR_H: f32 = 9.0;
 const BLINK_PERIOD: f64 = 1.06;
 const BLINK_ON: f64 = 0.62;
 
@@ -196,6 +197,7 @@ pub struct EditorView {
     layout: LayoutCache,
     pub highlights: HighlightCache,
     scrollbar_drag: bool,
+    hscrollbar_drag: bool,
     minimap_drag: bool,
     drag_block: bool,
     drag_seed: Option<(usize, usize)>,
@@ -228,6 +230,7 @@ impl EditorView {
             layout: LayoutCache::default(),
             highlights: HighlightCache::new(),
             scrollbar_drag: false,
+            hscrollbar_drag: false,
             minimap_drag: false,
             drag_block: false,
             drag_seed: None,
@@ -696,6 +699,10 @@ pub fn show(
         0.0
     };
     let scrollbar_w = SCROLLBAR_W;
+    // The bottom strip is reserved for the horizontal scrollbar so that its appearance
+    // does not change the text viewport height.
+    let view_h = (rect.height() - HSCROLLBAR_H).max(1.0);
+    let view_bottom = rect.top() + view_h;
     let text_area_left = rect.left() + gutter_w;
     let text_area_right = rect.right() - minimap_w - scrollbar_w;
     let text_area_w = (text_area_right - text_area_left).max(40.0);
@@ -735,7 +742,6 @@ pub fn show(
 
     // ---- layout sync ----
     let key = LayoutKey::new(wrap, wrap_width, env.font_size);
-    let view_h = rect.height();
     let fold_mode = !folds.collapsed.is_empty();
     let visible_total = if fold_mode {
         folds.visible_rows(n_lines)
@@ -838,7 +844,7 @@ pub fn show(
                 let top = view.layout.tops[idx];
                 let h = view.layout.heights[idx];
                 let slot_y = rect.top() + top - view.scroll_y;
-                if slot_y > rect.bottom() {
+                if slot_y > view_bottom {
                     break;
                 }
                 let galley = layouts[idx].clone();
@@ -857,6 +863,14 @@ pub fn show(
         }
     }
     view.last_visible_lines = visible.len();
+    let mut content_w = if wrap {
+        0.0
+    } else {
+        visible
+            .iter()
+            .map(|v| v.galley.size().x)
+            .fold(0.0_f32, f32::max)
+    };
 
     // ---- reveal caret if requested ----
     if view.scroll_to_cursor {
@@ -880,23 +894,51 @@ pub fn show(
         }
         view.scroll_y = view.scroll_y.clamp(0.0, (total_h - view_h).max(0.0));
         if !wrap {
-            if let Some(vl) = visible.iter().find(|v| v.line == cur_line) {
-                let x = text_x0_base + caret_geom(&vl.galley, cur_col, row_h).x;
-                let left_limit = text_x0_base;
-                let right_limit = text_area_right - 24.0;
-                if x - view.scroll_x < left_limit + 8.0 {
-                    view.scroll_x = (x - left_limit - 8.0).max(0.0);
-                } else if x - view.scroll_x > right_limit - 8.0 {
-                    view.scroll_x = (x - right_limit + 8.0).max(0.0);
-                }
+            let local_x = if let Some(vl) = visible.iter().find(|v| v.line == cur_line) {
+                caret_geom(&vl.galley, cur_col, row_h).x
+            } else {
+                // The caret line may be outside the previously visible slice (e.g. after
+                // Go To Line). Measure it once so horizontal reveal and scroll limits work.
+                let galley = build_galley(
+                    ui,
+                    doc,
+                    &mut view.highlights,
+                    mgr,
+                    env,
+                    cur_line,
+                    f32::INFINITY,
+                );
+                content_w = content_w.max(galley.size().x);
+                caret_geom(&galley, cur_col, row_h).x
+            };
+            let x = text_x0_base + local_x;
+            let left_limit = text_x0_base;
+            let right_limit = text_area_right - 24.0;
+            if x - view.scroll_x < left_limit + 8.0 {
+                view.scroll_x = (x - left_limit - 8.0).max(0.0);
+            } else if x - view.scroll_x > right_limit - 8.0 {
+                view.scroll_x = (x - right_limit + 8.0).max(0.0);
             }
         }
         view.scroll_to_cursor = false;
     }
+    // Total horizontal scroll range: text starts at `text_x0_base` and should be able to
+    // scroll until the widest line's end plus a small right padding is visible.
+    let text_view_w = (text_area_right - text_x0_base).max(1.0);
+    let max_scroll_x = if wrap {
+        0.0
+    } else {
+        (content_w + TEXT_PAD_X - text_view_w).max(0.0)
+    };
+    let hbar_visible = max_scroll_x > 0.5;
+    let hscrollbar_rect = Rect::from_min_max(
+        pos2(text_area_left, view_bottom),
+        pos2(text_area_right, rect.bottom()),
+    );
     if wrap {
         view.scroll_x = 0.0;
     } else {
-        view.scroll_x = view.scroll_x.max(0.0);
+        view.scroll_x = view.scroll_x.clamp(0.0, max_scroll_x);
     }
     let text_x0 = text_x0_base - view.scroll_x;
 
@@ -905,7 +947,7 @@ pub fn show(
         if let Some(pos) = response.interact_pointer_pos() {
             let hit = |pos: Pos2| -> usize { hit_test(&visible, text_x0, pos, row_h, doc) };
             let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
-            if primary_pressed && rect.contains(pos) {
+            if primary_pressed && rect.contains(pos) && pos.y < view_bottom {
                 ui.memory_mut(|m| m.request_focus(canvas_id));
                 let mut handled_fold = false;
                 if let Some(line) = fold_header_at(
@@ -1039,7 +1081,7 @@ pub fn show(
                 }
                 if pos.y < rect.top() + 18.0 {
                     view.scroll_y = (view.scroll_y - line_h).max(0.0);
-                } else if pos.y > rect.bottom() - 18.0 {
+                } else if pos.y > view_bottom - 18.0 {
                     view.scroll_y = (view.scroll_y + line_h).min((total_h - view_h).max(0.0));
                 }
                 ui.ctx().request_repaint();
@@ -1060,7 +1102,7 @@ pub fn show(
     let minimap_rect = if minimap_w > 0.0 {
         Rect::from_min_max(
             pos2(text_area_right + scrollbar_w, rect.top()),
-            pos2(rect.right(), rect.bottom()),
+            pos2(rect.right(), view_bottom),
         )
     } else {
         Rect::NOTHING
@@ -1068,16 +1110,18 @@ pub fn show(
     // Note: the scrollbar sits between text and minimap.
     let scrollbar_rect = Rect::from_min_max(
         pos2(text_area_right, rect.top()),
-        pos2(text_area_right + scrollbar_w, rect.bottom()),
+        pos2(text_area_right + scrollbar_w, view_bottom),
     );
-    // Zed-style cursor: over the scrollbar show the default pointer instead of the
+    // Zed-style cursor: over the scrollbars show the default pointer instead of the
     // text caret. Keep it pinned while dragging even if the pointer leaves the track.
     let scrollbar_visible = total_h > view_h + 1.0;
-    if scrollbar_visible && view.scrollbar_drag {
+    if view.scrollbar_drag || view.hscrollbar_drag {
         ui.ctx().set_cursor_icon(CursorIcon::Default);
-    } else if scrollbar_visible && hovered {
+    } else if (scrollbar_visible || hbar_visible) && hovered {
         if let Some(pos) = ui.input(|i| i.pointer.hover_pos()) {
-            if scrollbar_rect.contains(pos) {
+            if (scrollbar_visible && scrollbar_rect.contains(pos))
+                || (hbar_visible && hscrollbar_rect.contains(pos))
+            {
                 ui.ctx().set_cursor_icon(CursorIcon::Default);
             }
         }
@@ -1121,13 +1165,40 @@ pub fn show(
         if view.scrollbar_drag {
             if down {
                 if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                    let frac = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                    let frac = ((pos.y - rect.top()) / view_h.max(1.0)).clamp(0.0, 1.0);
                     view.scroll_y =
                         (frac * total_h - view_h * 0.5).clamp(0.0, (total_h - view_h).max(0.0));
                     ui.ctx().request_repaint();
                 }
             } else {
                 view.scrollbar_drag = false;
+            }
+        }
+    }
+
+    // ---- horizontal scrollbar interaction ----
+    if hbar_visible {
+        let pressed = ui.input(|i| i.pointer.primary_pressed());
+        let down = ui.input(|i| i.pointer.primary_down());
+        if pressed {
+            if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                if hscrollbar_rect.contains(pos) {
+                    view.hscrollbar_drag = true;
+                }
+            }
+        }
+        if view.hscrollbar_drag {
+            if down {
+                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                    let track_left = hscrollbar_rect.left() + 2.0;
+                    let track_w = (hscrollbar_rect.width() - 4.0).max(1.0);
+                    let frac = ((pos.x - track_left) / track_w).clamp(0.0, 1.0);
+                    let total_w = text_area_w + max_scroll_x;
+                    view.scroll_x = (frac * total_w - text_area_w * 0.5).clamp(0.0, max_scroll_x);
+                    ui.ctx().request_repaint();
+                }
+            } else {
+                view.hscrollbar_drag = false;
             }
         }
     }
@@ -1160,7 +1231,7 @@ pub fn show(
     // Text clip region: exclude gutter, minimap and scrollbar.
     let text_clip = Rect::from_min_max(
         pos2(text_area_left + 1.0, rect.top()),
-        pos2(text_area_right, rect.bottom()),
+        pos2(text_area_right, view_bottom),
     );
     let text_painter = ui.painter_at(text_clip);
 
@@ -1417,6 +1488,18 @@ pub fn show(
 
     // Vertical scrollbar.
     paint_scrollbar(ui, &painter, scrollbar_rect, view, total_h, view_h, palette);
+    // Horizontal scrollbar (shown only when the widest visible line overflows the view).
+    if hbar_visible {
+        paint_hscrollbar(
+            ui,
+            hscrollbar_rect,
+            view.scroll_x,
+            max_scroll_x,
+            text_area_w,
+            view.hscrollbar_drag,
+            palette,
+        );
+    }
 }
 
 fn hit_test(visible: &[VisibleLine], text_x0: f32, pos: Pos2, row_h: f32, doc: &Document) -> usize {
@@ -1558,6 +1641,42 @@ fn paint_scrollbar(
     painter.rect_filled(
         Rect::from_min_size(pos2(track.left(), y), vec2(track.width(), thumb_h)),
         track.width() * 0.5,
+        color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_hscrollbar(
+    ui: &Ui,
+    rect: Rect,
+    scroll_x: f32,
+    max_scroll_x: f32,
+    viewport_w: f32,
+    dragging: bool,
+    palette: &Palette,
+) {
+    if max_scroll_x <= 0.5 {
+        return;
+    }
+    let painter = ui.painter_at(rect);
+    let track = rect.shrink2(vec2(2.0, 1.5));
+    if track.width() <= 1.0 || track.height() <= 0.5 {
+        return;
+    }
+    let total_w = viewport_w + max_scroll_x;
+    let frac = (viewport_w / total_w).clamp(0.03, 1.0);
+    let thumb_w = (track.width() * frac).max(24.0).min(track.width());
+    let t = (scroll_x / max_scroll_x).clamp(0.0, 1.0);
+    let x = track.left() + t * (track.width() - thumb_w);
+    let hovered = ui.rect_contains_pointer(rect);
+    let color = if hovered || dragging {
+        palette.scrollbar_hover
+    } else {
+        palette.scrollbar
+    };
+    painter.rect_filled(
+        Rect::from_min_size(pos2(x, track.top()), vec2(thumb_w, track.height())),
+        track.height() * 0.5,
         color,
     );
 }
