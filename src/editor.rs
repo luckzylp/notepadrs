@@ -3,7 +3,7 @@
 
 pub mod hex;
 
-use crate::core::document::Document;
+use crate::core::document::{CaseMode, Document};
 use crate::core::fold::FoldInfo;
 use crate::core::ops::EditorOp;
 use crate::core::search::Match;
@@ -947,6 +947,33 @@ pub fn show(
         if let Some(pos) = response.interact_pointer_pos() {
             let hit = |pos: Pos2| -> usize { hit_test(&visible, text_x0, pos, row_h, doc) };
             let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+            let secondary_pressed = ui.input(|i| i.pointer.secondary_pressed());
+            if secondary_pressed && rect.contains(pos) && pos.y < view_bottom {
+                // Right-clicking inside a selection keeps it (so Cut/Copy/Delete apply
+                // to the selection); right-clicking elsewhere moves the caret there.
+                ui.memory_mut(|m| m.request_focus(canvas_id));
+                let idx0 = hit(pos).min(n_chars);
+                let inside_selection = doc.active_block().is_some()
+                    || doc
+                        .all_selections()
+                        .iter()
+                        .any(|&(s, e)| idx0 >= s && idx0 <= e);
+                if !inside_selection {
+                    let (line, col) = doc.line_col(idx0);
+                    ops.push(EditorOp::Click {
+                        pos: idx0,
+                        line,
+                        col,
+                        extend: false,
+                        count: 1,
+                        add_caret: false,
+                        block: false,
+                    });
+                }
+                view.touch_blink(time);
+                view.scroll_to_cursor = false;
+                ui.ctx().request_repaint();
+            }
             if primary_pressed && rect.contains(pos) && pos.y < view_bottom {
                 ui.memory_mut(|m| m.request_focus(canvas_id));
                 let mut handled_fold = false;
@@ -1097,6 +1124,73 @@ pub fn show(
         view.last_drag = None;
         view.drag_seed = None;
     }
+
+    // ---- context menu (secondary click) ----
+    response.context_menu(|ui| {
+        ui.set_min_width(230.0);
+        ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+        let has_sel = doc.has_any_selection() || doc.active_block().is_some();
+        let can_undo = doc.can_undo();
+        let can_redo = doc.can_redo();
+        let clipboard = arboard::Clipboard::new()
+            .and_then(|mut c| c.get_text())
+            .ok()
+            .filter(|t| !t.is_empty());
+
+        if context_menu_item(ui, "Cut", "Ctrl+X", has_sel) {
+            let text = doc.clipboard_text();
+            if !text.is_empty() {
+                ui.ctx().copy_text(text);
+                ops.push(EditorOp::Cut);
+            }
+            ui.close();
+        }
+        if context_menu_item(ui, "Copy", "Ctrl+C", has_sel) {
+            let text = doc.clipboard_text();
+            if !text.is_empty() {
+                ui.ctx().copy_text(text);
+            }
+            ui.close();
+        }
+        if context_menu_item(ui, "Paste", "Ctrl+V", clipboard.is_some()) {
+            ops.push(EditorOp::Paste);
+            ui.close();
+        }
+        if context_menu_item(ui, "Delete", "Del", true) {
+            ops.push(EditorOp::Delete);
+            ui.close();
+        }
+        ui.separator();
+        if context_menu_item(ui, "Undo", "Ctrl+Z", can_undo) {
+            ops.push(EditorOp::Undo);
+            ui.close();
+        }
+        if context_menu_item(ui, "Redo", "Ctrl+Y", can_redo) {
+            ops.push(EditorOp::Redo);
+            ui.close();
+        }
+        ui.separator();
+        if context_menu_item(ui, "Select All", "Ctrl+A", true) {
+            ops.push(EditorOp::SelectAll);
+            ui.close();
+        }
+        ui.separator();
+        ui.menu_button("Change Case", |ui| {
+            ui.set_min_width(190.0);
+            ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+            for (label, mode) in [
+                ("UPPERCASE", CaseMode::Upper),
+                ("lowercase", CaseMode::Lower),
+                ("Title Case", CaseMode::Title),
+                ("iNVERT cASE", CaseMode::Invert),
+            ] {
+                if context_menu_item(ui, label, "", true) {
+                    ops.push(EditorOp::ChangeCase(mode));
+                    ui.close();
+                }
+            }
+        });
+    });
 
     // ---- minimap interaction ----
     let minimap_rect = if minimap_w > 0.0 {
@@ -1878,6 +1972,14 @@ fn handle_keyboard(
         ui.ctx().request_repaint();
     }
     let _ = (doc, rect, line_h, time);
+}
+
+fn context_menu_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
+    let mut button = egui::Button::new(label);
+    if !shortcut.is_empty() {
+        button = button.shortcut_text(shortcut);
+    }
+    ui.add_enabled(enabled, button).clicked()
 }
 
 #[cfg(test)]

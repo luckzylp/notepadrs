@@ -2989,6 +2989,18 @@ impl EditorApp {
                     tab.reveal();
                 }
             }
+            EditorOp::Paste => {
+                let text = arboard::Clipboard::new()
+                    .and_then(|mut c| c.get_text())
+                    .ok();
+                if let Some(text) = text {
+                    let normalized = crate::core::document::normalize_newlines(&text);
+                    tab.doc.insert_text_smart(&normalized, EditKind::Other);
+                    tab.doc.break_coalescing();
+                    tab.refresh_folds(tab_width);
+                    tab.reveal();
+                }
+            }
             EditorOp::InsertNewline => {
                 tab.doc.insert_newline_smart(auto_indent);
                 tab.refresh_folds(tab_width);
@@ -3026,6 +3038,30 @@ impl EditorApp {
                 tab.doc.cut_smart();
                 tab.refresh_folds(tab_width);
                 tab.reveal();
+            }
+            EditorOp::Undo => {
+                if tab.doc.undo() {
+                    tab.doc.break_coalescing();
+                    tab.reveal();
+                }
+            }
+            EditorOp::Redo => {
+                if tab.doc.redo() {
+                    tab.doc.break_coalescing();
+                    tab.reveal();
+                }
+            }
+            EditorOp::SelectAll => {
+                tab.doc.select_all();
+                tab.doc.break_coalescing();
+                tab.reveal();
+            }
+            EditorOp::ChangeCase(mode) => {
+                if tab.doc.change_case(mode) {
+                    tab.doc.break_coalescing();
+                    tab.refresh_folds(tab_width);
+                    tab.reveal();
+                }
             }
             EditorOp::ToggleFold { line } => {
                 tab.folds.refresh(&tab.doc, tab_width);

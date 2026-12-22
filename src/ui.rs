@@ -1869,6 +1869,7 @@ impl UiFrame<'_> {
                             .font(mono.clone())
                             .margin(input_margin),
                     );
+                    text_edit_context_menu(ui, &resp, query);
                     if *focus == Some(FocusTarget::Query) {
                         resp.request_focus();
                         *focus = None;
@@ -1979,6 +1980,7 @@ impl UiFrame<'_> {
                                 .font(mono.clone())
                                 .margin(input_margin),
                         );
+                        text_edit_context_menu(ui, &resp, replacement);
                         if *focus == Some(FocusTarget::Replace) {
                             resp.request_focus();
                             *focus = None;
@@ -2261,13 +2263,14 @@ impl UiFrame<'_> {
                                 .color(palette.text),
                         );
                         ui.add_space(4.0);
-                        ui.add(
+                        let resp = ui.add(
                             egui::TextEdit::singleline(filter)
                                 .id_salt("sidebar_filter")
                                 .hint_text("Filter files…")
                                 .desired_width(f32::INFINITY)
                                 .margin(Margin::symmetric(8, 4)),
                         );
+                        text_edit_context_menu(ui, &resp, filter);
                         ui.add_space(4.0);
                         let tree_h = (ui.available_height() * 0.52).max(140.0);
                         egui::ScrollArea::vertical()
@@ -2950,6 +2953,7 @@ impl UiFrame<'_> {
                                 .desired_width((body_w - 250.0).max(160.0))
                                 .margin(Margin::symmetric(8, 6)),
                         );
+                        text_edit_context_menu(ui, &resp, &mut fif.query);
                         if fif.focus_query {
                             resp.request_focus();
                             fif.focus_query = false;
@@ -2970,7 +2974,7 @@ impl UiFrame<'_> {
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Replace").size(12.0).color(palette.text_dim));
-                        ui.add(
+                        let resp = ui.add(
                             egui::TextEdit::singleline(&mut fif.replacement)
                                 .id_salt("fif_replacement")
                                 .hint_text(
@@ -2979,23 +2983,25 @@ impl UiFrame<'_> {
                                 .desired_width((body_w - 66.0).max(160.0))
                                 .margin(Margin::symmetric(8, 6)),
                         );
+                        text_edit_context_menu(ui, &resp, &mut fif.replacement);
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Folder").size(12.0).color(palette.text_dim));
-                        ui.add(
+                        let resp = ui.add(
                             egui::TextEdit::singleline(&mut fif.folder)
                                 .id_salt("fif_folder")
                                 .hint_text("Folder to search")
                                 .desired_width((body_w - 180.0).max(160.0))
                                 .margin(Margin::symmetric(8, 6)),
                         );
+                        text_edit_context_menu(ui, &resp, &mut fif.folder);
                         if icons::secondary_button(ui, "Browse…", &palette).clicked() {
                             browse = true;
                         }
                     });
                     ui.horizontal(|ui| {
                         ui.label(RichText::new("Files").size(12.0).color(palette.text_dim));
-                        ui.add(
+                        let resp = ui.add(
                             egui::TextEdit::singleline(&mut fif.include)
                                 .id_salt("fif_include")
                                 .hint_text(
@@ -3004,6 +3010,7 @@ impl UiFrame<'_> {
                                 .desired_width((body_w - 50.0).max(160.0))
                                 .margin(Margin::symmetric(8, 6)),
                         );
+                        text_edit_context_menu(ui, &resp, &mut fif.include);
                     });
                     ui.horizontal(|ui| {
                         let label = if store.scanning {
@@ -3245,6 +3252,7 @@ impl UiFrame<'_> {
                             .desired_width(300.0)
                             .margin(Margin::symmetric(8, 6)),
                     );
+                    text_edit_context_menu(ui, &resp, &mut state.input);
                     if state.focus {
                         resp.request_focus();
                         state.focus = false;
@@ -3335,6 +3343,7 @@ impl UiFrame<'_> {
                                     .font(FontId::proportional(15.0))
                                     .frame(egui::Frame::NONE),
                             );
+                            text_edit_context_menu(ui, &resp, &mut state.query);
                             if state.focus {
                                 resp.request_focus();
                                 state.focus = false;
@@ -3746,14 +3755,19 @@ impl UiFrame<'_> {
                                 .changed();
                             ui.horizontal(|ui| {
                                 ui.label("Title bar buttons");
-                                changed |= ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut settings.button_layout)
-                                            .id_salt("settings_button_layout")
-                                            .hint_text("auto")
-                                            .desired_width(230.0)
-                                            .margin(Margin::symmetric(8, 5)),
-                                    )
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut settings.button_layout)
+                                        .id_salt("settings_button_layout")
+                                        .hint_text("auto")
+                                        .desired_width(230.0)
+                                        .margin(Margin::symmetric(8, 5)),
+                                );
+                                text_edit_context_menu(
+                                    ui,
+                                    &resp,
+                                    &mut settings.button_layout,
+                                );
+                                changed |= resp
                                     .on_hover_text(
                                         "auto follows the desktop (GNOME button-layout on Linux); or an explicit layout such as :minimize,maximize,close or close,minimize,maximize:",
                                     )
@@ -4525,6 +4539,301 @@ fn menu_btn(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
         button = button.shortcut_text(shortcut);
     }
     ui.add_enabled(enabled, button).clicked()
+}
+
+/// Selection remembered across frames for a [`egui::TextEdit`].
+///
+/// egui clears the selection of an unfocused text field, so clicking a menu item (which
+/// moves focus to the menu) would otherwise drop the selection before the action runs.
+#[derive(Clone, Default)]
+struct SavedTextSelection {
+    text: String,
+    range: egui::text::CCursorRange,
+}
+
+/// Editor-style context menu for an egui [`egui::TextEdit`] (find fields, dialogs, …).
+///
+/// egui's `TextEdit` has no built-in context menu. Its state is stored in egui memory so
+/// the menu actions can edit the bound string and keep the cursor / undo history coherent.
+fn text_edit_context_menu(ui: &mut Ui, response: &egui::Response, text: &mut String) {
+    let ctx = ui.ctx().clone();
+    let id = response.id;
+    let snapshot_id = id.with("rs_context_selection");
+
+    // egui treats any pointer press over a TextEdit as a text click. Remember the
+    // selection so right-clicking inside it opens the menu for that selection instead
+    // of collapsing it, and keep it alive while the context menu has focus.
+    let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+    let over = response.contains_pointer();
+    let (primary_pressed, secondary_pressed) =
+        ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.secondary_pressed()));
+    let current_range = state.cursor.char_range();
+    let live_selection = current_range.filter(|r| !r.is_empty());
+    let saved = ctx.data(|d| d.get_temp::<SavedTextSelection>(snapshot_id));
+    let menu_open = egui::Popup::is_id_open(&ctx, id.with("popup"));
+    let field_focused = ctx.memory(|m| m.has_focus(id));
+
+    let mut changed_state = false;
+    if primary_pressed && over {
+        // A plain click in the field starts a fresh selection.
+        ctx.data_mut(|d| {
+            d.remove_temp::<SavedTextSelection>(snapshot_id);
+        });
+    } else if secondary_pressed && over {
+        if let Some(saved) = saved.as_ref().filter(|s| s.text == *text) {
+            let sorted = saved.range.as_sorted_char_range();
+            let pos = current_range.map(|r| r.primary.index.0).unwrap_or(0);
+            if pos >= sorted.start.0 && pos <= sorted.end.0 {
+                state.cursor.set_char_range(Some(saved.range));
+                changed_state = true;
+            } else {
+                // Right-click outside the selection moves the caret there.
+                ctx.data_mut(|d| {
+                    d.remove_temp::<SavedTextSelection>(snapshot_id);
+                });
+            }
+        }
+    } else if saved.is_some() && live_selection.is_none() && menu_open && !field_focused {
+        // egui collapses the selection when the field loses focus; restore it while the
+        // text is unchanged so a menu action still sees the selection.
+        match saved.as_ref() {
+            Some(saved) if saved.text == *text => {
+                state.cursor.set_char_range(Some(saved.range));
+                changed_state = true;
+            }
+            _ => {
+                ctx.data_mut(|d| {
+                    d.remove_temp::<SavedTextSelection>(snapshot_id);
+                });
+            }
+        }
+    } else if saved.is_some()
+        && live_selection.is_none()
+        && (field_focused || saved.as_ref().is_some_and(|s| s.text != *text))
+    {
+        // The focused field collapsed its selection (typing, arrows) or the text changed:
+        // the remembered selection is stale.
+        ctx.data_mut(|d| {
+            d.remove_temp::<SavedTextSelection>(snapshot_id);
+        });
+    }
+    if let Some(range) =
+        live_selection.or_else(|| state.cursor.char_range().filter(|r| !r.is_empty()))
+    {
+        ctx.data_mut(|d| {
+            d.insert_temp(
+                snapshot_id,
+                SavedTextSelection {
+                    text: text.clone(),
+                    range,
+                },
+            );
+        });
+    }
+    if changed_state {
+        state.clone().store(&ctx, id);
+    }
+
+    response.context_menu(|ui| {
+        ui.set_min_width(230.0);
+        ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+        let ctx = ui.ctx().clone();
+        let mut state = egui::TextEdit::load_state(&ctx, id).unwrap_or_default();
+        let range = state.cursor.char_range().unwrap_or_default();
+        let has_sel = !range.is_empty();
+        let char_count = text.chars().count();
+        let sorted = range.as_sorted_char_range();
+        let start = sorted.start.0.min(char_count);
+        let end = sorted.end.0.min(char_count);
+        let (start_b, end_b) = (char_to_byte(text, start), char_to_byte(text, end));
+        let current_state = (range, text.clone());
+        let can_undo = state.undoer().has_undo(&current_state);
+        let can_redo = state.undoer().has_redo(&current_state);
+        let clipboard = arboard::Clipboard::new()
+            .and_then(|mut c| c.get_text())
+            .ok()
+            .filter(|s| !s.is_empty());
+
+        if context_menu_item(ui, "Cut", "Ctrl+X", has_sel) {
+            ui.ctx().copy_text(text[start_b..end_b].to_string());
+            let mut new_text = text.clone();
+            new_text.replace_range(start_b..end_b, "");
+            let new_range = egui::text::CCursorRange::one(egui::text::CCursor::new(start));
+            commit_text_edit(&ctx, id, &mut state, text, new_text, new_range);
+            ui.close();
+        }
+        if context_menu_item(ui, "Copy", "Ctrl+C", has_sel) {
+            ui.ctx().copy_text(text[start_b..end_b].to_string());
+            ui.close();
+        }
+        if context_menu_item(ui, "Paste", "Ctrl+V", clipboard.is_some()) {
+            if let Some(raw) = clipboard.as_deref() {
+                let pasted = raw.replace(['\r', '\n'], " ");
+                let mut new_text = text.clone();
+                new_text.replace_range(start_b..end_b, &pasted);
+                let cursor = start + pasted.chars().count();
+                let new_range = egui::text::CCursorRange::one(egui::text::CCursor::new(cursor));
+                commit_text_edit(&ctx, id, &mut state, text, new_text, new_range);
+            }
+            ui.close();
+        }
+        if context_menu_item(ui, "Delete", "Del", has_sel) {
+            let mut new_text = text.clone();
+            new_text.replace_range(start_b..end_b, "");
+            let new_range = egui::text::CCursorRange::one(egui::text::CCursor::new(start));
+            commit_text_edit(&ctx, id, &mut state, text, new_text, new_range);
+            ui.close();
+        }
+        ui.separator();
+        if context_menu_item(ui, "Undo", "Ctrl+Z", can_undo) {
+            let mut undoer = state.undoer();
+            if let Some((new_range, new_text)) = undoer.undo(&(range, text.clone())).cloned() {
+                *text = new_text;
+                state.cursor.set_char_range(Some(new_range));
+                state.set_undoer(undoer);
+                state.clone().store(&ctx, id);
+                ctx.memory_mut(|m| m.request_focus(id));
+                ctx.request_repaint();
+            }
+            ui.close();
+        }
+        if context_menu_item(ui, "Redo", "Ctrl+Y", can_redo) {
+            let mut undoer = state.undoer();
+            if let Some((new_range, new_text)) = undoer.redo(&(range, text.clone())).cloned() {
+                *text = new_text;
+                state.cursor.set_char_range(Some(new_range));
+                state.set_undoer(undoer);
+                state.clone().store(&ctx, id);
+                ctx.memory_mut(|m| m.request_focus(id));
+                ctx.request_repaint();
+            }
+            ui.close();
+        }
+        ui.separator();
+        if context_menu_item(ui, "Select All", "Ctrl+A", true) {
+            let all = egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(char_count),
+            );
+            state.cursor.set_char_range(Some(all));
+            state.clone().store(&ctx, id);
+            ctx.memory_mut(|m| m.request_focus(id));
+            ctx.request_repaint();
+            ui.close();
+        }
+        ui.separator();
+        ui.menu_button("Change Case", |ui| {
+            ui.set_min_width(190.0);
+            ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+            for (label, mode) in [
+                ("UPPERCASE", CaseMode::Upper),
+                ("lowercase", CaseMode::Lower),
+                ("Title Case", CaseMode::Title),
+                ("iNVERT cASE", CaseMode::Invert),
+            ] {
+                if context_menu_item(ui, label, "", !text.is_empty()) {
+                    let (new_text, new_range) = case_edit_text(text, range, mode);
+                    if new_text != *text {
+                        commit_text_edit(&ctx, id, &mut state, text, new_text, new_range);
+                    }
+                    ui.close();
+                }
+            }
+        });
+    });
+}
+
+fn commit_text_edit(
+    ctx: &egui::Context,
+    id: egui::Id,
+    state: &mut egui::widgets::text_edit::TextEditState,
+    text: &mut String,
+    new_text: String,
+    new_range: egui::text::CCursorRange,
+) {
+    let old_range = state.cursor.char_range().unwrap_or_default();
+    let mut undoer = state.undoer();
+    undoer.add_undo(&(old_range, text.clone()));
+    *text = new_text;
+    state.cursor.set_char_range(Some(new_range));
+    state.set_undoer(undoer);
+    state.clone().store(ctx, id);
+    ctx.memory_mut(|m| m.request_focus(id));
+    ctx.request_repaint();
+}
+
+fn context_menu_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) -> bool {
+    let mut button = egui::Button::new(label);
+    if !shortcut.is_empty() {
+        button = button.shortcut_text(shortcut);
+    }
+    ui.add_enabled(enabled, button).clicked()
+}
+
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(byte, _)| byte)
+        .unwrap_or(s.len())
+}
+
+fn word_bounds_chars(chars: &[char], pos: usize) -> (usize, usize) {
+    let len = chars.len();
+    if len == 0 {
+        return (0, 0);
+    }
+    let is_word = crate::core::document::is_word_char;
+    let mut p = pos.min(len);
+    if p == len || !is_word(chars[p]) {
+        if p == 0 || !is_word(chars[p - 1]) {
+            return (0, 0);
+        }
+        p -= 1;
+    }
+    let mut start = p;
+    while start > 0 && is_word(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = p + 1;
+    while end < len && is_word(chars[end]) {
+        end += 1;
+    }
+    (start, end)
+}
+
+/// Case-convert the selected text, or the word at the cursor when nothing is selected.
+/// Returns the new text and the range to select afterwards.
+fn case_edit_text(
+    text: &str,
+    range: egui::text::CCursorRange,
+    mode: CaseMode,
+) -> (String, egui::text::CCursorRange) {
+    let chars: Vec<char> = text.chars().collect();
+    let len = chars.len();
+    let sorted = range.as_sorted_char_range();
+    let mut start = sorted.start.0.min(len);
+    let mut end = sorted.end.0.min(len);
+    if start == end {
+        let pos = range.primary.index.0.min(len);
+        let (s, e) = word_bounds_chars(&chars, pos);
+        if s == e {
+            return (text.to_string(), range);
+        }
+        start = s;
+        end = e;
+    }
+    let src: String = chars[start..end].iter().collect();
+    let converted = crate::core::document::apply_case_mode(&src, mode);
+    let new_len = converted.chars().count();
+    let mut out = String::with_capacity(text.len() + converted.len());
+    out.extend(&chars[..start]);
+    out.push_str(&converted);
+    out.extend(&chars[end..]);
+    let new_range = egui::text::CCursorRange::two(
+        egui::text::CCursor::new(start),
+        egui::text::CCursor::new(start + new_len),
+    );
+    (out, new_range)
 }
 
 fn toolbar_sep(ui: &mut Ui, palette: &Palette) {

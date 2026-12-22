@@ -1,5 +1,7 @@
 //! Operations produced by the UI layer and executed by the engine thread.
 
+use crate::core::document::CaseMode;
+
 /// An editing / caret operation emitted by the UI editor canvas. The UI never mutates
 /// the document itself: it translates input into `EditorOp`s which the engine applies
 /// on its own thread, then publishes the new state back for painting.
@@ -58,6 +60,8 @@ pub enum EditorOp {
     }, // placeholder (kept for future touch scrolling)
     // ---- editing ----
     InsertText(String),
+    /// Paste the system clipboard at the current selection / caret.
+    Paste,
     InsertNewline,
     Backspace,
     Delete,
@@ -65,6 +69,11 @@ pub enum EditorOp {
         outdent: bool,
     },
     Cut,
+    /// Context-menu commands that operate on the whole document / undo stack.
+    Undo,
+    Redo,
+    SelectAll,
+    ChangeCase(CaseMode),
     /// Clear block selection / extra carets / selection.
     Escape,
     // ---- folding ----

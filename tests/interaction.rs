@@ -80,6 +80,19 @@ fn editor_metrics(h: &Headless) -> (Rect, f32, f32, f32) {
     )
 }
 
+/// Click a row of the open context menu (Cut=0, Copy=1, Paste=2, Delete=3, …).
+fn click_context_item(h: &mut Headless, popup_id: egui::Id, row: usize) {
+    let rect = h
+        .ctx
+        .read_response(popup_id)
+        .map(|r| r.rect)
+        .expect("open popup has a response rect");
+    // 6px popup frame margin, 28px buttons, 4px item spacing.
+    let y = rect.top() + 6.0 + row as f32 * (28.0 + 4.0) + 14.0;
+    h.click(rect.center().x, y);
+    h.frames(1);
+}
+
 #[test]
 fn typing_autoindent_undo_redo() {
     init_env();
@@ -233,6 +246,90 @@ fn replace_one_steps_through_matches() {
     h.frames(1);
     assert_eq!(active_text(&h), "aYYbYYcX");
     assert_eq!(selection(&h), Some((7, 8)));
+}
+
+#[test]
+fn text_field_context_menu_edits_and_preserves_selection() {
+    let mut h = boot_with_text("field.txt", "alpha beta\n");
+    cmd(&h, Cmd::Find);
+    h.frames(3);
+    h.type_text("beta");
+    h.frames(2);
+    assert_eq!(h.state().find.query, "beta");
+
+    let field_id = h
+        .ctx
+        .memory(|m| m.focused())
+        .expect("find query field is focused");
+    let popup_id = field_id.with("popup");
+    h.press_key(Key::A, Modifiers::COMMAND, None);
+    h.frames(2);
+    let sel = egui::TextEdit::load_state(&h.ctx, field_id)
+        .and_then(|s| s.cursor.char_range())
+        .expect("text field state");
+    let range = sel.as_sorted_char_range();
+    assert_eq!((range.start.0, range.end.0), (0, 4));
+
+    let rect = h
+        .ctx
+        .read_response(field_id)
+        .expect("text field response")
+        .rect;
+    right_click(&mut h, rect.center());
+    h.frames(1);
+    let restored = egui::TextEdit::load_state(&h.ctx, field_id)
+        .and_then(|s| s.cursor.char_range())
+        .expect("text field state");
+    assert_eq!(
+        restored.as_sorted_char_range(),
+        sel.as_sorted_char_range(),
+        "right-clicking inside the field selection must keep it"
+    );
+    assert!(
+        egui::Popup::is_id_open(&h.ctx, popup_id),
+        "text field context menu opens"
+    );
+    click_context_item(&mut h, popup_id, 1); // Copy
+    assert!(
+        h.copied_texts.iter().any(|t| t == "beta"),
+        "Copy in a text field copies the selected text"
+    );
+
+    // Reopen the menu and delete the selection.
+    right_click(&mut h, rect.center());
+    h.frames(1);
+    assert!(
+        egui::Popup::is_id_open(&h.ctx, popup_id),
+        "context menu reopens"
+    );
+    let restored2 = egui::TextEdit::load_state(&h.ctx, field_id)
+        .and_then(|s| s.cursor.char_range())
+        .expect("text field state");
+    assert_eq!(
+        restored2.as_sorted_char_range(),
+        sel.as_sorted_char_range(),
+        "selection is still intact before Delete"
+    );
+    click_context_item(&mut h, popup_id, 3); // Delete
+    h.frames(1);
+    assert_eq!(h.local.find_query, "");
+
+    // The direct text edit is still undoable through the field's own undo history.
+    h.press_key(Key::Z, Modifiers::COMMAND, None);
+    h.frames(2);
+    assert_eq!(h.local.find_query, "beta");
+
+    // Collapsing the selection with a key must stay collapsed (the remembered menu
+    // selection is dropped once the menu is closed).
+    h.press_key(Key::ArrowLeft, Modifiers::NONE, None);
+    h.frames(2);
+    let collapsed = egui::TextEdit::load_state(&h.ctx, field_id)
+        .and_then(|s| s.cursor.char_range())
+        .expect("text field state");
+    assert!(
+        collapsed.is_empty(),
+        "arrow key collapses the selection without it being restored"
+    );
 }
 
 #[test]
@@ -831,6 +928,49 @@ fn mouse_drag_extends_selection() {
         .slice(sel.0..sel.1)
         .to_string();
     assert_eq!(selected, "hello world\nsecond");
+}
+
+#[test]
+fn editor_right_click_context_menu_keeps_selection_and_copies() {
+    let mut h = boot_with_text("ctx.txt", "hello world\nsecond line\nthird");
+    let text = "hello world\nsecond line\nthird";
+    let (rect, text_x0, line_h, char_w) = editor_metrics(&h);
+    let x = text_x0 + 3.2 * char_w;
+    let y = rect.top() + 1.5 * line_h;
+
+    // Double-click selects the word "second".
+    h.click(x, y);
+    h.frames(1);
+    h.click(x, y);
+    h.frames(1);
+    let sel = selection(&h).expect("double click selects a word");
+    assert_eq!(&text[sel.0..sel.1], "second");
+
+    let popup_id = notepadrs::editor::editor_canvas_id().with("popup");
+    assert!(!egui::Popup::is_id_open(&h.ctx, popup_id));
+    right_click(&mut h, pos2(x, y));
+    h.frames(1);
+    assert_eq!(
+        selection(&h),
+        Some(sel),
+        "right-clicking inside the selection must keep it"
+    );
+    assert!(
+        egui::Popup::is_id_open(&h.ctx, popup_id),
+        "right click opens the editor context menu"
+    );
+    click_context_item(&mut h, popup_id, 1);
+    assert!(
+        h.copied_texts.iter().any(|t| t == "second"),
+        "Copy must place the selected text on the clipboard"
+    );
+
+    // Reopen on the same selection and delete it.
+    right_click(&mut h, pos2(x, y));
+    h.frames(1);
+    click_context_item(&mut h, popup_id, 3); // Delete
+    h.frames(1);
+    assert_eq!(active_text(&h), "hello world\n line\nthird");
 }
 
 #[test]
