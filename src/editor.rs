@@ -197,6 +197,8 @@ pub struct EditorView {
     layout: LayoutCache,
     pub highlights: HighlightCache,
     scrollbar_drag: bool,
+    /// Vertical offset of the pointer inside the scrollbar thumb while dragging it.
+    scrollbar_grab: Option<f32>,
     hscrollbar_drag: bool,
     minimap_drag: bool,
     drag_block: bool,
@@ -230,6 +232,7 @@ impl EditorView {
             layout: LayoutCache::default(),
             highlights: HighlightCache::new(),
             scrollbar_drag: false,
+            scrollbar_grab: None,
             hscrollbar_drag: false,
             minimap_drag: false,
             drag_block: false,
@@ -946,9 +949,13 @@ pub fn show(
     if hovered || response.is_pointer_button_down_on() {
         if let Some(pos) = response.interact_pointer_pos() {
             let hit = |pos: Pos2| -> usize { hit_test(&visible, text_x0, pos, row_h, doc) };
+            // The scrollbar / minimap columns and the horizontal scrollbar strip are
+            // reserved for scrolling: presses there must never place the caret or
+            // start a text selection.
+            let in_text_surface = pos.x < text_area_right && pos.y < view_bottom;
             let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
             let secondary_pressed = ui.input(|i| i.pointer.secondary_pressed());
-            if secondary_pressed && rect.contains(pos) && pos.y < view_bottom {
+            if secondary_pressed && rect.contains(pos) && in_text_surface {
                 // Right-clicking inside a selection keeps it (so Cut/Copy/Delete apply
                 // to the selection); right-clicking elsewhere moves the caret there.
                 ui.memory_mut(|m| m.request_focus(canvas_id));
@@ -974,7 +981,7 @@ pub fn show(
                 view.scroll_to_cursor = false;
                 ui.ctx().request_repaint();
             }
-            if primary_pressed && rect.contains(pos) && pos.y < view_bottom {
+            if primary_pressed && rect.contains(pos) && in_text_surface {
                 ui.memory_mut(|m| m.request_focus(canvas_id));
                 let mut handled_fold = false;
                 if let Some(line) = fold_header_at(
@@ -1126,71 +1133,84 @@ pub fn show(
     }
 
     // ---- context menu (secondary click) ----
-    response.context_menu(|ui| {
-        ui.set_min_width(230.0);
-        ui.spacing_mut().button_padding = vec2(10.0, 5.0);
-        let has_sel = doc.has_any_selection() || doc.active_block().is_some();
-        let can_undo = doc.can_undo();
-        let can_redo = doc.can_redo();
-        let clipboard = arboard::Clipboard::new()
-            .and_then(|mut c| c.get_text())
-            .ok()
-            .filter(|t| !t.is_empty());
-
-        if context_menu_item(ui, "Cut", "Ctrl+X", has_sel) {
-            let text = doc.clipboard_text();
-            if !text.is_empty() {
-                ui.ctx().copy_text(text);
-                ops.push(EditorOp::Cut);
-            }
-            ui.close();
-        }
-        if context_menu_item(ui, "Copy", "Ctrl+C", has_sel) {
-            let text = doc.clipboard_text();
-            if !text.is_empty() {
-                ui.ctx().copy_text(text);
-            }
-            ui.close();
-        }
-        if context_menu_item(ui, "Paste", "Ctrl+V", clipboard.is_some()) {
-            ops.push(EditorOp::Paste);
-            ui.close();
-        }
-        if context_menu_item(ui, "Delete", "Del", true) {
-            ops.push(EditorOp::Delete);
-            ui.close();
-        }
-        ui.separator();
-        if context_menu_item(ui, "Undo", "Ctrl+Z", can_undo) {
-            ops.push(EditorOp::Undo);
-            ui.close();
-        }
-        if context_menu_item(ui, "Redo", "Ctrl+Y", can_redo) {
-            ops.push(EditorOp::Redo);
-            ui.close();
-        }
-        ui.separator();
-        if context_menu_item(ui, "Select All", "Ctrl+A", true) {
-            ops.push(EditorOp::SelectAll);
-            ui.close();
-        }
-        ui.separator();
-        ui.menu_button("Change Case", |ui| {
-            ui.set_min_width(190.0);
+    // Right-clicks on the scrollbars or minimap do not open the text menu.
+    let menu_pos_in_text = ui
+        .input(|i| i.pointer.interact_pos())
+        .is_none_or(|pos| pos.x < text_area_right && pos.y < view_bottom);
+    let menu_open = if response.secondary_clicked() {
+        Some(egui::SetOpenCommand::Bool(menu_pos_in_text))
+    } else if response.clicked() {
+        Some(egui::SetOpenCommand::Bool(false))
+    } else {
+        None
+    };
+    egui::Popup::context_menu(&response)
+        .open_memory(menu_open)
+        .show(|ui| {
+            ui.set_min_width(230.0);
             ui.spacing_mut().button_padding = vec2(10.0, 5.0);
-            for (label, mode) in [
-                ("UPPERCASE", CaseMode::Upper),
-                ("lowercase", CaseMode::Lower),
-                ("Title Case", CaseMode::Title),
-                ("iNVERT cASE", CaseMode::Invert),
-            ] {
-                if context_menu_item(ui, label, "", true) {
-                    ops.push(EditorOp::ChangeCase(mode));
-                    ui.close();
+            let has_sel = doc.has_any_selection() || doc.active_block().is_some();
+            let can_undo = doc.can_undo();
+            let can_redo = doc.can_redo();
+            let clipboard = arboard::Clipboard::new()
+                .and_then(|mut c| c.get_text())
+                .ok()
+                .filter(|t| !t.is_empty());
+
+            if context_menu_item(ui, "Cut", "Ctrl+X", has_sel) {
+                let text = doc.clipboard_text();
+                if !text.is_empty() {
+                    ui.ctx().copy_text(text);
+                    ops.push(EditorOp::Cut);
                 }
+                ui.close();
             }
+            if context_menu_item(ui, "Copy", "Ctrl+C", has_sel) {
+                let text = doc.clipboard_text();
+                if !text.is_empty() {
+                    ui.ctx().copy_text(text);
+                }
+                ui.close();
+            }
+            if context_menu_item(ui, "Paste", "Ctrl+V", clipboard.is_some()) {
+                ops.push(EditorOp::Paste);
+                ui.close();
+            }
+            if context_menu_item(ui, "Delete", "Del", true) {
+                ops.push(EditorOp::Delete);
+                ui.close();
+            }
+            ui.separator();
+            if context_menu_item(ui, "Undo", "Ctrl+Z", can_undo) {
+                ops.push(EditorOp::Undo);
+                ui.close();
+            }
+            if context_menu_item(ui, "Redo", "Ctrl+Y", can_redo) {
+                ops.push(EditorOp::Redo);
+                ui.close();
+            }
+            ui.separator();
+            if context_menu_item(ui, "Select All", "Ctrl+A", true) {
+                ops.push(EditorOp::SelectAll);
+                ui.close();
+            }
+            ui.separator();
+            ui.menu_button("Change Case", |ui| {
+                ui.set_min_width(190.0);
+                ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                for (label, mode) in [
+                    ("UPPERCASE", CaseMode::Upper),
+                    ("lowercase", CaseMode::Lower),
+                    ("Title Case", CaseMode::Title),
+                    ("iNVERT cASE", CaseMode::Invert),
+                ] {
+                    if context_menu_item(ui, label, "", true) {
+                        ops.push(EditorOp::ChangeCase(mode));
+                        ui.close();
+                    }
+                }
+            });
         });
-    });
 
     // ---- minimap interaction ----
     let minimap_rect = if minimap_w > 0.0 {
@@ -1251,21 +1271,48 @@ pub fn show(
         let down = ui.input(|i| i.pointer.primary_down());
         if pressed {
             if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                if scrollbar_rect.contains(pos) {
+                if scrollbar_visible && scrollbar_rect.contains(pos) {
+                    let (track, thumb) =
+                        scrollbar_geometry(scrollbar_rect, total_h, view_h, view.scroll_y);
                     view.scrollbar_drag = true;
+                    // Grabbing the thumb keeps the pointer's offset inside it; clicking
+                    // the empty track centres the viewport on the pointer.
+                    view.scrollbar_grab = thumb.contains(pos).then_some(pos.y - thumb.top());
+                    if view.scrollbar_grab.is_none() {
+                        let max_scroll = (total_h - view_h).max(0.0);
+                        let frac =
+                            ((pos.y - track.top()) / track.height().max(1.0)).clamp(0.0, 1.0);
+                        view.scroll_y = (frac * total_h - view_h * 0.5).clamp(0.0, max_scroll);
+                    }
+                    // Dragging the scrollbar must not extend a text selection drag.
+                    view.drag_anchor = None;
+                    view.drag_block = false;
+                    view.last_drag = None;
+                    view.drag_seed = None;
+                    ui.ctx().request_repaint();
                 }
             }
         }
         if view.scrollbar_drag {
             if down {
                 if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
-                    let frac = ((pos.y - rect.top()) / view_h.max(1.0)).clamp(0.0, 1.0);
-                    view.scroll_y =
-                        (frac * total_h - view_h * 0.5).clamp(0.0, (total_h - view_h).max(0.0));
+                    let max_scroll = (total_h - view_h).max(0.0);
+                    let (track, thumb) =
+                        scrollbar_geometry(scrollbar_rect, total_h, view_h, view.scroll_y);
+                    if let Some(grab) = view.scrollbar_grab {
+                        let travel = (track.height() - thumb.height()).max(1.0);
+                        let t = ((pos.y - grab - track.top()) / travel).clamp(0.0, 1.0);
+                        view.scroll_y = t * max_scroll;
+                    } else {
+                        let frac =
+                            ((pos.y - track.top()) / track.height().max(1.0)).clamp(0.0, 1.0);
+                        view.scroll_y = (frac * total_h - view_h * 0.5).clamp(0.0, max_scroll);
+                    }
                     ui.ctx().request_repaint();
                 }
             } else {
                 view.scrollbar_drag = false;
+                view.scrollbar_grab = None;
             }
         }
     }
@@ -1720,23 +1767,29 @@ fn paint_scrollbar(
         return;
     }
     let painter = ui.painter_at(rect);
-    let track = rect.shrink2(vec2(1.5, 2.0));
-    let frac = (view_h / total_h).clamp(0.03, 1.0);
-    let thumb_h = (track.height() * frac).max(24.0);
-    let max_scroll = (total_h - view_h).max(1.0);
-    let t = (view.scroll_y / max_scroll).clamp(0.0, 1.0);
-    let y = track.top() + t * (track.height() - thumb_h);
+    let (track, thumb) = scrollbar_geometry(rect, total_h, view_h, view.scroll_y);
     let hovered = ui.rect_contains_pointer(rect);
     let color = if hovered || view.scrollbar_drag {
         palette.scrollbar_hover
     } else {
         palette.scrollbar
     };
-    painter.rect_filled(
+    painter.rect_filled(thumb, track.width() * 0.5, color);
+}
+
+/// Track and thumb rectangles of the vertical scrollbar for the current scroll position.
+/// Shared by painting and hit testing so grabbing the thumb matches its drawn geometry.
+fn scrollbar_geometry(rect: Rect, total_h: f32, view_h: f32, scroll_y: f32) -> (Rect, Rect) {
+    let track = rect.shrink2(vec2(1.5, 2.0));
+    let frac = (view_h / total_h.max(1.0)).clamp(0.03, 1.0);
+    let thumb_h = (track.height() * frac).max(24.0).min(track.height());
+    let max_scroll = (total_h - view_h).max(1.0);
+    let t = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let y = track.top() + t * (track.height() - thumb_h).max(0.0);
+    (
+        track,
         Rect::from_min_size(pos2(track.left(), y), vec2(track.width(), thumb_h)),
-        track.width() * 0.5,
-        color,
-    );
+    )
 }
 
 #[allow(clippy::too_many_arguments)]

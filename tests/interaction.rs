@@ -665,6 +665,11 @@ fn scrollbar_hover_and_drag_show_default_pointer() {
     }]);
     h.frame(vec![Event::PointerMoved(pos2(rect.left() + 120.0, mid_y))]);
     assert_eq!(h.last_cursor_icon, egui::CursorIcon::Default);
+    assert_eq!(
+        selection(&h),
+        None,
+        "dragging the vertical scrollbar must not select text"
+    );
     h.frame(vec![Event::PointerButton {
         pos: pos2(rect.left() + 120.0, mid_y),
         button: PointerButton::Primary,
@@ -673,6 +678,61 @@ fn scrollbar_hover_and_drag_show_default_pointer() {
     }]);
     h.frames(1);
     assert_eq!(h.last_cursor_icon, egui::CursorIcon::Text);
+    assert_eq!(selection(&h), None);
+    // Right-clicking the scrollbar strip does not open the editor context menu.
+    let popup_id = notepadrs::editor::editor_canvas_id().with("popup");
+    right_click(&mut h, pos2(scrollbar_x, mid_y));
+    assert!(!egui::Popup::is_id_open(&h.ctx, popup_id));
+}
+
+#[test]
+fn dragging_scrollbar_thumb_does_not_jump_or_select() {
+    init_env();
+    let mut h = Headless::new(Palette::midnight(), 1280, 800);
+    h.frames(2);
+    let text = (0..200)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    h.add_text_document("long.txt", &text, None);
+    h.frames(4);
+    let (rect, _, _, _) = editor_metrics(&h);
+    let scrollbar_x = rect.right() - 84.0 - 4.5;
+    let grab_y = rect.top() + 40.0;
+
+    // Pressing the thumb must not jump the viewport to centre on the pointer.
+    h.frame(vec![Event::PointerMoved(pos2(scrollbar_x, grab_y))]);
+    h.frame(vec![Event::PointerButton {
+        pos: pos2(scrollbar_x, grab_y),
+        button: PointerButton::Primary,
+        pressed: true,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frames(1);
+    let scroll_after_press = {
+        let st = h.state();
+        let tab = st.active_tab().expect("active tab");
+        h.local.views.get(&tab.id).expect("view slot").view.scroll_y
+    };
+    assert_eq!(scroll_after_press, 0.0, "grabbing the thumb must not jump");
+
+    // Dragging down scrolls without placing the caret or selecting text.
+    h.frame(vec![Event::PointerMoved(pos2(scrollbar_x, grab_y + 80.0))]);
+    h.frame(vec![Event::PointerButton {
+        pos: pos2(scrollbar_x, grab_y + 80.0),
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    }]);
+    h.frames(2);
+    {
+        let st = h.state();
+        let tab = st.active_tab().expect("active tab");
+        let scroll_y = h.local.views.get(&tab.id).expect("view slot").view.scroll_y;
+        assert!(scroll_y > 0.0, "dragging the thumb scrolls the view");
+        assert_eq!(tab.doc.cursor, 0, "caret stays put");
+        assert_eq!(tab.doc.selection(), None, "no text selection");
+    }
 }
 
 #[test]
