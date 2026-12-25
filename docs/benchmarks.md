@@ -176,7 +176,7 @@ benchmark phase lines supply the per-area breakdown.
 
 ### Follow-up fixes (edition 2024 / Linux Wayland)
 
-- **Crate settings:** `edition = "2024"`, `rust-version = "1.100.1"`; explicit
+- **Crate settings:** `edition = "2024"`, `rust-version = "1.101.0"`; explicit
   `unsafe` blocks for the benchmark allocator and test environment setup, and an
   explicit `collapsible_if = "allow"` lint policy to keep the existing nested-if style.
 - **Review corrections:** full `ScopeStack` equality for syntect suffix reuse, a

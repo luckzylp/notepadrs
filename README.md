@@ -170,7 +170,7 @@ Engine worker thread — src/engine.rs + src/app.rs
 
 ## Build & run
 
-Requirements: Rust 1.100.1+ (see `rust-version` in `Cargo.toml`), a C linker, and on Linux
+Requirements: Rust 1.101.0+ (see `rust-version` in `Cargo.toml`), a C linker, and on Linux
 the windowing development packages:
 
 ```bash
