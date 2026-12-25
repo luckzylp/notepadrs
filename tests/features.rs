@@ -1322,28 +1322,28 @@ fn style_token_commands_wrap_and_clear_the_selection() {
     run(
         &h,
         Cmd::StyleSelection {
-            open: "**".into(),
-            close: "**".into(),
+            open: "<red>".into(),
+            close: "</red>".into(),
         },
     );
     h.frames(1);
-    assert_eq!(text_of(&h), "**hello** world\nsecond line\n");
+    assert_eq!(text_of(&h), "<red>hello</red> world\nsecond line\n");
     // Styling again does not double the markers.
     run(
         &h,
         Cmd::StyleSelection {
-            open: "**".into(),
-            close: "**".into(),
+            open: "<red>".into(),
+            close: "</red>".into(),
         },
     );
     h.frames(1);
-    assert_eq!(text_of(&h), "**hello** world\nsecond line\n");
+    assert_eq!(text_of(&h), "<red>hello</red> world\nsecond line\n");
     // The marker-wrapped text is still selected, so Clear removes the pair.
     run(
         &h,
         Cmd::ClearSelectionStyle {
-            open: "**".into(),
-            close: "**".into(),
+            open: "<red>".into(),
+            close: "</red>".into(),
         },
     );
     h.frames(1);
@@ -1351,17 +1351,20 @@ fn style_token_commands_wrap_and_clear_the_selection() {
     // Undo restores the marked text in one step.
     run(&h, Cmd::Undo);
     h.frames(1);
-    assert_eq!(text_of(&h), "**hello** world\nsecond line\n");
+    assert_eq!(text_of(&h), "<red>hello</red> world\nsecond line\n");
     // A different marker pair wraps the same selection without disturbing the rest.
     run(
         &h,
         Cmd::StyleSelection {
-            open: "<u>".into(),
-            close: "</u>".into(),
+            open: "<blue>".into(),
+            close: "</blue>".into(),
         },
     );
     h.frames(1);
-    assert_eq!(text_of(&h), "<u>**hello**</u> world\nsecond line\n");
+    assert_eq!(
+        text_of(&h),
+        "<blue><red>hello</red></blue> world\nsecond line\n"
+    );
 }
 
 #[test]
@@ -1397,19 +1400,64 @@ fn style_token_commands_work_on_column_block_selection() {
     run(
         &h,
         Cmd::StyleSelection {
-            open: "`".into(),
-            close: "`".into(),
+            open: "<green>".into(),
+            close: "</green>".into(),
         },
     );
     h.frames(1);
-    assert_eq!(text_of(&h), "a`bc`def\n1`23`456\n");
+    assert_eq!(
+        text_of(&h),
+        "a<green>bc</green>def\n1<green>23</green>456\n"
+    );
     run(
         &h,
         Cmd::ClearSelectionStyle {
-            open: "`".into(),
-            close: "`".into(),
+            open: "<green>".into(),
+            close: "</green>".into(),
         },
     );
     h.frames(1);
     assert_eq!(text_of(&h), "abcdef\n123456\n");
+}
+
+#[test]
+fn style_token_markers_produce_colored_spans() {
+    let mut h = app_with("stylecolor.txt", "hello world\n");
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
+        tab.doc.anchor = Some(0);
+        tab.doc.cursor = 5;
+    });
+    h.frames(1);
+    run(
+        &h,
+        Cmd::StyleSelection {
+            open: "<red>".into(),
+            close: "</red>".into(),
+        },
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "<red>hello</red> world\n");
+    let spans = h.with_state(|s| {
+        let doc = &s.active_tab().unwrap().doc;
+        notepadrs::core::fmt::colored_spans(doc)
+    });
+    assert_eq!(spans.len(), 1);
+    assert_eq!((spans[0].start, spans[0].end), (5, 10));
+    let red = notepadrs::core::fmt::marker_color(&notepadrs::core::fmt::BUILTIN_MARKERS[0]);
+    assert_eq!(spans[0].color, red);
+    // After clearing, no colored spans remain.
+    run(
+        &h,
+        Cmd::ClearSelectionStyle {
+            open: "<red>".into(),
+            close: "</red>".into(),
+        },
+    );
+    h.frames(1);
+    let spans = h.with_state(|s| {
+        let doc = &s.active_tab().unwrap().doc;
+        notepadrs::core::fmt::colored_spans(doc)
+    });
+    assert!(spans.is_empty());
 }

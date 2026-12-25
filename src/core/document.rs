@@ -3563,13 +3563,13 @@ mod tests {
         let mut doc = Document::from_text("t", "hello world");
         doc.anchor = Some(0);
         doc.cursor = 5;
-        assert_eq!(doc.style_selection("**", "**"), 1);
-        assert_eq!(doc.text(), "**hello** world");
+        assert_eq!(doc.style_selection("<red>", "</red>"), 1);
+        assert_eq!(doc.text(), "<red>hello</red> world");
         // Styling again is idempotent.
-        assert_eq!(doc.style_selection("**", "**"), 0);
-        assert_eq!(doc.text(), "**hello** world");
+        assert_eq!(doc.style_selection("<red>", "</red>"), 0);
+        assert_eq!(doc.text(), "<red>hello</red> world");
         // Clearing strips the pair and leaves the selection on the text.
-        let removed = doc.clear_selection_style("**", "**");
+        let removed = doc.clear_selection_style("<red>", "</red>");
         assert_eq!(removed, 1);
         assert_eq!(doc.text(), "hello world");
         assert_eq!(doc.selection(), Some((0, 5)));
@@ -3577,11 +3577,11 @@ mod tests {
 
     #[test]
     fn clear_style_expands_over_caret_only() {
-        let mut doc = Document::from_text("t", "say **hi** now");
-        let s = 6; // 'h', the first char inside the markers
+        let mut doc = Document::from_text("t", "say <red>hi</red> now");
+        let s = 9; // 'h', the first char inside the markers
         doc.anchor = Some(s);
         doc.cursor = s + 2;
-        assert_eq!(doc.clear_selection_style("**", "**"), 1);
+        assert_eq!(doc.clear_selection_style("<red>", "</red>"), 1);
         assert_eq!(doc.text(), "say hi now");
     }
 
@@ -3590,16 +3590,16 @@ mod tests {
         let mut doc = Document::from_text("t", "a b");
         doc.anchor = Some(0);
         doc.cursor = 1;
-        assert_eq!(doc.style_selection("<u>", "</u>"), 1);
-        assert_eq!(doc.text(), "<u>a</u> b");
+        assert_eq!(doc.style_selection("<red>", "</red>"), 1);
+        assert_eq!(doc.text(), "<red>a</red> b");
         // Selecting two words (one existing caret per word) wraps both.
         let doc2 = &mut Document::from_text("t", "ab\ncd");
         doc2.anchor = Some(0);
         doc2.cursor = 2;
         doc2.extra_carets = vec![5];
         doc2.extra_anchors = vec![Some(3)];
-        assert_eq!(doc2.style_selection("**", "**"), 2);
-        assert_eq!(doc2.text(), "**ab**\n**cd**");
+        assert_eq!(doc2.style_selection("<red>", "</red>"), 2);
+        assert_eq!(doc2.text(), "<red>ab</red>\n<red>cd</red>");
     }
 
     #[test]

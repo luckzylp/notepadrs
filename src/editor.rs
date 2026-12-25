@@ -55,6 +55,8 @@ pub struct EditorEnv<'a> {
     pub bookmarks: &'a [usize],
     /// Code-fold ranges / collapsed headers (indentation based).
     pub folds: &'a FoldInfo,
+    /// Coloured text ranges produced by the Style Token format markers.
+    pub markers: &'a [crate::core::fmt::ColoredSpan],
 }
 
 pub struct FindPaint<'a> {
@@ -445,6 +447,15 @@ fn paint_selection_band(
     }
 }
 
+/// How a selection row's fill extends vertically so consecutive selected lines
+/// join into one continuous region (Zed / VS Code style) instead of separate
+/// strips with dark gaps between them.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RowExtend {
+    top: bool,
+    bottom: bool,
+}
+
 /// Paint a selection portion inside one line's galley.
 #[allow(clippy::too_many_arguments)]
 fn paint_selection_range(
@@ -458,6 +469,7 @@ fn paint_selection_range(
     right_edge_x: f32,
     color: Color32,
     fallback_h: f32,
+    extend: RowExtend,
 ) {
     if local_start > line_chars && !extends_newline {
         return;
@@ -471,8 +483,11 @@ fn paint_selection_range(
             } else {
                 origin.x + (end_clamped.saturating_sub(local_start)) as f32 * 7.0
             };
+            let y0 = origin.y;
+            let top = if extend.top { y0 - LINE_GAP * 0.5 } else { y0 };
+            let bottom = y0 + fallback_h + if extend.bottom { LINE_GAP * 0.5 } else { 0.0 };
             painter.rect_filled(
-                Rect::from_min_max(pos2(x0, origin.y), pos2(x1, origin.y + fallback_h)),
+                Rect::from_min_max(pos2(x0, top), pos2(x1, bottom)),
                 0.0,
                 color,
             );
@@ -507,8 +522,18 @@ fn paint_selection_range(
                 x1 = right_edge_x;
             }
             if x1 > x0 {
+                let top = if ri == 0 && extend.top {
+                    y0 - LINE_GAP * 0.5
+                } else {
+                    y0
+                };
+                let bottom = if is_last && extend.bottom {
+                    y0 + h + LINE_GAP * 0.5
+                } else {
+                    y0 + h
+                };
                 painter.rect_filled(
-                    Rect::from_min_max(pos2(x0, y0), pos2(x1, y0 + h)),
+                    Rect::from_min_max(pos2(x0, top), pos2(x1, bottom)),
                     0.0,
                     color,
                 );
@@ -524,8 +549,14 @@ fn paint_selection_range(
             let last_start = line_chars.saturating_sub(placed.row.glyphs.len());
             let x0 = origin.x + x_in_row(placed, last_start, line_chars);
             if right_edge_x > x0 {
+                let top = if extend.top { y0 - LINE_GAP * 0.5 } else { y0 };
+                let bottom = if extend.bottom {
+                    y0 + h + LINE_GAP * 0.5
+                } else {
+                    y0 + h
+                };
                 painter.rect_filled(
-                    Rect::from_min_max(pos2(x0, y0), pos2(right_edge_x, y0 + h)),
+                    Rect::from_min_max(pos2(x0, top), pos2(right_edge_x, bottom)),
                     0.0,
                     color,
                 );
@@ -619,56 +650,146 @@ fn build_galley(
     } else {
         &[]
     };
-    if spans.is_empty() {
-        push_section(
-            &mut sections,
-            &mut out,
-            &text,
-            default_color,
-            &mono,
-            env.show_whitespace,
-        );
-    } else {
-        let mut covered = 0usize;
-        for sp in spans {
-            let s = sp.start.min(text.len());
-            let e = sp.end.min(text.len());
-            if s > covered {
+    // The fast path (no Style Token markers on this line) reuses the syntax spans
+    // directly; only lines that carry a colour marker build a per-char table.
+    let line_start = doc.line_start(line);
+    let char_count = text.chars().count();
+    let marker_spans = marker_spans_for_line(env.markers, line_start, char_count);
+    if marker_spans.is_empty() {
+        if spans.is_empty() {
+            push_section(
+                &mut sections,
+                &mut out,
+                &text,
+                default_color,
+                &mono,
+                env.show_whitespace,
+            );
+        } else {
+            let mut covered = 0usize;
+            for sp in spans {
+                let s = sp.start.min(text.len());
+                let e = sp.end.min(text.len());
+                if s > covered {
+                    push_section(
+                        &mut sections,
+                        &mut out,
+                        &text[covered..s],
+                        default_color,
+                        &mono,
+                        env.show_whitespace,
+                    );
+                }
+                if e > s {
+                    push_section(
+                        &mut sections,
+                        &mut out,
+                        &text[s..e],
+                        sp.color,
+                        &mono,
+                        env.show_whitespace,
+                    );
+                }
+                covered = covered.max(e);
+            }
+            if covered < text.len() {
                 push_section(
                     &mut sections,
                     &mut out,
-                    &text[covered..s],
+                    &text[covered..],
                     default_color,
                     &mono,
                     env.show_whitespace,
                 );
             }
-            if e > s {
-                push_section(
-                    &mut sections,
-                    &mut out,
-                    &text[s..e],
-                    sp.color,
-                    &mono,
-                    env.show_whitespace,
-                );
-            }
-            covered = covered.max(e);
         }
-        if covered < text.len() {
+    } else {
+        let colors = merge_colors(&text, spans, &marker_spans, default_color);
+        // Emit one section per contiguous same-colour run.
+        let mut run_start = 0usize;
+        while run_start < colors.len() {
+            let color = colors[run_start];
+            let mut run_end = run_start + 1;
+            while run_end < colors.len() && colors[run_end] == color {
+                run_end += 1;
+            }
+            let byte_start = char_to_byte(&text, run_start);
+            let byte_end = char_to_byte(&text, run_end);
             push_section(
                 &mut sections,
                 &mut out,
-                &text[covered..],
-                default_color,
+                &text[byte_start..byte_end],
+                color,
                 &mono,
                 env.show_whitespace,
             );
+            run_start = run_end;
         }
     }
     job.text = out;
     job.sections = sections;
     ui.painter().layout_job(job)
+}
+
+/// Convert a char index into a byte index in `s`.
+fn char_to_byte(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(b, _)| b)
+        .unwrap_or(s.len())
+}
+
+/// Build the per-char colour table for one line: syntax spans first, then the
+/// Style Token marker colours override them.
+fn merge_colors(
+    text: &str,
+    syntax: &[crate::core::syntax::HighlightSpan],
+    markers: &[(usize, usize, Color32)],
+    default_color: Color32,
+) -> Vec<Color32> {
+    let char_count = text.chars().count();
+    let mut colors = vec![default_color; char_count];
+    for sp in syntax {
+        // Syntax highlight spans use byte offsets within the line.
+        let s = byte_to_char(text, sp.start);
+        let e = byte_to_char(text, sp.end).min(char_count);
+        for c in colors.iter_mut().take(e).skip(s) {
+            *c = sp.color;
+        }
+    }
+    for &(s, e, color) in markers {
+        for c in colors.iter_mut().take(e).skip(s) {
+            *c = color;
+        }
+    }
+    colors
+}
+
+/// Convert a byte index into a char index in `s`.
+fn byte_to_char(s: &str, byte_idx: usize) -> usize {
+    s.char_indices().take_while(|(b, _)| *b < byte_idx).count()
+}
+
+/// Byte range of the marker overlay for one line (absolute char offsets in the
+/// document) -> colour. `line_start` is the line's first char index.
+fn marker_spans_for_line(
+    markers: &[crate::core::fmt::ColoredSpan],
+    line_start: usize,
+    line_len: usize,
+) -> Vec<(usize, usize, Color32)> {
+    let line_end = line_start + line_len;
+    let mut out = Vec::new();
+    for m in markers {
+        if m.end <= line_start || m.start >= line_end {
+            continue;
+        }
+        let s = m.start.saturating_sub(line_start);
+        let e = m.end.min(line_end).saturating_sub(line_start);
+        if e > s {
+            out.push((s, e, m.color));
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1491,6 +1612,13 @@ pub fn show(
                 let local_e_raw = e.saturating_sub(ls);
                 let extends_nl = local_e_raw > line_chars;
                 let local_e = local_e_raw.min(line_chars);
+                // A row that is part of a multi-line selection extends into the
+                // line gap on the side where the selection continues, so
+                // consecutive selected lines form one continuous block.
+                let extend = RowExtend {
+                    top: s < ls,
+                    bottom: e > le_with_nl,
+                };
                 // For wrapped rows the fill can use the galley's right edge; for unwrapped
                 // mode it may extend to the edge of the text area.
                 paint_selection_range(
@@ -1504,6 +1632,7 @@ pub fn show(
                     right_edge_x,
                     sel_color,
                     row_h,
+                    extend,
                 );
             }
         }
@@ -2204,6 +2333,43 @@ fn context_menu_item(ui: &mut Ui, label: &str, shortcut: &str, enabled: bool) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_colors_applies_marker_overrides_over_syntax() {
+        let text = "let x = 1;";
+        // Syntax span covering bytes 0..3 ("let") in one color.
+        let syntax = [crate::core::syntax::HighlightSpan {
+            start: 0,
+            end: 3,
+            color: Color32::from_rgb(1, 2, 3),
+        }];
+        // Marker on chars 4..5 ("x") with another color.
+        let markers = [(4usize, 5usize, Color32::from_rgb(9, 8, 7))];
+        let colors = merge_colors(text, &syntax, &markers, Color32::WHITE);
+        assert_eq!(colors[0], Color32::from_rgb(1, 2, 3));
+        assert_eq!(colors[4], Color32::from_rgb(9, 8, 7));
+        assert_eq!(colors[3], Color32::WHITE);
+        // A marker overriding a syntax-highlighted char wins.
+        let markers2 = [(0usize, 2usize, Color32::from_rgb(4, 5, 6))];
+        let colors2 = merge_colors(text, &syntax, &markers2, Color32::WHITE);
+        assert_eq!(colors2[0], Color32::from_rgb(4, 5, 6));
+        assert_eq!(colors2[2], Color32::from_rgb(1, 2, 3));
+    }
+
+    #[test]
+    fn marker_spans_for_line_slices_document_offsets() {
+        let m = crate::core::fmt::ColoredSpan {
+            start: 10,
+            end: 14,
+            color: Color32::from_rgb(1, 2, 3),
+        };
+        // Line begins at 8, 6 chars long -> marker covers local chars 2..6.
+        let spans = marker_spans_for_line(std::slice::from_ref(&m), 8, 6);
+        assert_eq!(spans, vec![(2, 6, Color32::from_rgb(1, 2, 3))]);
+        // Line begins after the marker -> nothing.
+        assert!(marker_spans_for_line(&[m], 20, 5).is_empty());
+    }
+
     use crate::core::theme::Palette;
 
     #[test]

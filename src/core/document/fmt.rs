@@ -62,8 +62,8 @@ fn merge_ranges(ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     out
 }
 
-/// Insert a format marker pair around every selected range (Notepad++ "Style
-/// Token"), e.g. `**` for Bold or `color:red` for a custom marker. A range that
+/// Insert a colour marker pair around every selected range (Notepad++ "Style
+/// Token"), e.g. `<red>…</red>`. A range that
 /// already starts with the opening marker and ends with the closing marker (or
 /// sits inside such a pair) is left untouched, so styling twice is idempotent.
 ///
@@ -114,9 +114,9 @@ pub fn style_selection(doc: &mut Document, open: &str, close: &str) -> usize {
 /// word under the caret), the inverse of [`style_selection`].
 ///
 /// Three shapes are recognised:
-/// * the selection sits inside a pair (`hi` inside `**hi**`) — the enclosing pair
-///   is stripped;
-/// * the selection is itself a pair (`**hi**`) — only the markers are stripped;
+/// * the selection sits inside a pair (`hi` inside `<red>hi</red>`) — the enclosing
+///   pair is stripped;
+/// * the selection is itself a pair (`<red>hi</red>`) — only the markers are stripped;
 /// * the selection contains the markers (a column block) — every marker inside
 ///   the covered region is stripped.
 ///
@@ -236,7 +236,7 @@ fn already_wrapped(doc: &Document, (s, e): (usize, usize), open: &str, close: &s
     let close_len = close.chars().count();
     let starts_open = open_len > 0 && e - s >= open_len && slice_is(doc, s, open);
     let ends_close = close_len > 0 && e - s >= close_len && slice_is(doc, e - close_len, close);
-    if open_len > 0 && open_len == close_len && starts_open && ends_close {
+    if starts_open && ends_close {
         return true;
     }
     if open_len == 0 || close_len == 0 {

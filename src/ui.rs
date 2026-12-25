@@ -1304,7 +1304,7 @@ impl UiFrame<'_> {
             });
             ui.menu_button("Style Tokens", |ui| {
                 // Notepad++ style: "Style 1 … Style 5" wrap the selection in a
-                // marker pair; "Clear 1 … Clear 5" remove that pair again.
+                // colour marker pair; "Clear 1 … Clear 5" remove that pair again.
                 ui.set_min_width(240.0);
                 ui.spacing_mut().button_padding = vec2(10.0, 5.0);
                 for m in crate::core::fmt::BUILTIN_MARKERS {
@@ -2415,6 +2415,13 @@ impl UiFrame<'_> {
                     slot.seen_reveal = tab.reveal_seq;
                 }
                 let mut ops: Vec<EditorOp> = Vec::new();
+                // Colour-marker spans for the Style Token format markers (skipped for
+                // very large documents where scanning every frame would be costly).
+                let marker_spans = if tab.doc.is_large() {
+                    Vec::new()
+                } else {
+                    crate::core::fmt::colored_spans(&tab.doc)
+                };
                 if let Some(hex) = tab.hex.as_ref() {
                     let scroll = hex_scroll.entry(tab.id).or_insert(0);
                     let env = EditorEnv {
@@ -2435,6 +2442,7 @@ impl UiFrame<'_> {
                         keyboard_enabled: !keyboard_blocked,
                         bookmarks: &[],
                         folds: &tab.folds,
+                        markers: &[],
                     };
                     hex::show(ui, hex, scroll, &env, &mut ops);
                 } else {
@@ -2463,6 +2471,7 @@ impl UiFrame<'_> {
                         keyboard_enabled: !keyboard_blocked,
                         bookmarks: &tab.bookmarks,
                         folds: &tab.folds,
+                        markers: &marker_spans,
                     };
                     let show_preview = *markdown_preview && is_markdown_tab(tab);
                     if show_preview {

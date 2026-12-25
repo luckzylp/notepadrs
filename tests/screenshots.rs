@@ -410,16 +410,43 @@ fn screenshot_column_block_and_style_tokens() {
     h.save_png(&path).unwrap();
     println!("wrote {}", path.display());
 
-    // Style the selection with the "Bold" token; the markers stay visible.
+    // Style the selection with the "Red" token; the markers stay visible.
     run(
         &h,
         Cmd::StyleSelection {
-            open: "**".into(),
-            close: "**".into(),
+            open: "<red>".into(),
+            close: "</red>".into(),
         },
     );
     h.frames(4);
     let path = out_dir().join("10_style_token_markers.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+    let _ = std::fs::remove_file(&doc_path);
+}
+
+#[test]
+fn screenshot_multiline_drag_selection_continuous() {
+    let mut h = new_headless(Palette::midnight(), 1200, 800);
+    let doc_path = out_dir().join("multiline_sel_demo.txt");
+    std::fs::write(
+        &doc_path,
+        "first line of the document\nsecond line here\nthird line longer than the rest\nfourth line\nfifth\n",
+    )
+    .unwrap();
+    h.open_path(&doc_path);
+    h.frames(2);
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
+        let text = tab.doc.text();
+        let start = char_index_of(&text, "line of the document");
+        let end = char_index_of(&text, "third line longer") + "third line longer".chars().count();
+        tab.doc.anchor = Some(start);
+        tab.doc.cursor = end;
+        tab.reveal();
+    });
+    h.frames(4);
+    let path = out_dir().join("11_multiline_drag_selection.png");
     h.save_png(&path).unwrap();
     println!("wrote {}", path.display());
     let _ = std::fs::remove_file(&doc_path);
