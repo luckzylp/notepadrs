@@ -163,6 +163,16 @@ pub enum Cmd {
         unique: bool,
     },
     ChangeCase(CaseMode),
+    /// Wrap the selection in a format-marker pair (Notepad++ "Style Token").
+    StyleSelection {
+        open: String,
+        close: String,
+    },
+    /// Strip a format-marker pair from the selection.
+    ClearSelectionStyle {
+        open: String,
+        close: String,
+    },
     ConvertTabsToSpaces,
     ConvertSpacesToTabs,
     SetEncoding(Encoding),
@@ -1545,6 +1555,8 @@ impl EditorApp {
                     | Cmd::TrimTrailing
                     | Cmd::SortLines { .. }
                     | Cmd::ChangeCase(_)
+                    | Cmd::StyleSelection { .. }
+                    | Cmd::ClearSelectionStyle { .. }
                     | Cmd::ConvertTabsToSpaces
                     | Cmd::ConvertSpacesToTabs
                     | Cmd::ToggleBookmark
@@ -2015,6 +2027,36 @@ impl EditorApp {
                 }
                 if !changed {
                     self.toast("Nothing to convert at the caret", ToastKind::Info);
+                }
+            }
+            Cmd::StyleSelection { open, close } => {
+                let tab_width = self.settings.tab_width;
+                let mut applied = 0usize;
+                if let Some(tab) = self.active_tab_mut() {
+                    applied = tab.doc.style_selection(&open, &close);
+                    if applied > 0 {
+                        tab.doc.break_coalescing();
+                        tab.refresh_folds(tab_width);
+                        tab.reveal();
+                    }
+                }
+                if applied == 0 {
+                    self.toast("Select some text to mark", ToastKind::Info);
+                }
+            }
+            Cmd::ClearSelectionStyle { open, close } => {
+                let tab_width = self.settings.tab_width;
+                let mut removed = 0usize;
+                if let Some(tab) = self.active_tab_mut() {
+                    removed = tab.doc.clear_selection_style(&open, &close);
+                    if removed > 0 {
+                        tab.doc.break_coalescing();
+                        tab.refresh_folds(tab_width);
+                        tab.reveal();
+                    }
+                }
+                if removed == 0 {
+                    self.toast("No format markers found in the selection", ToastKind::Info);
                 }
             }
             Cmd::ConvertTabsToSpaces | Cmd::ConvertSpacesToTabs => {
@@ -3058,6 +3100,20 @@ impl EditorApp {
             }
             EditorOp::ChangeCase(mode) => {
                 if tab.doc.change_case(mode) {
+                    tab.doc.break_coalescing();
+                    tab.refresh_folds(tab_width);
+                    tab.reveal();
+                }
+            }
+            EditorOp::StyleSelection { open, close } => {
+                if tab.doc.style_selection(&open, &close) > 0 {
+                    tab.doc.break_coalescing();
+                    tab.refresh_folds(tab_width);
+                    tab.reveal();
+                }
+            }
+            EditorOp::ClearSelectionStyle { open, close } => {
+                if tab.doc.clear_selection_style(&open, &close) > 0 {
                     tab.doc.break_coalescing();
                     tab.refresh_folds(tab_width);
                     tab.reveal();

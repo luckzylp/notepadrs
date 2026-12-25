@@ -5,6 +5,8 @@ use ropey::Rope;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+mod fmt;
+
 /// Line ending style.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Eol {
@@ -908,6 +910,8 @@ impl Document {
 
     pub fn has_selection(&self) -> bool {
         self.selection().is_some()
+            || self.active_block().is_some()
+            || !self.all_selections().is_empty()
     }
 
     pub fn clear_selection(&mut self) {
@@ -2200,7 +2204,7 @@ impl Document {
     }
 
     /// Caret states without goal columns (primary first).
-    fn caret_states(&self) -> Vec<(usize, Option<usize>)> {
+    pub(in crate::core::document) fn caret_states(&self) -> Vec<(usize, Option<usize>)> {
         self.caret_states_full()
             .into_iter()
             .map(|(pos, anchor, _)| (pos, anchor))
@@ -2246,7 +2250,10 @@ impl Document {
         }
     }
 
-    fn store_caret_states(&mut self, states: &[(usize, Option<usize>)]) {
+    pub(in crate::core::document) fn store_caret_states(
+        &mut self,
+        states: &[(usize, Option<usize>)],
+    ) {
         let full: Vec<(usize, Option<usize>, Option<usize>)> = states
             .iter()
             .map(|&(pos, anchor)| (pos, anchor, None))
@@ -2264,6 +2271,10 @@ impl Document {
     }
 
     /// Sorted non-empty selections from the primary caret and every extra caret.
+    ///
+    /// The ranges are the exact per-caret selections (`anchor..cursor`, sorted).
+    /// Visual joining of selected rows is handled at paint time by the editor, so
+    /// text operations keep operating on the exact selected characters.
     pub fn all_selections(&self) -> Vec<(usize, usize)> {
         let mut out: Vec<(usize, usize)> = Vec::new();
         for (pos, anchor) in self.caret_states() {
@@ -2792,6 +2803,18 @@ impl Document {
     // ------------------------------------------------------------------
     // Text transformations (sort, case, tabs/spaces, encoding)
     // ------------------------------------------------------------------
+
+    /// Insert a format marker pair around every selected range (Notepad++ "Style
+    /// Token"). See [`fmt::style_selection`].
+    pub fn style_selection(&mut self, open: &str, close: &str) -> usize {
+        fmt::style_selection(self, open, close)
+    }
+
+    /// Remove `open`/`close` format markers from the selected ranges. See
+    /// [`fmt::clear_selection_style`].
+    pub fn clear_selection_style(&mut self, open: &str, close: &str) -> usize {
+        fmt::clear_selection_style(self, open, close)
+    }
 
     /// Sort the selected lines, or the whole document when nothing is selected.
     /// `ignore_case` compares lowercased lines; `unique` removes duplicate lines.
@@ -3517,6 +3540,66 @@ mod tests {
         assert_eq!(doc.text(), "a\nb\nc");
         assert!(doc.undo());
         assert_eq!(doc.text(), "a  \nb\t\nc");
+    }
+
+    #[test]
+    fn style_then_clear_column_selection_roundtrip() {
+        let mut doc = Document::from_text("t", "abcdef\n123456\n");
+        doc.anchor = Some(1);
+        doc.cursor = 3;
+        doc.extra_carets = vec![9];
+        doc.extra_anchors = vec![Some(8)];
+        assert_eq!(doc.style_selection("`", "`"), 2);
+        // Both ranges wrapped and reselected.
+        assert_eq!(doc.text(), "a`bc`def\n1`2`3456\n");
+        assert_eq!(doc.all_selections().len(), 2);
+        // Clearing strips the two pairs again.
+        assert_eq!(doc.clear_selection_style("`", "`"), 4);
+        assert_eq!(doc.text(), "abcdef\n123456\n");
+    }
+
+    #[test]
+    fn style_selection_wraps_and_clears_markers() {
+        let mut doc = Document::from_text("t", "hello world");
+        doc.anchor = Some(0);
+        doc.cursor = 5;
+        assert_eq!(doc.style_selection("**", "**"), 1);
+        assert_eq!(doc.text(), "**hello** world");
+        // Styling again is idempotent.
+        assert_eq!(doc.style_selection("**", "**"), 0);
+        assert_eq!(doc.text(), "**hello** world");
+        // Clearing strips the pair and leaves the selection on the text.
+        let removed = doc.clear_selection_style("**", "**");
+        assert_eq!(removed, 1);
+        assert_eq!(doc.text(), "hello world");
+        assert_eq!(doc.selection(), Some((0, 5)));
+    }
+
+    #[test]
+    fn clear_style_expands_over_caret_only() {
+        let mut doc = Document::from_text("t", "say **hi** now");
+        let s = 6; // 'h', the first char inside the markers
+        doc.anchor = Some(s);
+        doc.cursor = s + 2;
+        assert_eq!(doc.clear_selection_style("**", "**"), 1);
+        assert_eq!(doc.text(), "say hi now");
+    }
+
+    #[test]
+    fn style_selection_handles_asymmetric_markers_and_multi_ranges() {
+        let mut doc = Document::from_text("t", "a b");
+        doc.anchor = Some(0);
+        doc.cursor = 1;
+        assert_eq!(doc.style_selection("<u>", "</u>"), 1);
+        assert_eq!(doc.text(), "<u>a</u> b");
+        // Selecting two words (one existing caret per word) wraps both.
+        let doc2 = &mut Document::from_text("t", "ab\ncd");
+        doc2.anchor = Some(0);
+        doc2.cursor = 2;
+        doc2.extra_carets = vec![5];
+        doc2.extra_anchors = vec![Some(3)];
+        assert_eq!(doc2.style_selection("**", "**"), 2);
+        assert_eq!(doc2.text(), "**ab**\n**cd**");
     }
 
     #[test]

@@ -271,6 +271,9 @@ fn column_block_mode_commits_to_multi_caret_editing() {
         assert_eq!(tab.doc.extra_carets, vec![3, 10]);
         assert_eq!(tab.doc.line_col(tab.doc.cursor), (2, 3));
         assert_eq!(tab.doc.clipboard_text(), "bc\n23\nBC");
+        // The selections are the exact per-line column ranges (paint joins them
+        // into one continuous region, but the text operations keep the rectangle).
+        assert_eq!(tab.doc.all_selections(), vec![(1, 3), (8, 10), (15, 17)]);
     }
     // Typing a column string replaces the selection on every line and keeps the
     // per-line carets, like Zed and Notepad++ multi-caret column editing.
@@ -1304,4 +1307,109 @@ fn title_bar_drag_and_maximize_emit_viewport_commands() {
         "maximise button click should emit Maximized(true), log={:?}",
         h3.viewport_log
     );
+}
+
+#[test]
+fn style_token_commands_wrap_and_clear_the_selection() {
+    let mut h = app_with("style.txt", "hello world\nsecond line\n");
+    // Select "hello".
+    h.with_state(|s| {
+        let tab = s.active_tab_mut().unwrap();
+        tab.doc.anchor = Some(0);
+        tab.doc.cursor = 5;
+    });
+    h.frames(1);
+    run(
+        &h,
+        Cmd::StyleSelection {
+            open: "**".into(),
+            close: "**".into(),
+        },
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "**hello** world\nsecond line\n");
+    // Styling again does not double the markers.
+    run(
+        &h,
+        Cmd::StyleSelection {
+            open: "**".into(),
+            close: "**".into(),
+        },
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "**hello** world\nsecond line\n");
+    // The marker-wrapped text is still selected, so Clear removes the pair.
+    run(
+        &h,
+        Cmd::ClearSelectionStyle {
+            open: "**".into(),
+            close: "**".into(),
+        },
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "hello world\nsecond line\n");
+    // Undo restores the marked text in one step.
+    run(&h, Cmd::Undo);
+    h.frames(1);
+    assert_eq!(text_of(&h), "**hello** world\nsecond line\n");
+    // A different marker pair wraps the same selection without disturbing the rest.
+    run(
+        &h,
+        Cmd::StyleSelection {
+            open: "<u>".into(),
+            close: "</u>".into(),
+        },
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "<u>**hello**</u> world\nsecond line\n");
+}
+
+#[test]
+fn style_token_commands_work_on_column_block_selection() {
+    let mut h = app_with("styleblock.txt", "abcdef\n123456\n");
+    ops(
+        &h,
+        vec![
+            EditorOp::Click {
+                pos: 1,
+                line: 0,
+                col: 1,
+                extend: false,
+                count: 1,
+                add_caret: false,
+                block: true,
+            },
+            EditorOp::DragTo {
+                pos: 10,
+                line: 1,
+                col: 3,
+            },
+            EditorOp::CommitBlock,
+        ],
+    );
+    h.frames(1);
+    // The committed column selection gives each line its own range; styling must
+    // wrap both ranges rather than only the primary one.
+    {
+        let st = h.state();
+        assert!(st.active_tab().unwrap().doc.all_selections().len() >= 2);
+    }
+    run(
+        &h,
+        Cmd::StyleSelection {
+            open: "`".into(),
+            close: "`".into(),
+        },
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "a`bc`def\n1`23`456\n");
+    run(
+        &h,
+        Cmd::ClearSelectionStyle {
+            open: "`".into(),
+            close: "`".into(),
+        },
+    );
+    h.frames(1);
+    assert_eq!(text_of(&h), "abcdef\n123456\n");
 }

@@ -1302,6 +1302,38 @@ impl UiFrame<'_> {
                     }
                 }
             });
+            ui.menu_button("Style Tokens", |ui| {
+                // Notepad++ style: "Style 1 … Style 5" wrap the selection in a
+                // marker pair; "Clear 1 … Clear 5" remove that pair again.
+                ui.set_min_width(240.0);
+                ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                for m in crate::core::fmt::BUILTIN_MARKERS {
+                    let n = crate::core::fmt::slot_of(&m).unwrap_or(0);
+                    if menu_btn(
+                        ui,
+                        &format!("Style {n}: {}", m.label),
+                        "",
+                        text_ops && has_sel,
+                    ) {
+                        pending.push(Cmd::StyleSelection {
+                            open: m.open.to_string(),
+                            close: m.close.to_string(),
+                        });
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                for m in crate::core::fmt::BUILTIN_MARKERS {
+                    let n = crate::core::fmt::slot_of(&m).unwrap_or(0);
+                    if menu_btn(ui, &format!("Clear {n}: {}", m.label), "", text_ops) {
+                        pending.push(Cmd::ClearSelectionStyle {
+                            open: m.open.to_string(),
+                            close: m.close.to_string(),
+                        });
+                        ui.close();
+                    }
+                }
+            });
             ui.menu_button("Sort Lines", |ui| {
                 ui.set_min_width(270.0);
                 ui.spacing_mut().button_padding = vec2(10.0, 5.0);
@@ -4858,6 +4890,22 @@ fn short_backend(info: &str) -> String {
     }
 }
 
+/// Single-row layout job that elides with "…" once it exceeds `max_width`.
+fn elided_job(
+    text: String,
+    font_id: FontId,
+    color: Color32,
+    max_width: f32,
+) -> egui::text::LayoutJob {
+    let mut job =
+        egui::text::LayoutJob::single_section(text, egui::TextFormat::simple(font_id, color));
+    job.wrap.max_width = max_width;
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.break_on_newline = false;
+    job
+}
+
 fn shorten_path(path: &str, max_chars: usize) -> String {
     if path.chars().count() <= max_chars {
         return path.to_string();
@@ -5306,7 +5354,9 @@ fn draw_welcome(ui: &mut Ui, palette: &Palette, recent: &[PathBuf], pending: &mu
             ui.add_space(8.0);
         });
 
-        // Recent files.
+        // Recent files: each entry is a two-line card — file name on top, directory
+        // underneath. Both lines are elided to their own column so a long path can
+        // never run into the file name.
         if !recent.is_empty() {
             ui.add_space(34.0);
             let w = 620.0;
@@ -5316,44 +5366,74 @@ fn draw_welcome(ui: &mut Ui, palette: &Palette, recent: &[PathBuf], pending: &mu
                 ui.vertical(|ui| {
                     ui.set_width(w);
                     ui.label(RichText::new("RECENT FILES").size(11.0).strong().color(palette.text_dim));
-                    ui.add_space(6.0);
-                    for p in recent {
+                    ui.add_space(8.0);
+                    let row_h = 46.0;
+                    let row_gap = 6.0;
+                    let text_x = 38.0;
+                    let right_pad = 14.0;
+                    for (idx, p) in recent.iter().enumerate() {
+                        let full = p.display().to_string();
                         let name = p
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
-                            .unwrap_or_else(|| p.display().to_string());
+                            .unwrap_or_else(|| full.clone());
                         let dir = p
                             .parent()
                             .map(|d| d.display().to_string())
                             .unwrap_or_default();
-                        let (rect, resp) = ui.allocate_exact_size(vec2(w, 34.0), Sense::click());
+                        let dir = if dir.is_empty() {
+                            String::from("(no folder)")
+                        } else {
+                            dir
+                        };
+                        let (rect, resp) = ui.allocate_exact_size(vec2(w, row_h), Sense::click());
                         let painter = ui.painter_at(rect);
                         if resp.hovered() {
-                            painter.rect_filled(rect, 8.0, palette.hover);
+                            painter.rect_filled(rect, 9.0, palette.hover);
+                            painter.rect_stroke(
+                                rect,
+                                9.0,
+                                Stroke::new(1.0, palette.accent.gamma_multiply(0.35)),
+                                StrokeKind::Inside,
+                            );
                         }
                         icons::draw_icon(
                             &painter,
-                            pos2(rect.left() + 18.0, rect.center().y),
+                            pos2(rect.left() + 20.0, rect.center().y),
                             17.0,
                             Icon::File,
                             palette.accent,
                         );
-                        painter.text(
-                            pos2(rect.left() + 36.0, rect.center().y),
-                            Align2::LEFT_CENTER,
+                        let max_w = (rect.width() - text_x - right_pad).max(24.0);
+                        let name_galley = painter.layout_job(elided_job(
                             name,
                             FontId::proportional(13.5),
                             palette.text,
-                        );
-                        painter.text(
-                            pos2(rect.right() - 12.0, rect.center().y),
-                            Align2::RIGHT_CENTER,
-                            shorten_path(&dir, 56),
+                            max_w,
+                        ));
+                        let dir_galley = painter.layout_job(elided_job(
+                            dir,
                             FontId::proportional(11.5),
                             palette.text_faint,
+                            max_w,
+                        ));
+                        // Fixed row pitch from the font metrics so cards stay evenly spaced
+                        // even when a line is empty.
+                        let line_h = name_galley.rows.first().map_or(0.0, |r| r.height());
+                        let gap = 1.0;
+                        let top = rect.top() + (rect.height() - (line_h * 2.0 + gap)) * 0.5;
+                        painter.galley(pos2(rect.left() + text_x, top), name_galley, palette.text);
+                        painter.galley(
+                            pos2(rect.left() + text_x, top + line_h + gap),
+                            dir_galley,
+                            palette.text_faint,
                         );
+                        let resp = resp.on_hover_text(full);
                         if resp.clicked() {
                             pending.push(Cmd::OpenPath(p.clone()));
+                        }
+                        if idx + 1 < recent.len() {
+                            ui.add_space(row_gap);
                         }
                     }
                 });

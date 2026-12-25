@@ -74,6 +74,16 @@ pub enum EditorOp {
     Redo,
     SelectAll,
     ChangeCase(CaseMode),
+    /// Wrap the selection in a format-marker pair (Notepad++ "Style Token").
+    StyleSelection {
+        open: String,
+        close: String,
+    },
+    /// Strip a format-marker pair from the selection.
+    ClearSelectionStyle {
+        open: String,
+        close: String,
+    },
     /// Clear block selection / extra carets / selection.
     Escape,
     // ---- folding ----

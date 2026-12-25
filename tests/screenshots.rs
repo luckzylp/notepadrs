@@ -371,3 +371,56 @@ fn screenshot_large_file_mode() {
     println!("wrote {}", path.display());
     let _ = std::fs::remove_file(&doc_path);
 }
+
+#[test]
+fn screenshot_column_block_and_style_tokens() {
+    let mut h = new_headless(Palette::midnight(), 1200, 800);
+    let doc_path = out_dir().join("block_style_demo.txt");
+    std::fs::write(
+        &doc_path,
+        "name    role      team\n\
+         alice   engineer  core\n\
+         bob     designer  web\n\
+         carol   manager   ops\n\
+         dave    engineer  core\n",
+    )
+    .unwrap();
+    h.open_path(&doc_path);
+    h.frames(2);
+    // Commit a column selection over the "role" column (lines 0..4, cols 8..16).
+    h.act(Action::Ops(vec![
+        notepadrs::core::ops::EditorOp::Click {
+            pos: 8,
+            line: 0,
+            col: 8,
+            extend: false,
+            count: 1,
+            add_caret: false,
+            block: true,
+        },
+        notepadrs::core::ops::EditorOp::DragTo {
+            pos: 64,
+            line: 4,
+            col: 16,
+        },
+        notepadrs::core::ops::EditorOp::CommitBlock,
+    ]));
+    h.frames(4);
+    let path = out_dir().join("09_column_block_selection.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+
+    // Style the selection with the "Bold" token; the markers stay visible.
+    run(
+        &h,
+        Cmd::StyleSelection {
+            open: "**".into(),
+            close: "**".into(),
+        },
+    );
+    h.frames(4);
+    let path = out_dir().join("10_style_token_markers.png");
+    h.save_png(&path).unwrap();
+    println!("wrote {}", path.display());
+    let _ = std::fs::remove_file(&doc_path);
+}

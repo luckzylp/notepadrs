@@ -380,6 +380,71 @@ fn paint_char_range(
     }
 }
 
+/// Horizontal span `(x0, x1)` of the per-caret selections for a multi-caret
+/// (column-style) selection band, in screen coordinates.
+fn multi_selection_band(
+    visible: &[VisibleLine],
+    text_x0: f32,
+    doc: &Document,
+    selections: &[(usize, usize)],
+    row_h: f32,
+) -> (f32, f32) {
+    let mut x0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    for vl in visible {
+        let ls = doc.line_start(vl.line);
+        let line_chars = doc.line_chars(vl.line);
+        let le = doc.line_end_with_newline(vl.line);
+        for &(s, e) in selections {
+            if e > ls && s < le {
+                let local_s = s.saturating_sub(ls).min(line_chars);
+                let local_e = e.saturating_sub(ls).min(line_chars);
+                let a = text_x0 + caret_geom(&vl.galley, local_s, row_h).x;
+                let b = text_x0 + caret_geom(&vl.galley, local_e, row_h).x;
+                x0 = x0.min(a);
+                x1 = x1.max(b);
+            }
+        }
+    }
+    if x0.is_finite() && x1.is_finite() && x1 > x0 {
+        (x0, x1)
+    } else {
+        (0.0, 0.0)
+    }
+}
+
+/// Paint one rectangle spanning the visible rows `first_line..=last_line` of a
+/// multi-caret selection band. Rows are filled edge to edge (no per-line gaps) so
+/// the selected lines form a single continuous region.
+#[allow(clippy::too_many_arguments)]
+fn paint_selection_band(
+    painter: &Painter,
+    visible: &[VisibleLine],
+    first_line: usize,
+    last_line: usize,
+    x0: f32,
+    x1: f32,
+    view_bottom: f32,
+    color: Color32,
+) {
+    let vls: Vec<&VisibleLine> = visible
+        .iter()
+        .filter(|vl| vl.line >= first_line && vl.line <= last_line)
+        .collect();
+    if vls.is_empty() || x1 <= x0 {
+        return;
+    }
+    let top = vls[0].slot_y;
+    let bottom = (vls[vls.len() - 1].slot_y + vls[vls.len() - 1].slot_h).min(view_bottom);
+    if bottom > top {
+        painter.rect_filled(
+            Rect::from_min_max(pos2(x0, top), pos2(x1, bottom)),
+            0.0,
+            color,
+        );
+    }
+}
+
 /// Paint a selection portion inside one line's galley.
 #[allow(clippy::too_many_arguments)]
 fn paint_selection_range(
@@ -1210,6 +1275,31 @@ pub fn show(
                     }
                 }
             });
+            ui.menu_button("Style Tokens", |ui| {
+                ui.set_min_width(230.0);
+                ui.spacing_mut().button_padding = vec2(10.0, 5.0);
+                for m in crate::core::fmt::BUILTIN_MARKERS {
+                    let n = crate::core::fmt::slot_of(&m).unwrap_or(0);
+                    if context_menu_item(ui, &format!("Style {n}: {}", m.label), "", has_sel) {
+                        ops.push(EditorOp::StyleSelection {
+                            open: m.open.to_string(),
+                            close: m.close.to_string(),
+                        });
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                for m in crate::core::fmt::BUILTIN_MARKERS {
+                    let n = crate::core::fmt::slot_of(&m).unwrap_or(0);
+                    if context_menu_item(ui, &format!("Clear {n}: {}", m.label), "", true) {
+                        ops.push(EditorOp::ClearSelectionStyle {
+                            open: m.open.to_string(),
+                            close: m.close.to_string(),
+                        });
+                        ui.close();
+                    }
+                }
+            });
         });
 
     // ---- minimap interaction ----
@@ -1417,9 +1507,75 @@ pub fn show(
                 );
             }
         }
+        // Multi-caret (column-style) selections: paint one rectangle per contiguous
+        // run of covered rows so the region reads as a single continuous selection
+        // (Zed / VS Code style) instead of one translucent strip per line.
+        if selections.len() > 1 && !visible.is_empty() {
+            let (band_x0, band_x1) =
+                multi_selection_band(&visible, text_x0, doc, &selections, row_h);
+            if band_x1 > band_x0 {
+                let mut run: Option<(usize, usize)> = None;
+                for vl in &visible {
+                    let ls = doc.line_start(vl.line);
+                    let le = doc.line_end_with_newline(vl.line);
+                    let covered = selections.iter().any(|&(s, e)| e > ls && s < le);
+                    match (covered, run) {
+                        (true, Some((first, last))) if vl.line == last + 1 => {
+                            run = Some((first, vl.line));
+                        }
+                        (true, _) => {
+                            if let Some((first, last)) = run.take() {
+                                paint_selection_band(
+                                    &text_painter,
+                                    &visible,
+                                    first,
+                                    last,
+                                    band_x0,
+                                    band_x1,
+                                    view_bottom,
+                                    sel_color,
+                                );
+                            }
+                            run = Some((vl.line, vl.line));
+                        }
+                        (false, Some((first, last))) => {
+                            paint_selection_band(
+                                &text_painter,
+                                &visible,
+                                first,
+                                last,
+                                band_x0,
+                                band_x1,
+                                view_bottom,
+                                sel_color,
+                            );
+                            run = None;
+                        }
+                        (false, None) => {}
+                    }
+                }
+                if let Some((first, last)) = run {
+                    paint_selection_band(
+                        &text_painter,
+                        &visible,
+                        first,
+                        last,
+                        band_x0,
+                        band_x1,
+                        view_bottom,
+                        sel_color,
+                    );
+                }
+            }
+        }
         if let Some(b) = block_sel {
             let (l0, c0, l1, c1) = b.normalized();
             if vl.line >= l0 && vl.line <= l1 {
+                // Zed / VS Code style: the rectangular block is painted as one
+                // region — every covered row fills from the block's left column to
+                // its right edge, and the fills also span the line gap so the rows
+                // join into a single continuous rectangle instead of separate
+                // per-line strips.
                 let x0 = text_x0 + caret_geom(&vl.galley, c0, row_h).x;
                 let mut x1 = text_x0 + caret_geom(&vl.galley, c1, row_h).x;
                 if c1 <= c0 {
@@ -1427,9 +1583,19 @@ pub fn show(
                 }
                 let x0 = x0.max(text_area_left + 1.0);
                 let x1 = x1.min(right_edge_x + char_w).max(x0 + 1.0);
+                let top = if vl.line > l0 {
+                    vl.slot_y - LINE_GAP * 0.5
+                } else {
+                    vl.slot_y
+                };
+                let bottom = if vl.line < l1 {
+                    vl.slot_y + vl.slot_h + LINE_GAP * 0.5
+                } else {
+                    vl.slot_y + vl.slot_h
+                };
                 if x1 > x0 {
                     text_painter.rect_filled(
-                        Rect::from_min_max(pos2(x0, vl.slot_y), pos2(x1, vl.slot_y + vl.slot_h)),
+                        Rect::from_min_max(pos2(x0, top), pos2(x1, bottom.min(view_bottom))),
                         0.0,
                         sel_color,
                     );
